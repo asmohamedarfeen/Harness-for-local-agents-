@@ -187,6 +187,51 @@ rust_daemon/
 
 ---
 
-## 12. Immediate Next Step
+## 12. How You Actually Run It (One Command — No Confusion)
+
+You do **not** run Rust inside Python, and you do **not** manually babysit multiple backend terminals:
+
+```text
+Terminal:   cargo run                  (starts the Rust manager server)
+Browser:    http://localhost:5173      (TypeScript React UI connects to Rust)
+```
+
+Runtime flow step-by-step:
+1. **TypeScript (`frontend/`)** sends user requests to the **Rust** daemon over REST / WebSocket (`stream-json`).
+2. **Rust (`rust_daemon/`)** checks JWT/RBAC permissions, evaluates the deny-first policy gate, verifies zero-egress rules, and logs to the SHA-256 hash-chained audit trail.
+3. **Rust** talks **directly** to local **Ollama (Metal)** or **vLLM V1 (CUDA)** over `/v1/chat/completions` — Python is never in the hot chat/routing path.
+4. **Rust** invokes isolated **Python (`backend/`)** specialist workers **only** when a task needs OCR (`Docling`/`PaddleOCR`), Word/Excel deliverables (`.docx`/`.xlsx` + LibreOffice QA), or a sandboxed math script (`--network none`).
+
+---
+
+## 13. Rust ↔ Python Worker JSON Contract (Target Example)
+
+```json
+// Request: Rust Manager -> Python Worker
+{
+  "trace_id": "trc_9a12f0",
+  "task_id": "tsk_44b81c",
+  "worker": "deliverables",
+  "action": "create_approval_note",
+  "args": {
+    "template": "mrpl_approval_note.docx",
+    "findings_path": "/workspace/ocr_extract.json"
+  }
+}
+
+// Response: Python Worker -> Rust Manager
+{
+  "trace_id": "trc_9a12f0",
+  "task_id": "tsk_44b81c",
+  "status": "ok",
+  "artifact_path": "/artifacts/approval_note_final.docx",
+  "sha256": "<hex-digest>",
+  "qa_verified": true
+}
+```
+
+---
+
+## 14. Immediate Next Step
 
 When ready to begin **R1**, keep `backend/` intact (as the specialist worker layer), branch safely off the current work, scaffold `rust_daemon/` with pure Rust `std` crates (`lc-core`, `lc-sovereignty`, `lc-audit`, `lc-policy`), and verify everything with `cargo test`.
