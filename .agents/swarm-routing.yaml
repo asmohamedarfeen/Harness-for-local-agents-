@@ -1,0 +1,83 @@
+# Agent-Side Parallel Swarm & Autonomous Effort/Model Auto-Routing Policy
+# Applies to AI CODING AGENTS working on this repository:
+#   - Google Antigravity
+#   - OpenAI Codex CLI
+#   - Anthropic Claude Code
+#
+# NOTE: This file governs the coding agents building the repo.
+# It is NOT runtime configuration for the LocalCodex product itself
+# (LocalCodex's own local LLM profiles live in config/profiles/*.yaml).
+
+version: "1.0"
+
+decision_owner: orchestrator_agent   # The parent agent decides effort per subtask autonomously.
+
+effort_tiers:
+  low:
+    purpose: Fast, bounded, low-risk, mechanical or read-only slices
+    signals:
+      - file scaffolding / boilerplate / `.gitkeep` / README stubs
+      - formatting, typo fixes, import cleanup, simple config edits
+      - targeted codebase search, grep, status checks, doc lookups
+      - single-file edits under ~40 lines with zero architectural ambiguity
+    escalation_eligible: true
+
+  medium:
+    purpose: Non-trivial engineering, architecture, debugging, and verification slices
+    signals:
+      - multi-file feature implementation or refactoring
+      - core architecture, security, RBAC, sandbox, or zero-egress logic
+      - root-cause debugging, test failures, or race conditions
+      - writing integration/unit tests for complex behavior
+      - cross-module integration and final code review
+
+escalation:
+  enabled: true
+  rule: "low -> medium"
+  triggers:
+    - failure_count_gte: 2           # 2 failed attempts or test/lint failures
+    - ambiguity_detected: true       # Missing contract or unexpected coupling discovered
+    - scope_growth: true             # Edit touches >3 files or changes public interfaces
+  action: Re-run or hand off the slice to a medium-effort sub-agent with the failure log attached.
+
+parallel_swarm:
+  enabled: true
+  max_parallel_subagents: 4
+  max_spawn_depth: 1                 # Parent owns integration; no recursive spawning unless approved
+  disjoint_file_ownership: required  # Two sibling sub-agents may NEVER edit the same file
+  required_brief_fields:
+    - owned_paths
+    - goal
+    - forbidden_paths
+    - verification_command
+    - concise_output_format
+
+agent_mappings:
+  antigravity:
+    orchestrator_default: inherit
+    low_effort:
+      subagent_model: flash          # Lighter, faster model for bounded mechanical slices
+      fallback_model: flash_lite
+    medium_effort:
+      subagent_model: inherit        # Capable model matching session (or 'pro' if explicitly requested)
+    parallel_mechanism: invoke_subagent
+
+  codex_cli:
+    orchestrator_default: medium
+    low_effort:
+      model_hint: fast-mini          # Use lightest available Codex/mini tier
+      reasoning_effort: low
+    medium_effort:
+      model_hint: default-codex      # Standard Codex coding model
+      reasoning_effort: medium
+    parallel_mechanism: parallel_tasks_or_worktrees
+
+  claude_code:
+    orchestrator_default: sonnet
+    low_effort:
+      subagent_model: haiku          # Fast/cheap model for searches, stubs, mechanical edits
+      effort: low
+    medium_effort:
+      subagent_model: sonnet         # Balanced model for implementation, tests, debugging
+      effort: medium
+    parallel_mechanism: parallel_task_subagents

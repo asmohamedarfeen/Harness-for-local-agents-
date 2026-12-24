@@ -1,7 +1,7 @@
 # AGENT.md — Agent Governance, Hooks, Version Control & Execution Protocol
 
 > **Applies To:** Every AI coding/research agent working on **Sovereign On-Premise Agentic AI Workbench (`LocalCodex`)** — MRPL Problem Statement **26117**.
-> **Core Principle:** **Clarify first. Plan second. Delegate smartly at medium effort. Track every version. Enforce hooks on every step.**
+> **Core Principle:** **Clarify first. Plan second. Delegate smartly in parallel with auto-routed low/medium effort. Track every version. Enforce hooks on every step.**
 
 ---
 
@@ -9,7 +9,7 @@
 
 1. **Zero Guessing (Clarify Repeatedly):** Before designing architecture, creating specs, or modifying ANY code file, identify **every ambiguity, edge case, missing constraint, and tradeoff**. Ask the user directly. If an answer reveals a new doubt or leaves something partial, **ask again** until clarity is 100% confirmed. **Never assume and silently code.**
 2. **Plan Before Every Execution:** Write an explicit, step-by-step plan (scope, files to touch, subagent slices, hooks/checks, rollback point, version bump) and get confirmation **before** executing non-trivial design or code changes.
-3. **Medium-Effort Subagent Execution:** Use subagents deliberately at **medium effort** to execute bounded, independent slices of a plan—avoid both monolithic single-agent marathons and wasteful over-spawning.
+3. **Auto-Routed Parallel Subagent Execution:** Use parallel subagents across disjoint slices, auto-routing each slice between **`low`** and **`medium`** effort (and switching models accordingly across Antigravity, Codex CLI, and Claude Code)—avoid both monolithic single-agent marathons and wasteful over-spawning.
 4. **Maintain Every Version:** Every meaningful change must be versioned in Git with clean branches, Conventional Commits, semantic tags (`vX.Y.Z`), and an updated `CHANGELOG.md` / version ledger. **Never lose history, never amend published commits, never force-push.**
 5. **Lifecycle Hooks Always Active:** Respect every configured hook before planning, editing, committing, and closing a session. If a hook fails, **fix the root cause**—never bypass hooks with `--no-verify`.
 6. **Sovereign Zero-Egress Integrity:** No hardcoded secrets, no `.env` commits, no external API/CDN/Google Fonts dependencies, no hidden telemetry. Everything must run offline on **MacBook M4 Pro (24 GB Metal)** and **NVIDIA CUDA (vLLM V1)**.
@@ -29,7 +29,7 @@ flowchart TD
     PLAN --> PLAN_OK{"User Approved Plan?"}
     PLAN_OK -- "No / Changes" --> ASK
     PLAN_OK -- "Yes" --> BRANCH["Git Checkpoint: Create Branch (feat/fix/refactor/docs)"]
-    BRANCH --> DELEGATE["Delegate Bounded Slices to Subagents (Medium Effort)"]
+    BRANCH --> DELEGATE["Delegate Bounded Slices to Parallel Subagents (Auto-Routed Low/Medium Effort)"]
     DELEGATE --> HOOK_EDIT["Hooks: PreEdit -> Edit -> PostEdit (Lint/Format/Typecheck)"]
     HOOK_EDIT --> VERIFY["Verify Tests + Sovereignty Check (0 External Calls)"]
     VERIFY --> PASS{"All Gates Green?"}
@@ -73,21 +73,22 @@ Every plan must live in chat (for small tasks) or in a versioned markdown plan (
 
 ---
 
-## 5. Subagent Execution Policy (Medium Effort)
+## 5. Subagent Execution Policy (Auto-Routed Low/Medium Effort & Parallel Swarm)
 
-Use subagents with **medium effort**—structured enough for real parallelism and context cleanliness, disciplined enough to avoid chaos or unnecessary token burn.
+Use **parallel subagents** split strictly across disjoint file ownership, with the **parent orchestrator agent** automatically routing each slice between **`low` effort** and **`medium` effort** (and switching models accordingly across **Antigravity**, **Codex CLI**, and **Claude Code**). Full machine-readable policy lives in `.agents/swarm-routing.yaml` and `.agents/ROUTING.md`.
 
-| Task Size | Subagent Strategy (Medium Effort) |
-| :--- | :--- |
-| **Tiny** (1 file, <30 lines, typo/doc tweak) | Execute directly in the main agent. **0 subagents.** |
-| **Small–Medium** (2–4 independent files/modules or quick lookup + edit) | Dispatch **1–2 focused subagents** (e.g., 1 implementer + 1 verifier/reviewer, or 2 disjoint file owners). |
-| **Large** (multi-module feature, broad research, full milestone) | Dispatch **2–4 parallel subagents** split strictly by non-overlapping directory/module boundaries. Never overlap writes on the same file. |
+| Slice Type | Effort & Model Routing | Antigravity | Codex CLI | Claude Code |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tiny** (1 file, <30 lines, typo/doc tweak) | Run directly in parent agent (**0 subagents**). | — | — | — |
+| **Bounded / Mechanical** (scaffolds, stubs, YAML, search, formatting) | **`low` effort** — fast/light model, auto-escalates to `medium` after 2 failures or ambiguity. | `Model: "flash"` | `reasoning_effort: low` | `haiku` (`low`) |
+| **Engineering / Complex** (core logic, refactors, security, debugging, tests, review) | **`medium` effort** — balanced capable model. | `Model: "inherit"` | `reasoning_effort: medium` | `sonnet` (`medium`) |
 
 **Subagent Rules:**
-- Every subagent prompt MUST include: exact owned files/paths, exact goal, constraints, required verification command, and concise output format.
+- Every subagent prompt MUST include: exact owned files/paths, exact forbidden paths, exact goal, constraints, required verification command, and concise output format.
 - **No overlapping file edits** across sibling subagents.
+- **Parallel swarm cap:** 2–4 parallel subagents for medium/large tasks; max spawn depth = 1 unless explicitly approved by user.
+- **Auto-escalation:** If a `low`-effort subagent fails twice, hits ambiguity, or outgrows its slice, escalate it to `medium` effort with the failure output attached.
 - **Parent agent owns integration:** review diffs, run combined verification tests, update version/changelog, and commit.
-- **Use medium effort** — avoid excessive recursive spawning (max depth = 1 unless explicitly approved by user).
 
 ---
 

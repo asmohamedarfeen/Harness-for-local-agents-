@@ -1,0 +1,53 @@
+{
+  "version": "1.0",
+  "hooks": {
+    "SessionStart": [
+      {
+        "name": "session-status-and-version",
+        "command": "python -c \"import pathlib, subprocess; print('BRANCH:', subprocess.check_output(['git', 'branch', '--show-current'], text=True).strip()); print('VERSION:', pathlib.Path('VERSION').read_text(encoding='utf-8').strip() if pathlib.Path('VERSION').exists() else 'uninitialized'); print(subprocess.check_output(['git', 'status', '--short'], text=True).strip() or 'CLEAN')\""
+      }
+    ],
+    "PreEdit": [
+      {
+        "name": "require-non-main-branch",
+        "command": "python -c \"import subprocess, sys; b = subprocess.check_output(['git', 'branch', '--show-current'], text=True).strip(); sys.exit(0 if b and b != 'main' else (print('BLOCKED: Create a feature/fix/docs branch before editing code.') or 1))\""
+      }
+    ],
+    "PostEdit": [
+      {
+        "name": "verify-no-secrets-post-edit",
+        "command": "python scripts/verify_no_secrets.py"
+      },
+      {
+        "name": "verify-no-egress-post-edit",
+        "command": "python scripts/verify_no_egress.py"
+      }
+    ],
+    "PreCommit": [
+      {
+        "name": "verify-no-secrets",
+        "command": "python scripts/verify_no_secrets.py"
+      },
+      {
+        "name": "verify-no-egress",
+        "command": "python scripts/verify_no_egress.py"
+      },
+      {
+        "name": "verify-conventional-commit",
+        "command": "python scripts/verify_conventional_commit.py .git/COMMIT_EDITMSG"
+      }
+    ],
+    "PostCommit": [
+      {
+        "name": "append-version-ledger",
+        "command": "python -c \"import pathlib, subprocess; line = subprocess.check_output(['git', 'log', '-1', '--pretty=format:%h | %ad | %an | %s', '--date=short'], text=True).strip(); ver = pathlib.Path('VERSION').read_text(encoding='utf-8').strip() if pathlib.Path('VERSION').exists() else '0.0.0'; p = pathlib.Path('docs/VERSION_LEDGER.md'); p.parent.mkdir(parents=True, exist_ok=True); existing = p.read_text(encoding='utf-8') if p.exists() else '# Version Ledger\\n\\n| Commit | Date | Author | Summary | Version |\\n| :--- | :--- | :--- | :--- | :--- |\\n'; p.write_text(existing + f'{line} | {ver}\\n', encoding='utf-8')\""
+      }
+    ],
+    "SessionEnd": [
+      {
+        "name": "session-end-summary",
+        "command": "python -c \"import subprocess; print(subprocess.check_output(['git', 'status', '--short'], text=True).strip() or 'CLEAN'); print(subprocess.check_output(['git', 'log', '-3', '--oneline'], text=True).strip())\""
+      }
+    ]
+  }
+}

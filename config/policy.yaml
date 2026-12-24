@@ -1,0 +1,146 @@
+# Deny-First Security Policy, RBAC Matrix, Permission Modes & Sandbox Limits
+# Enforces 6-stage gate: Hooks -> Deny -> Ask -> Role/Mode -> Allow -> Sandbox
+
+version: "1.0"
+
+evaluation_order:
+  - hooks
+  - deny
+  - ask
+  - role_mode
+  - allow
+  - sandbox
+
+sovereignty:
+  allow_external_egress: false
+  allowed_hosts:
+    - "127.0.0.1"
+    - "localhost"
+    - "host.docker.internal"
+    - "vllm-text"
+    - "vllm-vl"
+    - "ocr-gpu"
+    - "postgres"
+  offline_env:
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    DO_NOT_TRACK: "1"
+
+sandbox_limits:
+  network: "none"
+  cap_drop:
+    - "ALL"
+  no_new_privileges: true
+  read_only_rootfs: true
+  max_cpu_cores: 2.0
+  max_memory_mb: 2048
+  max_pids: 128
+  timeout_s: 120
+
+rules:
+  DENY:
+    - id: deny_destructive_shell
+      patterns:
+        - "rm -rf /"
+        - "mkfs"
+        - "dd if="
+        - ":(){:|:&};:"
+      reason: "Destructive system operation prohibited."
+    - id: deny_network_tools
+      patterns:
+        - "curl "
+        - "wget "
+        - "ssh "
+        - "scp "
+        - "nc "
+        - "ncat "
+      reason: "External network egress tools are strictly blocked."
+    - id: deny_sensitive_paths
+      paths:
+        - "/etc/**"
+        - "/root/**"
+        - "**/.env"
+        - "**/.env.*"
+        - "**/*.pem"
+        - "**/*.key"
+      exclude_paths:
+        - "**/.env.example"
+      reason: "Access to system directories, secrets, or private keys is denied."
+
+  ASK:
+    - id: ask_overwrite_deliverable
+      tools:
+        - "docx.create_from_template"
+        - "xlsx.build_workbook"
+        - "fs.write"
+      condition: "target_exists_or_export"
+      reason: "Confirm before creating or overwriting deliverables."
+    - id: ask_shell_exec
+      tools:
+        - "shell.exec"
+      reason: "Human approval required before running shell commands."
+    - id: ask_python_exec
+      tools:
+        - "python.exec"
+      reason: "Approval required outside sandbox_auto mode."
+
+  ALLOW:
+    - id: allow_read_safe
+      tools:
+        - "fs.read"
+        - "fs.search"
+        - "kb.search"
+        - "tools.load"
+        - "skill.read"
+        - "pdf.inspect"
+        - "pdf.ocr_page"
+        - "pid.tile_image"
+        - "vision.analyze_tile"
+      reason: "Read-only inspection and local OCR/RAG tools are safe."
+
+rbac_roles:
+  admin:
+    description: "Full administrative, model configuration, audit, and policy access."
+    allowed_modes: ["plan", "request_review", "sandbox_auto"]
+    can_manage_models: true
+    can_manage_users: true
+    can_view_audit: true
+    can_approve_tasks: true
+  engineer:
+    description: "Standard engineering workbench access for tasks, OCR, calc, and deliverables."
+    allowed_modes: ["plan", "request_review", "sandbox_auto"]
+    can_manage_models: false
+    can_manage_users: false
+    can_view_audit: false
+    can_approve_tasks: true
+  reviewer:
+    description: "Read-only inspection, verification, and deliverable approval."
+    allowed_modes: ["reviewer", "plan"]
+    can_manage_models: false
+    can_manage_users: false
+    can_view_audit: true
+    can_approve_tasks: true
+
+permission_modes:
+  plan:
+    allow_read: true
+    allow_write: false
+    allow_exec: false
+    description: "Read-only discovery, OCR, and planning until approved."
+  request_review:
+    allow_read: true
+    allow_write: "ask"
+    allow_exec: "ask"
+    description: "Default mode; pauses for human approval on writes and execution."
+  sandbox_auto:
+    allow_read: true
+    allow_write: "sandbox_workspace"
+    allow_exec: "sandbox_none_net"
+    ask_on_final_export: true
+    description: "Auto-runs calculations and drafts inside --network none sandbox."
+  reviewer:
+    allow_read: true
+    allow_write: false
+    allow_exec: false
+    allow_verify: true
+    description: "Locked read, verify, and approve mode for reviewers."
