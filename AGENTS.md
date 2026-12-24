@@ -1,7 +1,7 @@
 # AGENT.md — Agent Governance, Hooks, Version Control & Execution Protocol
 
 > **Applies To:** Every AI coding/research agent working on **Sovereign On-Premise Agentic AI Workbench (`LocalCodex`)** — MRPL Problem Statement **26117**.
-> **Core Principle:** **Clarify first. Plan second. Delegate smartly at medium effort. Track every version. Enforce hooks on every step.**
+> **Core Principle:** **Clarify first. Plan second. Delegate smartly in parallel with auto-routed low/medium effort. Track every version. Enforce hooks on every step.**
 
 ---
 
@@ -9,7 +9,7 @@
 
 1. **Zero Guessing (Clarify Repeatedly):** Before designing architecture, creating specs, or modifying ANY code file, identify **every ambiguity, edge case, missing constraint, and tradeoff**. Ask the user directly. If an answer reveals a new doubt or leaves something partial, **ask again** until clarity is 100% confirmed. **Never assume and silently code.**
 2. **Plan Before Every Execution:** Write an explicit, step-by-step plan (scope, files to touch, subagent slices, hooks/checks, rollback point, version bump) and get confirmation **before** executing non-trivial design or code changes.
-3. **Medium-Effort Subagent Execution:** Use subagents deliberately at **medium effort** to execute bounded, independent slices of a plan—avoid both monolithic single-agent marathons and wasteful over-spawning.
+3. **Auto-Routed Parallel Subagent Execution:** Use parallel subagents across disjoint slices, auto-routing each slice between **`low`** and **`medium`** effort (and switching models accordingly across Antigravity, Codex CLI, and Claude Code)—avoid both monolithic single-agent marathons and wasteful over-spawning.
 4. **Maintain Every Version:** Every meaningful change must be versioned in Git with clean branches, Conventional Commits, semantic tags (`vX.Y.Z`), and an updated `CHANGELOG.md` / version ledger. **Never lose history, never amend published commits, never force-push.**
 5. **Lifecycle Hooks Always Active:** Respect every configured hook before planning, editing, committing, and closing a session. If a hook fails, **fix the root cause**—never bypass hooks with `--no-verify`.
 6. **Sovereign Zero-Egress Integrity:** No hardcoded secrets, no `.env` commits, no external API/CDN/Google Fonts dependencies, no hidden telemetry. Everything must run offline on **MacBook M4 Pro (24 GB Metal)** and **NVIDIA CUDA (vLLM V1)**.
@@ -29,7 +29,7 @@ flowchart TD
     PLAN --> PLAN_OK{"User Approved Plan?"}
     PLAN_OK -- "No / Changes" --> ASK
     PLAN_OK -- "Yes" --> BRANCH["Git Checkpoint: Create Branch (feat/fix/refactor/docs)"]
-    BRANCH --> DELEGATE["Delegate Bounded Slices to Subagents (Medium Effort)"]
+    BRANCH --> DELEGATE["Delegate Bounded Slices to Parallel Subagents (Auto-Routed Low/Medium Effort)"]
     DELEGATE --> HOOK_EDIT["Hooks: PreEdit -> Edit -> PostEdit (Lint/Format/Typecheck)"]
     HOOK_EDIT --> VERIFY["Verify Tests + Sovereignty Check (0 External Calls)"]
     VERIFY --> PASS{"All Gates Green?"}
