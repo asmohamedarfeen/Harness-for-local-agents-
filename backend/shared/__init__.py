@@ -4,14 +4,9 @@ from __future__ import annotations
 
 from backend.shared.types import (
     AccessMode,
-    EffortLevel,
     HardwareBackend,
     ModelRole,
-    RoutingDecision,
-    SubtaskResult,
-    SubtaskSpec,
     SwapPolicy,
-    SwarmEvent,
     TaskStatus,
 )
 from backend.shared.utils import (
@@ -24,14 +19,9 @@ from backend.shared.utils import (
 
 __all__ = [
     "AccessMode",
-    "EffortLevel",
     "HardwareBackend",
     "ModelRole",
-    "RoutingDecision",
-    "SubtaskResult",
-    "SubtaskSpec",
     "SwapPolicy",
-    "SwarmEvent",
     "TaskStatus",
     "is_allowed_local_url",
     "new_id",

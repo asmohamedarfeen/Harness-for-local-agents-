@@ -17,8 +17,6 @@ profiles:
   cuda-48gb: config/profiles/cuda-48gb.yaml
   cuda-80gb: config/profiles/cuda-80gb.yaml
 
-effort_routing: config/profiles/effort_routing.yaml
-
 roles:
   - planner
   - coder

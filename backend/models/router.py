@@ -1,10 +1,9 @@
-"""VRAM-aware local model router coordinating effort routing, adapters, and swaps."""
+"""VRAM-aware local model router for role-based open-weight inference."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -14,38 +13,32 @@ from backend.core.logging import get_logger, log_event
 from backend.models.adapters.base import ModelAdapter
 from backend.models.adapters.ollama import OllamaAdapter
 from backend.models.adapters.vllm import VLLMAdapter
-from backend.models.effort_router import EffortAutoRouter
-from backend.shared.types import ModelRole, RoutingDecision, SubtaskSpec, SwapPolicy
+from backend.shared.types import ModelRole, SwapPolicy
 
 ModelSwitchCallback = Callable[[dict[str, Any]], Any]
 
 
 class ModelRouter:
-    """Routes subtasks to local open-weight models while respecting VRAM swap policies."""
+    """Routes logical roles to local open-weight models while respecting VRAM swap policies."""
 
     def __init__(
         self,
         config: WorkbenchConfig,
         *,
-        effort_router: EffortAutoRouter | None = None,
         adapters: dict[str, ModelAdapter] | None = None,
         logger: logging.Logger | None = None,
-        dry_run: bool | None = None,
+        dry_run: bool = True,
         on_model_switch: ModelSwitchCallback | None = None,
     ) -> None:
         self.config = config
-        self.effort_router = effort_router or EffortAutoRouter(config)
         self.logger = logger or get_logger("localcodex.router", level=config.log_level)
-        self.dry_run = config.swarm.dry_run if dry_run is None else dry_run
+        self.dry_run = dry_run
         self._on_model_switch = on_model_switch
 
         self._swap_lock = asyncio.Lock()
         self.loaded_heavy_models: list[str] = []
         self.active_model_ids: set[str] = set()
         self.swap_count: int = 0
-        self._decision_history: deque[dict[str, Any]] = deque(
-            maxlen=max(1, config.swarm.decision_history_size)
-        )
         self._adapters: dict[str, ModelAdapter] = (
             dict(adapters) if adapters is not None else self._build_default_adapters()
         )
@@ -61,14 +54,12 @@ class ModelRouter:
                 registry[key] = OllamaAdapter(
                     base_url=spec.base_url,
                     dry_run=self.dry_run,
-                    timeout_s=self.config.effort.medium_timeout_s,
                     tool_grammar=spec.tool_grammar,
                 )
             elif spec.provider in {"vllm", "onnx-cuda"}:
                 registry[key] = VLLMAdapter(
                     base_url=spec.base_url,
                     dry_run=self.dry_run,
-                    timeout_s=self.config.effort.medium_timeout_s,
                     tool_grammar=spec.tool_grammar,
                     prefix_caching=self.config.hardware.prefix_caching,
                 )
@@ -102,46 +93,23 @@ class ModelRouter:
             context={"role": role.value, "provider": spec.provider, "base_url": spec.base_url},
         )
 
-    def route(self, subtask: SubtaskSpec) -> RoutingDecision:
-        """Compute and record an autonomous routing decision without swapping models."""
-        decision = self.effort_router.decide(subtask)
-        self._decision_history.append(
-            {"subtask_id": subtask.id, **decision.to_dict()}
-        )
-        log_event(
-            self.logger,
-            "effort_routed",
-            subtask_id=subtask.id,
-            effort=decision.effort.value,
-            role=decision.model_role.value,
-            model_id=decision.model_id,
-            confidence=decision.confidence,
-            reason=decision.reason,
-        )
-        return decision
-
     async def ensure_loaded(
         self,
         role: ModelRole,
         *,
         reason: str = "dispatch",
     ) -> tuple[ModelSpec, ModelAdapter, list[str]]:
-        """Ensure the target model for ``role`` is active, enforcing swap policy atomically.
-
-        Returns ``(spec, adapter, evicted_model_ids)``.
-        """
+        """Ensure the target model for ``role`` is active, enforcing swap policy atomically."""
         spec = self.config.get_model(role)
         adapter = self.get_adapter(role)
         evicted: list[str] = []
 
         async with self._swap_lock:
-            already_active = spec.model_id in self.active_model_ids
-            if already_active:
+            if spec.model_id in self.active_model_ids:
                 return spec, adapter, evicted
 
             policy = self.config.hardware.swap_policy
             if policy == SwapPolicy.SINGLE_ACTIVE_HEAVY and spec.is_heavy:
-                # Unload any previously resident heavy model before loading the new one.
                 for current_id in list(self.loaded_heavy_models):
                     if current_id == spec.model_id:
                         continue
@@ -183,11 +151,6 @@ class ModelRouter:
 
         return spec, adapter, evicted
 
-    @property
-    def decision_history(self) -> list[dict[str, Any]]:
-        """Return a snapshot list of recent routing decisions."""
-        return list(self._decision_history)
-
     def status(self) -> dict[str, Any]:
         """Return a structured diagnostic snapshot of router state."""
         return {
@@ -199,5 +162,4 @@ class ModelRouter:
             "loaded_heavy_models": list(self.loaded_heavy_models),
             "active_model_ids": sorted(self.active_model_ids),
             "registered_adapters": sorted(self._adapters.keys()),
-            "decisions_recorded": len(self._decision_history),
         }

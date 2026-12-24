@@ -1,7 +1,7 @@
 # LocalCodex Developer Structure & Debugging Guide
 
-> **Audience:** Engineers extending **LocalCodex** (MRPL Problem Statement 26117).
-> **Companion Specs:** [ARCHITECTURE.md](../ARCHITECTURE.md) · [PRD.md](../PRD.md) · [Implementation Plan](./plans/2026-12-24-scaffold-swarm-effort-router.md)
+> **Audience:** Engineers extending **LocalCodex** (MRPL Problem Statement 26117).  
+> **Companion Specs:** [ARCHITECTURE.md](../ARCHITECTURE.md) · [PRD.md](../PRD.md) · [Agent Routing Policy](../.agents/ROUTING.md)
 
 ---
 
@@ -9,20 +9,22 @@
 
 ```text
 Harness-for-local-agents-/
+├── .agents/                          # Coding-agent governance (NOT part of LocalCodex runtime)
+│   ├── hooks.json                    # Lifecycle hooks (SessionStart, PreEdit, PostEdit, PreCommit...)
+│   ├── swarm-routing.yaml            # Auto-routed low/medium effort & model policy (Antigravity/Codex/Claude)
+│   └── ROUTING.md                    # Human/agent guide to parallel swarm & auto-escalation rules
 ├── backend/
 │   ├── __init__.py
-│   ├── main.py                       # FastAPI daemon entrypoint & health/router wiring
-│   ├── core/                         # Shared infrastructure (config, errors, logging, debug)
-│   │   ├── config.py                 # Loads config/models.yaml + hardware/effort profiles
+│   ├── main.py                       # Entrypoint & AppContext wiring (config, logger, tracer, router)
+│   ├── core/                         # Shared infrastructure (config, errors, logging, debug tracing)
+│   │   ├── config.py                 # Loads hardware profiles & validates loopback/internal URLs
 │   │   ├── debug.py                  # DebugTracer, DebugSpan, trace_span() ring buffer
-│   │   ├── errors.py                 # Typed domain exceptions (ModelRoutingError, ModelSwapError, ...)
-│   │   └── logging.py                # Structured JSON/key-value logging with trace_id correlation
-│   ├── shared/                       # Shared dataclasses & stdlib helpers (SubtaskSpec, RoutingDecision, etc.)
-│   ├── models/                       # Local inference routing & engine adapters
-│   │   ├── effort_router.py          # EffortAutoRouter (LOW vs MEDIUM + automatic escalation)
-│   │   ├── router.py                 # ModelRouter (VRAM swap lock, decision_history, status)
+│   │   ├── errors.py                 # Typed domain exceptions (ConfigurationError, SovereigntyViolationError, ...)
+│   │   └── logging.py                # Structured JSON logging with trace_id correlation
+│   ├── shared/                       # Shared enums (ModelRole, HardwareBackend, SwapPolicy, ...) & helpers
+│   ├── models/                       # VRAM-aware role-based local model router & adapters
+│   │   ├── router.py                 # ModelRouter (single_active_heavy swap lock vs concurrent_resident)
 │   │   └── adapters/                 # OllamaAdapter (Metal/GBNF) & VLLMAdapter (CUDA/APC/XGrammar)
-│   ├── swarm/                        # Hardware-aware parallel sub-agent scheduler & aggregator
 │   │
 │   │   # --- Uniform Feature Modules (11 independent domain slices) ---
 │   ├── auth/                         # Local JWT issuance + RBAC (admin / engineer / reviewer)
@@ -44,13 +46,13 @@ Harness-for-local-agents-/
 │       ├── layouts/                  # SovereignShell (sidebar + canvas + zero-egress proof badge)
 │       ├── hooks/                    # useAgentStream, usePermissions, useEgressStatus
 │       ├── services/                 # REST + WebSocket clients ONLY
-│       ├── store/                    # Sessions, tasks, model/effort badges, artifacts
+│       ├── store/                    # Sessions, tasks, model badges, artifacts
 │       ├── routes/                   # Role-gated routes
 │       └── utils/                    # Pure display & SHA-256 helpers
 ├── config/
 │   ├── models.yaml                   # Top-level hardware detection & profile index
 │   ├── policy.yaml                   # Deny-first rules & RBAC capability matrix
-│   ├── profiles/                     # metal-24gb.yaml, cuda-24gb/48gb/80gb.yaml, effort_routing.yaml
+│   ├── profiles/                     # metal-24gb.yaml, cuda-24gb.yaml, cuda-48gb.yaml, cuda-80gb.yaml
 │   └── skills/                       # Progressive SKILL.md SOP playbooks + .hook-trust SHA-256 rules
 ├── db/                               # migrations/, schema/, seed/ (PostgreSQL + pgvector)
 ├── deploy/                           # docker/, compose/, nginx/, scripts/ (mac-metal & linux-cuda)
@@ -84,63 +86,33 @@ api.py  ──▶  service.py  ──▶  repository.py  ◀──  schemas.py
 
 ---
 
-## 3. Autonomous Effort & Model Auto-Routing (`EffortAutoRouter` + `ModelRouter`)
+## 3. Coding Agents vs. Product Runtime
 
-Instead of forcing users to manually pick a model or reasoning budget, `EffortAutoRouter` (`backend/models/effort_router.py`) inspects each `SubtaskSpec` deterministically using rules in `config/profiles/effort_routing.yaml`:
-
-```mermaid
-flowchart TD
-    IN["SubtaskSpec (prompt, attachments, has_tools, overrides)"] --> SIG["Extract Signals (vision, code, planner, fast, prompt_chars)"]
-    SIG -->|"Attachments or vision/OCR cues"| MED_VL["Effort: MEDIUM | Role: vision"]
-    SIG -->|"Code, calc, formula, XLSX cues"| MED_COD["Effort: MEDIUM | Role: coder"]
-    SIG -->|"Plan, approval note, DOCX, audit, >600 chars, tools"| MED_PLN["Effort: MEDIUM | Role: planner"]
-    SIG -->|"Short lookup, summary, format, JSON fix (<=600 chars)"| LOW_FST["Effort: LOW | Role: fast"]
-    LOW_FST -->|"Runtime failure >= 2 OR confidence < 0.65"| ESC["should_escalate() -> escalate() to MEDIUM (planner/coder/vision)"]
-```
-
-- **Low Effort (`EffortLevel.LOW`):** Uses the `fast` (or `embedder`) role with tighter budgets (`max_turns=4`, `token_budget=2048`, `timeout_s=30` in `effort_routing.yaml`).
-- **Medium Effort (`EffortLevel.MEDIUM`):** Uses specialist roles (`planner`, `coder`, `vision`) with fuller budgets (`max_turns=12`, `token_budget=8192`, `timeout_s=180`).
-- **Automatic Escalation (`LOW -> MEDIUM`):** When a `LOW`-effort run fails (`failure_count >= escalate_after_failures`) or returns low confidence (`< low_confidence_threshold`, default `0.65`), `EffortAutoRouter.should_escalate()` triggers `EffortAutoRouter.escalate()`, upgrading the subtask to `MEDIUM` on the best specialist role and recording `escalated_from` + `escalation_reason` in `RoutingDecision.signals`.
+| Layer | Lives In | Purpose |
+| :--- | :--- | :--- |
+| **Coding-agent swarm & auto-effort routing** | `.agents/swarm-routing.yaml`, `.agents/ROUTING.md`, `AGENTS.md` | Governs **Antigravity**, **Codex CLI**, and **Claude Code** when running parallel sub-agents (`low` vs `medium` effort + model switching + escalation). |
+| **Product local LLM routing** | `backend/models/router.py`, `config/profiles/*.yaml` | Governs **LocalCodex's** own open-weight models (`planner`, `coder`, `vision`, `fast`, `embedder`) and VRAM swap policy (`single_active_heavy` vs `concurrent_resident`). |
 
 ---
 
-## 4. Hardware-Aware Parallel Swarm Scheduling
+## 4. Step-by-Step Debugging Checklist
 
-`ModelRouter.ensure_loaded()` (`backend/models/router.py`) enforces the active hardware profile's `SwapPolicy` under an atomic `asyncio.Lock` (`_swap_lock`), while the swarm scheduler adapts worker concurrency:
-
-| Hardware Profile | `swap_policy` | Swarm Execution Strategy | Why |
-| :--- | :--- | :--- | :--- |
-| **`metal-24gb`** (M4 Pro 24 GB) / **`cuda-24gb`** | `single_active_heavy` | **Role-batched execution** (`batch_by_role_when_swapping: true`, max 2 workers): run `vision` / OCR subtasks together first, unload heavy model once, then run `planner` / `coder` subtasks. | Prevents SSD/VRAM model swap thrashing and OOM on 24 GB memory ceilings. |
-| **`cuda-48gb`** / **`cuda-80gb+`** | `concurrent_resident` | **Parallel execution** (up to 4 workers concurrently): `vision`, `planner`, `coder`, and `fast` stay resident in GPU VRAM simultaneously with vLLM APC + XGrammar. | Zero swap latency; full multi-worker throughput. |
-
----
-
-## 5. Step-by-Step Debugging Checklist
-
-When a task, model swap, or swarm run misbehaves, inspect signals in this order:
-
-1. **Follow `trace_id`:** Check structured logs (`backend/core/logging.py`) for the failing request's `trace_id`, `task_id`, and `subtask_id`.
-2. **Inspect `DebugTracer` Spans:** Call `tracer.spans_for_trace(trace_id)` (or `tracer.to_list()`) in `backend/core/debug.py` to view nested `DebugSpan` timings (`parent_span_id`, `duration_ms`, `status`, `error`).
-3. **Inspect Swarm Schedule (`explain_plan`):** Before/during swarm execution, inspect the scheduler's `explain_plan` output to confirm whether subtasks were grouped by role (`single_active_heavy`) or dispatched concurrently (`concurrent_resident`).
-4. **Inspect `ModelRouter.decision_history` & `status()`:** Read `router.decision_history` to see every `RoutingDecision` (`effort`, `model_role`, `model_id`, `reason`, `confidence`, `signals`, `escalated_from`), and `router.status()` to check `swap_count` and `loaded_heavy_models`.
-5. **Inspect Typed Event Stream & Rollout:** Check `/ws/tasks/{id}` (`stream-json` events: `model_selected`, `thought_delta`, `tool_call`, `permission_ask`, `tool_result`, `egress_snapshot`) and `audit/rollouts/<task_id>.jsonl` (`AuditService.verify_chain`).
-6. **Verify Zero-Egress Gate:** Check `NetworkMonitorService.get_status()` (`external_calls` must remain `0`) and run `python scripts/verify_no_egress.py` + `python scripts/verify_no_secrets.py`.
+1. **Follow `trace_id`:** Check structured JSON logs (`backend/core/logging.py`) for the failing request's `trace_id` and `task_id`.
+2. **Inspect `DebugTracer` Spans:** Call `tracer.to_list()` in `backend/core/debug.py` to view nested `DebugSpan` timings (`parent_span_id`, `duration_ms`, `status`, `error`).
+3. **Check `ModelRouter.status()`:** Inspect `swap_count`, `loaded_heavy_models`, `active_model_ids`, and `registered_adapters`.
+4. **Verify Sovereignty Gates:** Run `python scripts/verify_no_egress.py` and `python scripts/verify_no_secrets.py`.
+5. **Run Unit Tests Offline:** `python -m unittest discover -s testing/backend/unit -v`.
 
 ---
 
-## 6. Extending LocalCodex Safely
+## 5. Extending LocalCodex Safely
 
 ### Adding a New Backend Feature Module
-1. Create `backend/<new_module>/` with the standard 5 files: `__init__.py`, `schemas.py`, `repository.py`, `service.py`, `api.py`.
+1. Create `backend/<new_module>/` with the 5 standard files (`__init__.py`, `schemas.py`, `repository.py`, `service.py`, `api.py`).
 2. Keep `schemas.py` pure stdlib `@dataclass(slots=True)` and inject `repository` + `logger` into `<Module>Service`.
 3. Add unit tests in `testing/backend/unit/` using an in-memory fake repository, then wire routes in `backend/main.py` and `config/policy.yaml`.
 
 ### Adding a New Open-Weight Model (Zero App Code Changes)
 1. Pre-load weights locally (GGUF/MLX for Ollama or AWQ/FP8 for vLLM — never pull at runtime).
-2. Update the target role entry (`planner`, `coder`, `vision`, `fast`, `embedder`) in the relevant `config/profiles/<profile>.yaml`, setting `model_id`, `context_limit`, `tool_grammar` (`gbnf` or `xgrammar`), and `tool_call_parser` (for vLLM).
-3. Run the unit & routing smoke tests to verify `ModelRouter.status()` and tool JSON validity.
-
-### Adding a New `SKILL.md` SOP Playbook
-1. Create `config/skills/<skill-name>/SKILL.md` following `config/skills/README.md` (concise frontmatter, zero external URLs, offline SOP steps).
-2. If the skill includes helper scripts, record their SHA-256 checksums in `.hook-trust` so the Harness `PreTool` trust check passes.
-3. Reference `skill_id` in task submissions or allow `skill.read` (`skill_mcp`) to lazy-load it on demand.
+2. Update the target role entry in `config/profiles/<profile>.yaml`.
+3. Run `python -m unittest discover -s testing/backend/unit -v` and `python -m backend.main`.

@@ -73,21 +73,22 @@ Every plan must live in chat (for small tasks) or in a versioned markdown plan (
 
 ---
 
-## 5. Subagent Execution Policy (Medium Effort)
+## 5. Subagent Execution Policy (Auto-Routed Low/Medium Effort & Parallel Swarm)
 
-Use subagents with **medium effort**—structured enough for real parallelism and context cleanliness, disciplined enough to avoid chaos or unnecessary token burn.
+Use **parallel subagents** split strictly across disjoint file ownership, with the **parent orchestrator agent** automatically routing each slice between **`low` effort** and **`medium` effort** (and switching models accordingly across **Antigravity**, **Codex CLI**, and **Claude Code**). Full machine-readable policy lives in `.agents/swarm-routing.yaml` and `.agents/ROUTING.md`.
 
-| Task Size | Subagent Strategy (Medium Effort) |
-| :--- | :--- |
-| **Tiny** (1 file, <30 lines, typo/doc tweak) | Execute directly in the main agent. **0 subagents.** |
-| **Small–Medium** (2–4 independent files/modules or quick lookup + edit) | Dispatch **1–2 focused subagents** (e.g., 1 implementer + 1 verifier/reviewer, or 2 disjoint file owners). |
-| **Large** (multi-module feature, broad research, full milestone) | Dispatch **2–4 parallel subagents** split strictly by non-overlapping directory/module boundaries. Never overlap writes on the same file. |
+| Slice Type | Effort & Model Routing | Antigravity | Codex CLI | Claude Code |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tiny** (1 file, <30 lines, typo/doc tweak) | Run directly in parent agent (**0 subagents**). | — | — | — |
+| **Bounded / Mechanical** (scaffolds, stubs, YAML, search, formatting) | **`low` effort** — fast/light model, auto-escalates to `medium` after 2 failures or ambiguity. | `Model: "flash"` | `reasoning_effort: low` | `haiku` (`low`) |
+| **Engineering / Complex** (core logic, refactors, security, debugging, tests, review) | **`medium` effort** — balanced capable model. | `Model: "inherit"` | `reasoning_effort: medium` | `sonnet` (`medium`) |
 
 **Subagent Rules:**
-- Every subagent prompt MUST include: exact owned files/paths, exact goal, constraints, required verification command, and concise output format.
+- Every subagent prompt MUST include: exact owned files/paths, exact forbidden paths, exact goal, constraints, required verification command, and concise output format.
 - **No overlapping file edits** across sibling subagents.
+- **Parallel swarm cap:** 2–4 parallel subagents for medium/large tasks; max spawn depth = 1 unless explicitly approved by user.
+- **Auto-escalation:** If a `low`-effort subagent fails twice, hits ambiguity, or outgrows its slice, escalate it to `medium` effort with the failure output attached.
 - **Parent agent owns integration:** review diffs, run combined verification tests, update version/changelog, and commit.
-- **Use medium effort** — avoid excessive recursive spawning (max depth = 1 unless explicitly approved by user).
 
 ---
 

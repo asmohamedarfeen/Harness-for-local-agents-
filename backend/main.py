@@ -1,4 +1,4 @@
-"""Backend entrypoint wiring core config, logging, routers, and the parallel swarm engine."""
+"""Backend entrypoint wiring core config, logging, debug tracer, and model router."""
 
 from __future__ import annotations
 
@@ -11,25 +11,17 @@ from typing import Any
 from backend.core.config import WorkbenchConfig, load_config
 from backend.core.debug import DebugTracer
 from backend.core.logging import get_logger
-from backend.models.effort_router import EffortAutoRouter
 from backend.models.router import ModelRouter
-from backend.swarm.events import SwarmEventBus
-from backend.swarm.orchestrator import SwarmOrchestrator
-from backend.swarm.scheduler import SwarmScheduler
 
 
 @dataclass(slots=True)
 class AppContext:
-    """Dependency container holding initialized core, model-routing, and swarm components."""
+    """Dependency container holding initialized core and model-routing components."""
 
     config: WorkbenchConfig
     logger: logging.Logger
     tracer: DebugTracer
-    event_bus: SwarmEventBus
-    effort_router: EffortAutoRouter
     model_router: ModelRouter
-    scheduler: SwarmScheduler
-    swarm_orchestrator: SwarmOrchestrator
 
     def diagnostic_summary(self) -> dict[str, Any]:
         """Return a JSON-serializable startup diagnostic summary."""
@@ -58,47 +50,29 @@ def create_app_context(
     profile: str | None = None,
     *,
     config_path: str | Path | None = None,
-    dry_run: bool | None = None,
-    log_level: str | None = None,
+    dry_run: bool = True,
 ) -> AppContext:
-    """Construct and wire all Slice B backend components using pure standard library code."""
-    config = load_config(profile=profile, config_path=config_path, log_level=log_level)
+    """Build a ready-to-use ``AppContext`` for the active hardware profile."""
+    config = load_config(profile, config_path=config_path)
     logger = get_logger("localcodex", level=config.log_level)
     tracer = DebugTracer()
-    event_bus = SwarmEventBus(max_history=config.swarm.event_history_size)
-    effort_router = EffortAutoRouter(config)
     model_router = ModelRouter(
         config,
-        effort_router=effort_router,
-        logger=logger,
+        logger=get_logger("localcodex.router", level=config.log_level),
         dry_run=dry_run,
-    )
-    scheduler = SwarmScheduler(config)
-    swarm_orchestrator = SwarmOrchestrator(
-        config,
-        model_router,
-        scheduler=scheduler,
-        event_bus=event_bus,
-        tracer=tracer,
-        logger=logger,
     )
     return AppContext(
         config=config,
         logger=logger,
         tracer=tracer,
-        event_bus=event_bus,
-        effort_router=effort_router,
         model_router=model_router,
-        scheduler=scheduler,
-        swarm_orchestrator=swarm_orchestrator,
     )
 
 
 def main() -> int:
-    """Print a clean startup diagnostic summary without requiring FastAPI."""
+    """Print startup diagnostics for the selected hardware profile."""
     ctx = create_app_context()
-    summary = ctx.diagnostic_summary()
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(ctx.diagnostic_summary(), indent=2))
     return 0
 
 

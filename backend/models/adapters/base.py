@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from backend.core.errors import SovereigntyViolationError
-from backend.shared.types import EffortLevel
 from backend.shared.utils import is_allowed_local_url
 
 
@@ -17,7 +16,6 @@ class AdapterRequest:
 
     model_id: str
     prompt: str
-    effort: EffortLevel = EffortLevel.LOW
     max_tokens: int = 2048
     temperature: float = 0.2
     attachments: tuple[str, ...] = ()

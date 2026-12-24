@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -75,61 +75,11 @@ class HardwareConfig:
 
 
 @dataclass(slots=True)
-class EffortPolicy:
-    """Budgets and escalation thresholds used by the autonomous effort auto-router."""
-
-    low_max_turns: int = 4
-    low_token_budget: int = 2048
-    low_timeout_s: float = 60.0
-    medium_max_turns: int = 12
-    medium_token_budget: int = 8192
-    medium_timeout_s: float = 180.0
-    low_confidence_threshold: float = 0.55
-    escalate_after_failures: int = 1
-    allow_hint_override: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize effort routing budgets."""
-        return {
-            "low_max_turns": self.low_max_turns,
-            "low_token_budget": self.low_token_budget,
-            "low_timeout_s": self.low_timeout_s,
-            "medium_max_turns": self.medium_max_turns,
-            "medium_token_budget": self.medium_token_budget,
-            "medium_timeout_s": self.medium_timeout_s,
-            "low_confidence_threshold": self.low_confidence_threshold,
-            "escalate_after_failures": self.escalate_after_failures,
-            "allow_hint_override": self.allow_hint_override,
-        }
-
-
-@dataclass(slots=True)
-class SwarmConfig:
-    """Execution bounds and diagnostic buffer sizes for the parallel swarm engine."""
-
-    max_workers: int = 4
-    event_history_size: int = 500
-    decision_history_size: int = 250
-    dry_run: bool = True
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize swarm execution settings."""
-        return {
-            "max_workers": self.max_workers,
-            "event_history_size": self.event_history_size,
-            "decision_history_size": self.decision_history_size,
-            "dry_run": self.dry_run,
-        }
-
-
-@dataclass(slots=True)
 class WorkbenchConfig:
     """Top-level validated configuration object shared across the backend."""
 
     hardware: HardwareConfig
     models: dict[ModelRole, ModelSpec]
-    effort: EffortPolicy = field(default_factory=EffortPolicy)
-    swarm: SwarmConfig = field(default_factory=SwarmConfig)
     log_level: str = "INFO"
 
     def get_model(self, role: ModelRole) -> ModelSpec:
@@ -148,11 +98,6 @@ class WorkbenchConfig:
                 "hardware.max_concurrency must be >= 1",
                 context={"max_concurrency": self.hardware.max_concurrency},
             )
-        if self.swarm.max_workers < 1:
-            raise ConfigurationError(
-                "swarm.max_workers must be >= 1",
-                context={"max_workers": self.swarm.max_workers},
-            )
         for role, spec in self.models.items():
             if not is_allowed_local_url(spec.base_url):
                 raise SovereigntyViolationError(
@@ -169,8 +114,6 @@ class WorkbenchConfig:
         return {
             "log_level": self.log_level,
             "hardware": self.hardware.to_dict(),
-            "effort": self.effort.to_dict(),
-            "swarm": self.swarm.to_dict(),
             "models": {role.value: spec.to_dict() for role, spec in self.models.items()},
         }
 
@@ -247,7 +190,6 @@ def _builtin_profiles() -> dict[str, WorkbenchConfig]:
                     dimensions=768,
                 ),
             },
-            swarm=SwarmConfig(max_workers=2),
         ),
         "cuda-24gb": WorkbenchConfig(
             hardware=HardwareConfig(
@@ -319,7 +261,6 @@ def _builtin_profiles() -> dict[str, WorkbenchConfig]:
                     dimensions=1024,
                 ),
             },
-            swarm=SwarmConfig(max_workers=3),
         ),
         "cuda-48gb": WorkbenchConfig(
             hardware=HardwareConfig(
@@ -391,7 +332,6 @@ def _builtin_profiles() -> dict[str, WorkbenchConfig]:
                     dimensions=1024,
                 ),
             },
-            swarm=SwarmConfig(max_workers=12),
         ),
         "cuda-80gb": WorkbenchConfig(
             hardware=HardwareConfig(
@@ -463,7 +403,6 @@ def _builtin_profiles() -> dict[str, WorkbenchConfig]:
                     dimensions=1024,
                 ),
             },
-            swarm=SwarmConfig(max_workers=24),
         ),
     }
 
@@ -563,29 +502,6 @@ def _apply_yaml_overrides(config: WorkbenchConfig, data: dict[str, Any]) -> None
             config.hardware.prefix_caching = bool(hw_data["prefix_caching"])
         if "memory_budget_gb" in hw_data and hw_data["memory_budget_gb"] is not None:
             config.hardware.memory_budget_gb = float(hw_data["memory_budget_gb"])
-
-    effort_data = data.get("effort")
-    if isinstance(effort_data, dict):
-        for field_name in (
-            "low_max_turns",
-            "low_token_budget",
-            "low_timeout_s",
-            "medium_max_turns",
-            "medium_token_budget",
-            "medium_timeout_s",
-            "low_confidence_threshold",
-            "escalate_after_failures",
-            "allow_hint_override",
-        ):
-            if field_name in effort_data and effort_data[field_name] is not None:
-                setattr(config.effort, field_name, effort_data[field_name])
-
-    swarm_data = data.get("swarm")
-    if isinstance(swarm_data, dict):
-        if "max_workers" in swarm_data and swarm_data["max_workers"] is not None:
-            config.swarm.max_workers = int(swarm_data["max_workers"])
-        if "dry_run" in swarm_data and swarm_data["dry_run"] is not None:
-            config.swarm.dry_run = bool(swarm_data["dry_run"])
 
     models_data = data.get("models")
     if isinstance(models_data, dict):

@@ -41,8 +41,8 @@ class TestCoreAndSovereignty(unittest.TestCase):
     def test_create_app_context_wires_components(self) -> None:
         ctx = create_app_context("metal-24gb")
         self.assertEqual(ctx.config.hardware.profile, "metal-24gb")
-        self.assertIsNotNone(ctx.swarm_orchestrator)
         self.assertIsNotNone(ctx.model_router)
+        self.assertIsNotNone(ctx.tracer)
 
 
 if __name__ == "__main__":
