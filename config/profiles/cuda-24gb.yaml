@@ -1,0 +1,57 @@
+# Hardware Profile: Single 24 GB NVIDIA CUDA GPU (RTX 4090 / A5000 / L4)
+
+profile_id: cuda-24gb
+
+hardware:
+  backend: cuda
+  swap_policy: single_active_heavy
+  max_concurrency: 2
+  memory_gb: 24
+  gpu_memory_utilization: 0.90
+  prefix_caching: true
+
+models:
+  planner:
+    provider: vllm
+    base_url: http://vllm-text:8000/v1
+    model_id: Qwen/Qwen3-14B-AWQ
+    context_limit: 32768
+    tool_grammar: xgrammar
+    tool_call_parser: hermes
+    quant: awq
+    supports_tools: true
+    vram_gb: 9.5
+  coder:
+    provider: vllm
+    base_url: http://vllm-text:8000/v1
+    model_id: Qwen/Qwen2.5-Coder-14B-Instruct-AWQ
+    context_limit: 32768
+    tool_grammar: xgrammar
+    tool_call_parser: hermes
+    quant: awq
+    supports_tools: true
+    vram_gb: 9.5
+  vision:
+    provider: vllm
+    base_url: http://vllm-vl:8001/v1
+    model_id: Qwen/Qwen2.5-VL-7B-Instruct-AWQ
+    context_limit: 16384
+    supports_vision: true
+    supports_tools: false
+    quant: awq
+    vram_gb: 6.0
+  fast:
+    provider: vllm
+    base_url: http://vllm-text:8000/v1
+    model_id: Qwen/Qwen2.5-3B-Instruct-AWQ
+    context_limit: 16384
+    tool_grammar: xgrammar
+    quant: awq
+    supports_tools: true
+    vram_gb: 2.5
+  embedder:
+    provider: onnx-cuda
+    base_url: http://ocr-gpu:8002
+    model_id: BAAI/bge-m3
+    dimensions: 1024
+    vram_gb: 0.6
