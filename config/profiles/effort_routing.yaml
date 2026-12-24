@@ -1,0 +1,57 @@
+# Autonomous Agent-Decided Effort & Model Routing Rules
+# Routes subtasks between low and medium effort with automatic escalation.
+
+version: "1.0"
+
+efforts:
+  low:
+    default_role: fast
+    allowed_roles:
+      - fast
+      - embedder
+    max_turns: 4
+    token_budget: 2048
+    timeout_s: 30
+    signals:
+      - search
+      - summary
+      - format
+      - classify
+      - rename
+      - json_fix
+      - lookup
+      - quick_check
+
+  medium:
+    default_role: planner
+    allowed_roles:
+      - planner
+      - coder
+      - vision
+    max_turns: 12
+    token_budget: 8192
+    timeout_s: 180
+    signals:
+      - architecture
+      - refactor
+      - debug
+      - calculation
+      - approval_note
+      - docx
+      - xlsx
+      - pid
+      - ocr
+      - multi_step
+      - code_gen
+      - security
+
+escalation:
+  enabled: true
+  escalate_after_failures: 2
+  low_confidence_threshold: 0.65
+  max_effort: medium
+
+swarm:
+  max_workers_concurrent_resident: 4
+  max_workers_single_active_heavy: 2
+  batch_by_role_when_swapping: true

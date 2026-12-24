@@ -1,0 +1,53 @@
+# Hardware Profile: NVIDIA L40S / RTX 6000 Ada / A6000 (48 GB VRAM)
+# Matches ARCHITECTURE.md Section 7.
+
+profile_id: cuda-48gb
+
+hardware:
+  backend: cuda
+  swap_policy: concurrent_resident
+  max_concurrency: 12
+  memory_gb: 48
+  gpu_memory_utilization: 0.90
+  prefix_caching: true
+
+models:
+  planner:
+    provider: vllm
+    base_url: http://vllm-text:8000/v1
+    model_id: Qwen/Qwen3-32B-AWQ
+    context_limit: 65536
+    tool_grammar: xgrammar
+    tool_call_parser: hermes
+    quant: awq
+    supports_tools: true
+  coder:
+    provider: vllm
+    base_url: http://vllm-text:8000/v1
+    model_id: Qwen/Qwen3-32B-AWQ
+    context_limit: 65536
+    tool_grammar: xgrammar
+    tool_call_parser: hermes
+    quant: awq
+    supports_tools: true
+  vision:
+    provider: vllm
+    base_url: http://vllm-vl:8001/v1
+    model_id: Qwen/Qwen2.5-VL-7B-Instruct-AWQ
+    context_limit: 32768
+    supports_vision: true
+    supports_tools: false
+    quant: awq
+  fast:
+    provider: vllm
+    base_url: http://vllm-text:8000/v1
+    model_id: Qwen/Qwen2.5-7B-Instruct-AWQ
+    context_limit: 32768
+    tool_grammar: xgrammar
+    quant: awq
+    supports_tools: true
+  embedder:
+    provider: onnx-cuda
+    base_url: http://ocr-gpu:8002
+    model_id: BAAI/bge-m3
+    dimensions: 1024
