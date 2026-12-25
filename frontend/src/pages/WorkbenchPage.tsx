@@ -65,7 +65,7 @@ const WORKER_PRESETS: Array<{
 ];
 
 function eventTone(eventType: string): BadgeTone {
-  if (eventType === "egress_snapshot") return "green";
+  if (eventType === "egress_snapshot" || eventType === "assistant_response") return "green";
   if (eventType === "model_selected") return "blue";
   if (eventType.includes("error") || eventType.includes("denied")) return "red";
   if (eventType.includes("pending") || eventType.includes("approval")) return "yellow";
@@ -332,6 +332,23 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
               </button>
             </div>
           </div>
+
+          {/* Live Assistant Response Card */}
+          {typeof activeTask.response === "string" && activeTask.response.trim() && (
+            <div className="surface-card space-y-2.5 p-6">
+              <div className="flex items-center justify-between">
+                <Badge tone="green">
+                  Response · {String(activeTask.model_id || "local")}
+                </Badge>
+                <span className="text-[11px] text-[#9b9a97]">
+                  Local loopback inference
+                </span>
+              </div>
+              <p className="whitespace-pre-wrap text-[15px] leading-relaxed text-[#111111]">
+                {activeTask.response}
+              </p>
+            </div>
+          )}
 
           {/* Event Stream */}
           {events.length > 0 && (

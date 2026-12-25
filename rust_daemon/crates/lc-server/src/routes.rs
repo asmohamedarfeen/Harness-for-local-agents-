@@ -12,8 +12,8 @@ use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, ModelRole, TaskHints};
 
 use crate::auth::{
-    extract_json_bool, extract_json_string, issue_jwt, role_from_str, role_to_str, verify_jwt,
-    JwtClaims,
+    extract_json_bool, extract_json_string, extract_json_u64, issue_jwt, role_from_str,
+    role_to_str, verify_jwt, JwtClaims,
 };
 use crate::AppState;
 
@@ -378,6 +378,62 @@ fn handle_login(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse
     HttpResponse::json(200, body)
 }
 
+fn is_live_llm_enabled() -> bool {
+    matches!(
+        std::env::var("LC_DRY_RUN").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE") | Ok("no") | Ok("off")
+    )
+}
+
+fn call_local_ollama(model_id: &str, prompt: &str) -> Result<(String, u64), String> {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let base_url = std::env::var("LC_OLLAMA_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    let without_scheme = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| "Ollama URL must use loopback http://".to_string())?;
+    let host_port = without_scheme.split('/').next().unwrap_or("127.0.0.1:11434");
+    let host = host_port.split(':').next().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return Err(format!("Blocked non-loopback Ollama host: {host}"));
+    }
+
+    let payload = format!(
+        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false,\"options\":{{\"num_predict\":512}}}}",
+        escape_json(model_id),
+        escape_json(prompt)
+    );
+    let request = format!(
+        "POST /api/generate HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| format!("failed connecting to Ollama at {host_port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("failed writing Ollama request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("failed flushing Ollama request: {e}"))?;
+
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed reading Ollama response: {e}"))?;
+    let (_head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from Ollama".to_string())?;
+    let text = extract_json_string(resp_body, "response")
+        .ok_or_else(|| format!("missing 'response' field in Ollama reply: {}", &resp_body[..resp_body.len().min(200)]))?;
+    let tokens_out = extract_json_u64(resp_body, "eval_count").unwrap_or(0);
+    Ok((text, tokens_out))
+}
+
 fn handle_create_task(
     state: &mut AppState,
     req: &HttpRequest,
@@ -443,7 +499,45 @@ fn handle_create_task(
             escape_json(&plan.model_id)
         ),
     );
+
+    let mut events = vec![model_event];
+    let mut reply_text: Option<String> = None;
+
+    if is_live_llm_enabled() {
+        state.egress.record_local_allowed();
+        match call_local_ollama(&plan.model_id, &prompt) {
+            Ok((text, tokens_out)) => {
+                events.push(format_stream_event(
+                    &trace_id,
+                    &task_id,
+                    &timestamp,
+                    "assistant_response",
+                    &format!(
+                        "{{\"model\":\"{}\",\"text\":\"{}\",\"tokens_out\":{tokens_out}}}",
+                        escape_json(&plan.model_id),
+                        escape_json(&text)
+                    ),
+                ));
+                reply_text = Some(text);
+            }
+            Err(err_msg) => {
+                events.push(format_stream_event(
+                    &trace_id,
+                    &task_id,
+                    &timestamp,
+                    "model_error",
+                    &format!(
+                        "{{\"model\":\"{}\",\"error\":\"{}\"}}",
+                        escape_json(&plan.model_id),
+                        escape_json(&err_msg)
+                    ),
+                ));
+            }
+        }
+    }
+
     let egress_event = format_egress_event(state, &trace_id, &task_id, &timestamp);
+    events.push(egress_event);
 
     let audit_payload = format!(
         "{{\"actor\":\"{}\",\"role\":\"{}\",\"model_role\":\"{}\",\"model_id\":\"{}\",\"swap_count\":{}}}",
@@ -463,12 +557,16 @@ fn handle_create_task(
         role,
         model_id: plan.model_id.clone(),
         state_machine: sm,
-        events: vec![model_event, egress_event],
+        events,
         pending_approval,
     });
 
+    let response_field = match &reply_text {
+        Some(t) => format!(",\"response\":\"{}\"", escape_json(t)),
+        None => String::new(),
+    };
     let body = format!(
-        "{{\"task_id\":\"{}\",\"trace_id\":\"{}\",\"role\":\"{}\",\"model_id\":\"{}\",\"swap_count\":{},\"state\":\"{}\"}}",
+        "{{\"task_id\":\"{}\",\"trace_id\":\"{}\",\"role\":\"{}\",\"model_id\":\"{}\",\"swap_count\":{},\"state\":\"{}\"{response_field}}}",
         escape_json(&task_id),
         escape_json(&trace_id),
         escape_json(role.as_str()),
