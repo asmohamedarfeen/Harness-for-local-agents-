@@ -4,6 +4,16 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-25
+
+### Added
+- **Stage 5 â€” Offline Web UI Workbench (`frontend/`):** Zero-download native ES-module UI (**0 MB `node_modules`**, **0 CDNs/Google Fonts**, **0 `innerHTML` XSS sinks**):
+  - `frontend/index.html`, `src/styles/index.css` (industrial dark/slate sovereign theme, system fonts only), `src/services/api.js` (single REST + SSE client layer for all `lc-server` endpoints), `src/main.js`.
+  - Components: `egressBadge.js` (live `EXTERNAL CALLS: 0` emerald pill / crimson alert), `modelChip.js`, `approvalCard.js`, `artifactCard.js`.
+  - Pages: `loginPage.js`, `workbenchPage.js` (task composer, approval gate, SSE stream, direct OCR/RAG/Sandbox worker quick-panel, reviewer read-only lock), `auditPage.js` (hash-chain integrity banner + JSONL export), `modelsPage.js`.
+  - Verification: `testing/frontend/unit/test_frontend_offline.py` (**5/5 tests** checking imports, routes, zero external URLs, zero `innerHTML`).
+- **Docs:** Added `docs/progress/progress.4-2026-12-25-1137.md` and `docs/plans/2026-12-25-stage-5-web-ui.md`.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

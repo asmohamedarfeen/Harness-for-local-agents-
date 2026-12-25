@@ -54,17 +54,14 @@ Harness-for-local-agents-/
 │   ├── audit/                        # Hash-chained PostgreSQL audit_events + append-only JSONL rollouts
 │   ├── network_monitor/              # Live zero-egress monitor (external_calls == 0) & proof export
 │   └── cli/                          # Thin local CLI/TUI client speaking stream-json / ACP to daemon
-├── frontend/                         # Offline React + Vite + TS + Tailwind (zero CDNs / Google Fonts)
-│   ├── README.md
+├── frontend/                         # Zero-download offline ES-module Web UI (0 CDNs / 0 Google Fonts / 0 innerHTML)
+│   ├── index.html
 │   └── src/
-│       ├── components/               # Chat, DiffViewer, ApprovalCard, EgressMonitor, ArtifactPreview
-│       ├── pages/                    # WorkbenchPage, KnowledgeBasePage, AuditPage, AdminModelsPage
-│       ├── layouts/                  # SovereignShell (sidebar + canvas + zero-egress proof badge)
-│       ├── hooks/                    # useAgentStream, usePermissions, useEgressStatus
-│       ├── services/                 # REST + WebSocket clients ONLY
-│       ├── store/                    # Sessions, tasks, model badges, artifacts
-│       ├── routes/                   # Role-gated routes
-│       └── utils/                    # Pure display & SHA-256 helpers
+│       ├── main.js                   # SovereignShell layout + telemetry polling
+│       ├── styles/index.css          # System font stack + dark/slate theme
+│       ├── components/               # egressBadge, modelChip, approvalCard, artifactCard
+│       ├── pages/                    # loginPage, workbenchPage, auditPage, modelsPage
+│       └── services/api.js           # Single REST + SSE client layer for lc-server
 ├── config/
 │   ├── models.yaml                   # Top-level hardware detection & profile index
 │   ├── policy.yaml                   # Deny-first rules & RBAC capability matrix

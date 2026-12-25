@@ -21,3 +21,6 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `e0096e0` | 2026-12-25 | `feat/stage-4-python-workers` | `0.4.0` | docs(stage-4): add progress.3 log and Stage 4 Python workers plan |
 | `2871f52` | 2026-12-25 | `feat/stage-4-python-workers` | `0.5.0` | feat(workers): add ocr/tiler, rag RRF, sandbox runner, and OOXML deliverables |
 | `2f4331e` | 2026-12-25 | `feat/stage-4-python-workers` | `0.5.0` | feat(rpc): add worker_runner.py and lc-server POST /api/workers/run bridge |
+| `a47a243` | 2026-12-25 | `feat/stage-4-python-workers` | `0.5.0` | chore(release): bump version to 0.5.0 and update ledger |
+| `fce219b` | 2026-12-25 | `feat/stage-5-web-ui` | `0.5.0` | docs(stage-5): add progress.4 log and lock Option A offline Web UI plan |
+| `728bbc1` | 2026-12-25 | `feat/stage-5-web-ui` | `0.6.0` | feat(frontend): add zero-download offline ES-module workbench UI (Stage 5) |
