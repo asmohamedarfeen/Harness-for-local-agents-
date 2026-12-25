@@ -1,0 +1,108 @@
+# LocalCodex (MRPL PS 26117) — Base Air-Gapped Docker Compose
+#
+# All internal service communication runs strictly over the `app-internal`
+# network (`internal: true`). Zero external registries, CDNs, or egress paths.
+# Images must be pre-loaded locally before running:
+#   docker compose -f deploy/compose/compose.yml -f deploy/compose/compose.<profile>.yml up -d
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-localcodex/postgres:16-pgvector}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-localcodex}
+      POSTGRES_USER: ${POSTGRES_USER:-localcodex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-localcodex} -d ${POSTGRES_DB:-localcodex}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - "no-new-privileges:true"
+
+  lc-server:
+    image: ${LC_SERVER_IMAGE:-localcodex/lc-server:latest}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HARDWARE_PROFILE: ${HARDWARE_PROFILE:-metal-24gb}
+      LC_ENV: ${LC_ENV:-production}
+      LC_HOST: "0.0.0.0"
+      LC_PORT: "8080"
+      LC_JWT_SECRET: ${LC_JWT_SECRET:?LC_JWT_SECRET must be set}
+      LC_DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-localcodex}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-localcodex}"
+      LC_CONFIG_DIR: /app/config
+      LC_CONTRACTS_DIR: /app/contracts
+      LC_ARTIFACTS_DIR: /data/artifacts
+      LC_AUDIT_DIR: /data/audit
+      LC_SANDBOX_DIR: /data/sandbox
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+    ports:
+      - "127.0.0.1:${LC_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./../../config:/app/config:ro
+      - ./../../contracts:/app/contracts:ro
+      - lc_artifacts:/data/artifacts
+      - lc_audit:/data/audit
+      - sandbox_ipc:/data/sandbox
+    networks:
+      - app-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  sandbox-worker:
+    image: ${SANDBOX_WORKER_IMAGE:-localcodex/sandbox-worker:latest}
+    pull_policy: never
+    restart: unless-stopped
+    network_mode: "none"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    environment:
+      LC_SANDBOX_DIR: /sandbox
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+    volumes:
+      - sandbox_ipc:/sandbox:rw
+
+networks:
+  app-internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+  lc_artifacts:
+  lc_audit:
+  sandbox_ipc:
