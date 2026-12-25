@@ -4,6 +4,28 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-25
+
+### Added
+- **Archival Instrument Paper — Editorial Light UI Overhaul (`v2.1.0`):**
+  - Expanded token system in `frontend/src/styles/index.css` with WCAG AA warm-paper surfaces (`#f8f7f3`, `#ffffff`, `#f2f0ea`, `#ebe8e0`), mineral spot accents (Veridian, Blueprint Cobalt, Ochre Brass, Oxide Crimson), `.drafting-grid`, `.surface-elevated`, `.input-archival`, `.tab-underline`, custom range slider, and reduced-motion-safe animations.
+  - Expanded `Icons.tsx` to 37 uniform 1.5px stroke icons; upgraded `Badge.tsx`, `EgressBadge.tsx` (pulsing air-gap tooltip), `MarkdownRenderer.tsx` (editorial typography, copyable code blocks, hairline inset quotes).
+  - Upgraded `AppLayout.tsx` with `#f4f2ec` rail, active Veridian dot, responsive mobile drawer, skip-to-content link, and widened `max-w-[1320px]` canvas for split-pane studios.
+  - Redesigned `LoginPage.tsx` as an asymmetric editorial split with a live pure-SVG animated air-gapped architecture loop diagram on `.drafting-grid` and dynamic loopback host readout.
+  - Upgraded `WorkbenchPage.tsx` with a toggleable **Session Inspector Drawer**, pure-SVG 4-node phase progress track, **Starter Prompt Shelf**, expandable tool-call step timeline with proportional duration bars, inline two-click Undo confirmation, blueprint dropzone corner brackets, and SHA-256 artifact tray.
+  - Upgraded `OcrPage.tsx` with split-pane extraction, clickable Equipment Tag chips, interactive **pure-SVG P&ID tile-overlap canvas** with hover coordinate readout, and aligned **Page Router** confidence threshold slider & meter.
+  - Upgraded `SandboxPage.tsx` with line-numbered Python editor (Tab support, preset snippets) and **live HTML/CSS deliverable previews** for `.docx` Approval Note, `.xlsx` Spreadsheet Grid (`formulaCell` defaulted to dedicated `B5` row), and 16:9 `.pptx` Board Deck.
+  - Upgraded `KnowledgePage.tsx` with drafting-grid ingestion strip, scaled RAG relevance score bars with safe JSX query-term highlighting, and two-click delete confirmation.
+  - Upgraded `ModelsPage.tsx` with a **pure-SVG memory budget allocation bar** derived from active `profile_id` and a precision model residency matrix table.
+  - Upgraded `AuditPage.tsx` with an **interactive pure-SVG SHA-256 hash-chain strip**, inline Block Inspector sheet, formatted Sovereignty Compliance Certificate, and decision filter pills.
+
+### Fixed
+- Fixed duplicate keyboard shortcut hints in `CommandPalette.tsx` (`Models` → `5`, `Audit` → `6`) and expanded list height so the `SESSION` group header is no longer clipped.
+- Fixed SVG label overlap on clipped bottom-row P&ID tiles and misaligned Page Router range slider vs meter bar in `OcrPage.tsx`.
+- Fixed `Docker Sandbox` / `EXEC` label spacing and hardcoded `localhost:5173` text in `LoginPage.tsx`.
+- Fixed default `.xlsx` formula cell `B4` overwriting `Shell Temp`, `--network none` wrapping, and Slide 02 separator in `SandboxPage.tsx`.
+- Eliminated brief blank route/tab transition flash by tightening `.animate-enter` and stagger timing in `index.css`.
+
 ## [2.0.0] - 2026-12-25
 
 ### Added

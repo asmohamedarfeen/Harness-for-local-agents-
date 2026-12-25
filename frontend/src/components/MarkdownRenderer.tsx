@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { CheckIcon } from "./Icons";
+import { CheckIcon, CopyIcon, ExternalArrowIcon } from "./Icons";
 
 interface MarkdownRendererProps {
   content: string;
@@ -16,12 +16,12 @@ function isSafeUrl(url: string): boolean {
 
 /**
  * Parse inline markdown safely into React nodes (zero dangerouslySetInnerHTML).
- * Handles: **bold**, *italic*, `code`, [label](url).
+ * Handles: **bold**, *italic*, ~~strike~~, `code`, [label](url).
  */
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|(?<!\*)\*(?!\s)[^*]+?(?<!\s)\*(?!\*))/g;
+    /(\*\*[^*]+\*\*|~~[^~]+~~|`[^`]+`|\[[^\]]+\]\([^)]+\)|(?<!\*)\*(?!\s)[^*]+?(?<!\s)\*(?!\*))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -35,15 +35,21 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 
     if (token.startsWith("**") && token.endsWith("**")) {
       nodes.push(
-        <strong key={key} className="font-semibold text-[#111111]">
+        <strong key={key} className="font-semibold text-[#141310]">
           {token.slice(2, -2)}
         </strong>,
+      );
+    } else if (token.startsWith("~~") && token.endsWith("~~")) {
+      nodes.push(
+        <del key={key} className="text-[#6f6b61] line-through">
+          {token.slice(2, -2)}
+        </del>,
       );
     } else if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(
         <code
           key={key}
-          className="font-mono-data rounded border border-[#eaeaea] bg-[#f4f3ef] px-1.5 py-0.5 text-[12px] text-[#111111]"
+          className="font-mono-data rounded border border-[#e4e1d8] bg-[#f2f0ea] px-1.5 py-[1px] text-[12px] text-[#141310]"
         >
           {token.slice(1, -1)}
         </code>,
@@ -57,9 +63,10 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
             href={linkMatch[2]}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[#1f6c9f] underline decoration-[#1f6c9f]/40 underline-offset-2 hover:decoration-[#1f6c9f]"
+            className="inline-flex items-center gap-0.5 text-[#1b5073] underline decoration-[#1b5073]/35 underline-offset-2 transition-colors hover:text-[#141310] hover:decoration-[#141310]"
           >
-            {linkMatch[1]}
+            <span>{linkMatch[1]}</span>
+            <ExternalArrowIcon className="h-3 w-3 shrink-0 opacity-70" />
           </a>,
         );
       } else {
@@ -67,7 +74,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       }
     } else if (token.startsWith("*") && token.endsWith("*")) {
       nodes.push(
-        <em key={key} className="italic text-[#2f3437]">
+        <em key={key} className="italic text-[#2d2b26]">
           {token.slice(1, -1)}
         </em>,
       );
@@ -91,34 +98,38 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      window.setTimeout(() => setCopied(false), 1600);
     } catch {
       // ignore clipboard errors
     }
   }
 
   return (
-    <div className="my-4 overflow-hidden rounded-lg border border-[#eaeaea] bg-[#fbfbfa]">
-      <div className="flex items-center justify-between border-b border-[#eaeaea] bg-[#f4f3ef] px-3.5 py-1.5">
-        <span className="font-mono-data text-[10px] font-medium uppercase tracking-[0.08em] text-[#787774]">
-          {lang || "code"}
+    <div className="my-5 overflow-hidden rounded-[10px] border border-[#e4e1d8] bg-[#f8f7f3]">
+      <div className="flex items-center justify-between border-b border-[#e4e1d8] bg-[#f2f0ea] px-3.5 py-1.5">
+        <span className="font-mono-data inline-flex items-center rounded border border-[#e4e1d8] bg-white px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.07em] text-[#5c5950]">
+          {lang || "text"}
         </span>
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="btn-press inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[#55544f] hover:bg-white hover:text-[#111111]"
+          aria-label={copied ? "Code copied" : "Copy code"}
+          className="btn-press inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium text-[#5c5950] hover:bg-white hover:text-[#141310]"
         >
           {copied ? (
             <>
-              <CheckIcon className="h-3 w-3 text-[#346538]" />
-              <span className="text-[#346538]">Copied</span>
+              <CheckIcon className="h-3.5 w-3.5 text-[#23533a]" />
+              <span className="text-[#23533a]">Copied</span>
             </>
           ) : (
-            <span>Copy</span>
+            <>
+              <CopyIcon className="h-3.5 w-3.5" />
+              <span>Copy</span>
+            </>
           )}
         </button>
       </div>
-      <pre className="font-mono-data overflow-x-auto p-4 text-[12px] leading-relaxed text-[#2f3437]">
+      <pre className="font-mono-data overflow-x-auto p-4 text-[12px] leading-[1.6] text-[#2d2b26]">
         <code>{code}</code>
       </pre>
     </div>
@@ -157,7 +168,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
 
     // Horizontal rule
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push(<hr key={`hr-${i}`} className="my-6 border-[#eaeaea]" />);
+      blocks.push(<hr key={`hr-${i}`} className="my-7 border-[#e4e1d8]" />);
       i++;
       continue;
     }
@@ -171,7 +182,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
         blocks.push(
           <h1
             key={`h1-${i}`}
-            className="font-editorial mt-6 mb-3 border-b border-[#eaeaea] pb-2 text-[26px] text-[#111111] first:mt-0"
+            className="font-editorial mt-8 mb-3.5 border-b border-[#e4e1d8] pb-2.5 text-[28px] text-[#141310] first:mt-0"
           >
             {renderInline(text, `h1-${i}`)}
           </h1>,
@@ -180,26 +191,35 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
         blocks.push(
           <h2
             key={`h2-${i}`}
-            className="mt-7 mb-2.5 text-[18px] font-semibold tracking-[-0.015em] text-[#111111] first:mt-0"
+            className="mt-7 mb-2 text-[19px] font-semibold tracking-[-0.018em] text-[#141310] first:mt-0"
           >
             {renderInline(text, `h2-${i}`)}
           </h2>,
         );
-      } else {
+      } else if (level === 3) {
         blocks.push(
           <h3
             key={`h3-${i}`}
-            className="mt-5 mb-2 text-[15px] font-semibold text-[#111111] first:mt-0"
+            className="mt-6 mb-1.5 text-[15px] font-semibold tracking-[-0.01em] text-[#141310] first:mt-0"
           >
             {renderInline(text, `h3-${i}`)}
           </h3>,
+        );
+      } else {
+        blocks.push(
+          <h4
+            key={`h4-${i}`}
+            className="mt-5 mb-1 text-[13px] font-semibold uppercase tracking-[0.04em] text-[#5c5950] first:mt-0"
+          >
+            {renderInline(text, `h4-${i}`)}
+          </h4>,
         );
       }
       i++;
       continue;
     }
 
-    // Blockquote
+    // Blockquote — subtle inset container with typographic quote mark (no colored side bar)
     if (trimmed.startsWith(">")) {
       const quoteLines: string[] = [];
       while (i < lines.length && lines[i].trim().startsWith(">")) {
@@ -209,9 +229,17 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       blocks.push(
         <blockquote
           key={`bq-${i}`}
-          className="my-4 border-l-2 border-[#d8d7d2] bg-[#fbfbfa] py-2 pl-4 pr-3 text-[14px] italic text-[#55544f]"
+          className="surface-inset my-5 flex gap-3 px-4 py-3.5 text-[14px] leading-relaxed text-[#2d2b26]"
         >
-          {renderInline(quoteLines.join(" "), `bq-${i}`)}
+          <span
+            aria-hidden="true"
+            className="font-editorial -mt-0.5 select-none text-[26px] leading-none text-[#6f6b61]"
+          >
+            &ldquo;
+          </span>
+          <span className="min-w-0 flex-1 italic">
+            {renderInline(quoteLines.join(" "), `bq-${i}`)}
+          </span>
         </blockquote>,
       );
       continue;
@@ -231,6 +259,11 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
           .split("|")
           .map((c) => c.trim());
       const headers = splitRow(line);
+      const alignments = splitRow(lines[i + 1]).map((cell) => {
+        if (cell.startsWith(":") && cell.endsWith(":")) return "text-center";
+        if (cell.endsWith(":")) return "text-right";
+        return "text-left";
+      });
       i += 2;
       const rows: string[][] = [];
       while (i < lines.length && lines[i].trim().startsWith("|")) {
@@ -240,26 +273,36 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       blocks.push(
         <div
           key={`tbl-${i}`}
-          className="my-4 overflow-x-auto rounded-lg border border-[#eaeaea]"
+          className="my-5 overflow-x-auto rounded-[10px] border border-[#e4e1d8] bg-white"
         >
-          <table className="w-full border-collapse text-left text-[13px]">
+          <table className="font-mono-data w-full border-collapse text-[12.5px]">
             <thead>
-              <tr className="border-b border-[#eaeaea] bg-[#f4f3ef]">
+              <tr className="border-b border-[#e4e1d8] bg-[#f2f0ea]">
                 {headers.map((h, hi) => (
                   <th
                     key={hi}
-                    className="px-3.5 py-2 text-[11px] font-semibold uppercase tracking-[0.05em] text-[#55544f]"
+                    className={`px-3.5 py-2.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#5c5950] ${
+                      alignments[hi] || "text-left"
+                    }`}
                   >
                     {renderInline(h, `th-${i}-${hi}`)}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#eaeaea] bg-white">
+            <tbody className="divide-y divide-[#e4e1d8]">
               {rows.map((row, ri) => (
-                <tr key={ri}>
+                <tr
+                  key={ri}
+                  className="transition-colors hover:bg-[#f8f7f3]"
+                >
                   {row.map((cell, ci) => (
-                    <td key={ci} className="px-3.5 py-2.5 text-[#2f3437]">
+                    <td
+                      key={ci}
+                      className={`px-3.5 py-2.5 font-sans text-[13px] text-[#2d2b26] tabular-nums ${
+                        alignments[ci] || "text-left"
+                      }`}
+                    >
                       {renderInline(cell, `td-${i}-${ri}-${ci}`)}
                     </td>
                   ))}
@@ -283,18 +326,23 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
         i++;
       }
       blocks.push(
-        <ul key={`ul-${i}`} className="my-3 space-y-1.5 text-[14.5px] leading-relaxed">
+        <ul
+          key={`ul-${i}`}
+          className="my-3.5 space-y-1.5 text-[14.5px] leading-[1.65]"
+        >
           {items.map((item, idx) => (
             <li
               key={idx}
-              className={`flex items-start gap-2.5 text-[#2f3437] ${
+              className={`flex items-start gap-2.5 text-[#2d2b26] ${
                 item.indent > 0 ? "ml-5" : ""
               }`}
             >
               <span
                 aria-hidden="true"
-                className={`mt-[9px] h-1.5 w-1.5 shrink-0 rounded-full ${
-                  item.indent > 0 ? "border border-[#9b9a97] bg-transparent" : "bg-[#111111]"
+                className={`mt-[10px] h-1.5 w-1.5 shrink-0 rounded-full ${
+                  item.indent > 0
+                    ? "border border-[#6f6b61] bg-transparent"
+                    : "bg-[#141310]"
                 }`}
               />
               <span className="min-w-0 flex-1">
@@ -317,7 +365,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       blocks.push(
         <ol
           key={`ol-${i}`}
-          className="my-3 list-decimal space-y-1.5 pl-5 text-[14.5px] leading-relaxed text-[#2f3437] marker:font-medium marker:text-[#111111]"
+          className="my-3.5 list-decimal space-y-1.5 pl-5 text-[14.5px] leading-[1.65] text-[#2d2b26] marker:font-mono marker:text-[12px] marker:font-medium marker:text-[#5c5950]"
         >
           {items.map((text, idx) => (
             <li key={idx}>{renderInline(text, `ol-${i}-${idx}`)}</li>
@@ -346,7 +394,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
     blocks.push(
       <p
         key={`p-${i}`}
-        className="my-3 text-[14.5px] leading-[1.68] text-[#2f3437] first:mt-0 last:mb-0"
+        className="my-3.5 text-[14.5px] leading-[1.7] text-[#2d2b26] first:mt-0 last:mb-0"
       >
         {renderInline(paraLines.join(" "), `p-${i}`)}
       </p>,

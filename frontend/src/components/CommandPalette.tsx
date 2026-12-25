@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AppView } from "../types/api";
 import {
   AuditIcon,
@@ -16,7 +16,7 @@ interface CommandItem {
   id: string;
   label: string;
   hint: string;
-  group: string;
+  group: "Navigate" | "Actions" | "Session";
   icon: typeof WorkbenchIcon;
   action: () => void;
 }
@@ -29,6 +29,28 @@ interface CommandPaletteProps {
   onSignOut: () => void;
 }
 
+const GROUP_ORDER: Array<CommandItem["group"]> = [
+  "Navigate",
+  "Actions",
+  "Session",
+];
+
+function renderHighlighted(text: string, query: string): ReactNode {
+  const q = query.trim();
+  if (!q) return text;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx === -1) return text;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="rounded-[3px] bg-[#f8f0da] px-0.5 text-[#141310]">
+        {text.slice(idx, idx + q.length)}
+      </mark>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
 export function CommandPalette({
   open,
   onClose,
@@ -39,6 +61,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   const items: CommandItem[] = useMemo(
     () => [
@@ -77,7 +100,7 @@ export function CommandPalette({
       {
         id: "nav-models",
         label: "Go to Models & Hardware",
-        hint: "4",
+        hint: "5",
         group: "Navigate",
         icon: ModelsIcon,
         action: () => onNavigate("models"),
@@ -85,7 +108,7 @@ export function CommandPalette({
       {
         id: "nav-audit",
         label: "Go to Audit Ledger",
-        hint: "5",
+        hint: "6",
         group: "Navigate",
         icon: AuditIcon,
         action: () => onNavigate("audit"),
@@ -116,9 +139,20 @@ export function CommandPalette({
     return items.filter(
       (item) =>
         item.label.toLowerCase().includes(q) ||
-        item.group.toLowerCase().includes(q),
+        item.group.toLowerCase().includes(q) ||
+        item.hint.toLowerCase() === q,
     );
   }, [items, query]);
+
+  const grouped = useMemo(() => {
+    let flatIndex = 0;
+    return GROUP_ORDER.map((group) => {
+      const groupItems = filtered
+        .filter((item) => item.group === group)
+        .map((item) => ({ item, index: flatIndex++ }));
+      return { group, items: groupItems };
+    }).filter((entry) => entry.items.length > 0);
+  }, [filtered]);
 
   useEffect(() => {
     if (open) {
@@ -127,6 +161,14 @@ export function CommandPalette({
       inputRef.current?.focus();
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const activeEl = listRef.current?.querySelector<HTMLElement>(
+      `[data-cmd-index="${activeIndex}"]`,
+    );
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -140,7 +182,9 @@ export function CommandPalette({
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setActiveIndex(
-          (prev) => (prev - 1 + Math.max(1, filtered.length)) % Math.max(1, filtered.length),
+          (prev) =>
+            (prev - 1 + Math.max(1, filtered.length)) %
+            Math.max(1, filtered.length),
         );
       } else if (e.key === "Enter" && filtered[activeIndex]) {
         e.preventDefault();
@@ -156,19 +200,18 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-[#111111]/20 pt-[16vh] px-4"
+      className="animate-fade fixed inset-0 z-50 flex items-start justify-center bg-[#141310]/20 px-4 pt-[15vh] backdrop-blur-[2px]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
     >
       <div
-        className="w-full max-w-lg overflow-hidden rounded-xl border border-[#e3e2dd] bg-white"
-        style={{ boxShadow: "0 12px 32px rgba(17, 17, 17, 0.08)" }}
+        className="surface-elevated animate-enter w-full max-w-[520px] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 border-b border-[#eaeaea] px-4 py-3">
-          <SearchIcon className="h-4 w-4 text-[#787774]" />
+        <div className="flex items-center gap-3 border-b border-[#e4e1d8] px-4 py-3.5">
+          <SearchIcon className="h-4 w-4 shrink-0 text-[#6f6b61]" />
           <input
             ref={inputRef}
             value={query}
@@ -176,45 +219,99 @@ export function CommandPalette({
               setQuery(e.target.value);
               setActiveIndex(0);
             }}
-            placeholder="Jump to view or run action..."
-            className="w-full bg-transparent text-[14px] text-[#111111] placeholder-[#9b9a97] outline-none"
+            placeholder="Jump to workspace or run action..."
+            aria-label="Search commands"
+            className="w-full bg-transparent text-[14px] text-[#141310] placeholder-[#6f6b61] outline-none"
           />
-          <kbd className="kbd-key">ESC</kbd>
+          <kbd className="kbd-key shrink-0">ESC</kbd>
         </div>
 
-        <div className="max-h-72 overflow-y-auto p-1.5">
+        <div
+          ref={listRef}
+          role="listbox"
+          aria-label="Available commands"
+          className="max-h-[430px] overflow-y-auto px-2 py-2"
+        >
           {filtered.length === 0 ? (
-            <div className="px-3 py-8 text-center text-[13px] text-[#787774]">
-              No matching commands
+            <div className="px-3 py-10 text-center">
+              <p className="text-[13px] font-medium text-[#2d2b26]">
+                No matching commands
+              </p>
+              <p className="mt-1 text-[12px] text-[#6f6b61]">
+                Try searching for Workbench, OCR, RAG, Sandbox, Models, or Audit.
+              </p>
             </div>
           ) : (
-            filtered.map((item, idx) => {
-              const Icon = item.icon;
-              const isActive = idx === activeIndex;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onMouseEnter={() => setActiveIndex(idx)}
-                  onClick={() => {
-                    item.action();
-                    onClose();
-                  }}
-                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] ${
-                    isActive
-                      ? "bg-[#f4f3ef] text-[#111111]"
-                      : "text-[#2f3437] hover:bg-[#f4f3ef]"
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon className="h-4 w-4 text-[#787774]" />
-                    <span>{item.label}</span>
-                  </span>
-                  <kbd className="kbd-key">{item.hint}</kbd>
-                </button>
-              );
-            })
+            <div className="space-y-3">
+              {grouped.map(({ group, items: groupItems }) => (
+                <div key={group}>
+                  <div className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-[0.09em] text-[#6f6b61]">
+                    {group}
+                  </div>
+                  <div className="space-y-0.5">
+                    {groupItems.map(({ item, index }) => {
+                      const Icon = item.icon;
+                      const isActive = index === activeIndex;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          data-cmd-index={index}
+                          onMouseEnter={() => setActiveIndex(index)}
+                          onClick={() => {
+                            item.action();
+                            onClose();
+                          }}
+                          className={`btn-press flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[13px] ${
+                            isActive
+                              ? "bg-[#f2f0ea] text-[#141310]"
+                              : "text-[#2d2b26] hover:bg-[#f2f0ea]/70"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <Icon
+                              className={`h-4 w-4 shrink-0 ${
+                                isActive ? "text-[#141310]" : "text-[#6f6b61]"
+                              }`}
+                            />
+                            <span className="truncate font-medium">
+                              {renderHighlighted(item.label, query)}
+                            </span>
+                          </span>
+                          <kbd className="kbd-key ml-3 shrink-0">
+                            {item.hint}
+                          </kbd>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e4e1d8] bg-[#f8f7f3] px-4 py-2 text-[11px] text-[#5c5950]">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1">
+              <kbd className="kbd-key">↑</kbd>
+              <kbd className="kbd-key">↓</kbd>
+              <span className="ml-0.5">Navigate</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="kbd-key">↵</kbd>
+              <span className="ml-0.5">Select</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="kbd-key">ESC</kbd>
+              <span className="ml-0.5">Close</span>
+            </span>
+          </div>
+          <span className="font-mono-data text-[10px] text-[#6f6b61]">
+            {filtered.length} {filtered.length === 1 ? "item" : "items"}
+          </span>
         </div>
       </div>
     </div>
