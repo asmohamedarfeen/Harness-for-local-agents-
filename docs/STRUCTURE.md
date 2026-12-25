@@ -13,7 +13,18 @@ Harness-for-local-agents-/
 │   ├── hooks.json                    # Lifecycle hooks (SessionStart, PreEdit, PostEdit, PreCommit...)
 │   ├── swarm-routing.yaml            # Auto-routed low/medium effort & model policy (Antigravity/Codex/Claude)
 │   └── ROUTING.md                    # Human/agent guide to parallel swarm & auto-escalation rules
-├── backend/
+├── rust_daemon/                      # CONTROL PLANE (Hybrid Structure 2+ — Cargo workspace)
+│   ├── Cargo.toml
+│   └── crates/
+│       ├── lc-core/                  # (R1) TraceContext, LcError, JSON logs, TimingSpan, profile reader
+│       ├── lc-sovereignty/           # (R1) Pure-std SHA-256, loopback URL validator, EgressCounter
+│       ├── lc-audit/                 # (R1) SHA-256 hash-chain AuditChain + JSONL append/verify
+│       └── lc-policy/                # (R1) 6-stage deny-first policy gate mirroring config/policy.yaml
+├── contracts/                        # SINGLE SOURCE OF TRUTH (Rust <-> Python <-> TypeScript)
+│   ├── README.md
+│   ├── events/                       # stream_event.schema.json (Draft 2020-12)
+│   └── workers/                      # worker_rpc.schema.json (Draft 2020-12)
+├── backend/                          # Specialist Python workers (v0.1.0 control-plane stubs retained until R2 parity)
 │   ├── __init__.py
 │   ├── main.py                       # Entrypoint & AppContext wiring (config, logger, tracer, router)
 │   ├── core/                         # Shared infrastructure (config, errors, logging, debug tracing)

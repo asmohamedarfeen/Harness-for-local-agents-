@@ -4,6 +4,21 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-25
+
+### Added
+- **Stage 0 — Shared Cross-Language Contracts (`contracts/`):** Draft 2020-12 JSON Schemas (`stream_event.schema.json`, `worker_rpc.schema.json`), `contracts/README.md`, and pure stdlib validation tests (`testing/contracts/test_contract_schemas.py`).
+- **Stage 0 — Structure 2+ Placeholders:** `config/templates/`, `docs/adrs/`, `testing/contracts/`, `testing/fixtures/`.
+- **Stage 1 — Pure Rust `std` Foundation (`rust_daemon/` R1):** Zero-external-dependency Cargo workspace containing:
+  - `lc-core`: `TraceContext`, `LcError`, JSON escaping & structured logging, `TimingSpan`, and profile YAML summary reader.
+  - `lc-sovereignty`: FIPS 180-4 pure-Rust SHA-256 (verified vs NIST vectors), loopback/internal URL allowlist validator (blocks userinfo bypasses & external hosts), and `EgressCounter`.
+  - `lc-audit`: Tamper-evident SHA-256 `AuditChain` with `verify_all()`, JSONL serialization, and append-only file roundtrip verification.
+  - `lc-policy`: Deny-first 6-stage policy gate matching `config/policy.yaml` (`Hooks -> DENY -> ASK -> Role/Mode -> ALLOW -> Sandbox`) with RBAC roles and fail-closed defaults.
+- **Docs:** Added `docs/stages.md` (staged execution roadmap) and `docs/plans/2026-12-25-stage-0-and-stage-1.md`.
+
+### Changed
+- Updated `docs/STRUCTURE.md` to reflect **Structure 2+** (Hybrid Rust Control Plane + Isolated Python Specialist Workers + Shared `contracts/`).
+
 ## [0.1.0] - 2026-12-24
 
 ### Added

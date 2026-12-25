@@ -212,8 +212,8 @@ flowchart LR
 
 ## 5. Progress Tracker
 
-- [ ] **Stage 0** — Lock Structure 2+ & `contracts/` JSON schemas
-- [ ] **Stage 1** — `rust_daemon/` R1 pure `std` crates (`lc-core`, `lc-sovereignty`, `lc-audit`, `lc-policy`)
+- [x] **Stage 0** — Lock Structure 2+ & `contracts/` JSON schemas
+- [x] **Stage 1** — `rust_daemon/` R1 pure `std` crates (`lc-core`, `lc-sovereignty`, `lc-audit`, `lc-policy`)
 - [ ] **Stage 2** — `lc-server`, `lc-router`, `lc-agent` + Metal/CUDA YAML auto-selection
 - [ ] **Stage 3** — `lc-cli` thin terminal test harness (`stream-json`)
 - [ ] **Stage 4** — Python specialist workers (`ocr`, `rag`, `sandbox`, `deliverables`) + retire duplicate Python control-plane stubs
