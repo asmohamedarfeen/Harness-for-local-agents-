@@ -364,6 +364,15 @@ def dispatch_deliverables_action(action: str, args: dict[str, Any]) -> dict[str,
         )
     if action == "verify_workbook":
         return check_xlsx_formulas(Path(args["path"]))
+    if action == "create_board_deck":
+        from backend.deliverables.pptx_builder import build_pptx_board_deck
+
+        return build_pptx_board_deck(
+            output_path=Path(args["output_path"]),
+            title=str(args["title"]),
+            subtitle=str(args.get("subtitle", "")),
+            slides=list(args.get("slides", [])),
+        )
     raise ValueError(f"Unsupported deliverables action: {action!r}")
 
 

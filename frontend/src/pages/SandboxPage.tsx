@@ -1,11 +1,14 @@
 import { useState, type FormEvent } from "react";
 import { Badge } from "../components/Badge";
-import { runWorker } from "../services/api";
+import { DownloadIcon } from "../components/Icons";
+import { downloadArtifact, runWorker } from "../services/api";
 import type { Session, WorkerResponse } from "../types/api";
 
 interface SandboxPageProps {
   session: Session;
 }
+
+type StudioTab = "sandbox" | "docx" | "xlsx" | "pptx";
 
 const DEFAULT_CODE = `# Isolated local Python calculation (--network none)
 pressure_bar = 14.5
@@ -13,17 +16,26 @@ safety_factor = 1.35
 design_pressure = pressure_bar * safety_factor
 print(f"Design pressure: {design_pressure:.2f} bar")`;
 
+const DEFAULT_CSV_ROWS = `Parameter,Value,Unit
+Operating Pressure,14.5,bar
+Safety Factor,1.35,x
+Shell Temp,340,C`;
+
+function relArtifactPath(fullPath: string): string {
+  return fullPath.replace(/^artifacts\//, "");
+}
+
 export function SandboxPage({ session }: SandboxPageProps) {
   const isReviewer = session.role === "reviewer";
-  const [tab, setTab] = useState<"sandbox" | "deliverables">("sandbox");
-
-  // Sandbox state
-  const [code, setCode] = useState(DEFAULT_CODE);
+  const [tab, setTab] = useState<StudioTab>("sandbox");
   const [busy, setBusy] = useState(false);
-  const [sandboxResult, setSandboxResult] = useState<WorkerResponse | null>(null);
   const [error, setError] = useState("");
 
-  // Deliverables state
+  // Sandbox
+  const [code, setCode] = useState(DEFAULT_CODE);
+  const [sandboxResult, setSandboxResult] = useState<WorkerResponse | null>(null);
+
+  // DOCX
   const [docTitle, setDocTitle] = useState("Inspection Approval Note");
   const [docSummary, setDocSummary] = useState(
     "Routine ultrasonic thickness inspection completed on Unit-04 heat exchanger.",
@@ -34,6 +46,20 @@ export function SandboxPage({ session }: SandboxPageProps) {
   const [docRecommendation, setDocRecommendation] = useState(
     "Approve continued operation at rated pressure.",
   );
+
+  // XLSX
+  const [sheetName, setSheetName] = useState("Design_Calc");
+  const [csvRows, setCsvRows] = useState(DEFAULT_CSV_ROWS);
+  const [formulaCell, setFormulaCell] = useState("B4");
+  const [formulaExpr, setFormulaExpr] = useState("=B2*B3");
+
+  // PPTX
+  const [deckTitle, setDeckTitle] = useState("Unit-04 Readiness Briefing");
+  const [deckSubtitle, setDeckSubtitle] = useState("Sovereign Local AI Summary");
+  const [deckBullets, setDeckBullets] = useState(
+    "Zero external network calls across all inspections\nPSV-401 set pressure verified at 16.5 bar(g)\nRecommended continued operation with 12-month review",
+  );
+
   const [deliverableResult, setDeliverableResult] =
     useState<WorkerResponse | null>(null);
 
@@ -55,7 +81,7 @@ export function SandboxPage({ session }: SandboxPageProps) {
     }
   }
 
-  async function handleCreateApprovalNote(e: FormEvent) {
+  async function handleCreateDocx(e: FormEvent) {
     e.preventDefault();
     if (isReviewer || busy) return;
     setError("");
@@ -73,22 +99,107 @@ export function SandboxPage({ session }: SandboxPageProps) {
             .split(/\r?\n/)
             .map((l) => l.trim())
             .filter(Boolean)
-            .map((line, idx) => ({
-              title: `Finding ${idx + 1}`,
-              detail: line,
-            })),
+            .map((line, idx) => ({ title: `Finding ${idx + 1}`, detail: line })),
           recommendation: docRecommendation.trim(),
         },
       });
       setDeliverableResult(res);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to generate .docx note.",
-      );
+      setError(err instanceof Error ? err.message : "Failed to generate .docx.");
     } finally {
       setBusy(false);
     }
   }
+
+  async function handleCreateXlsx(e: FormEvent) {
+    e.preventDefault();
+    if (isReviewer || busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      const stamp = Date.now();
+      const rows = csvRows
+        .split(/\r?\n/)
+        .map((r) => r.trim())
+        .filter(Boolean)
+        .map((line) =>
+          line.split(",").map((cell) => {
+            const v = cell.trim();
+            const n = Number(v);
+            return v !== "" && !Number.isNaN(n) ? n : v;
+          }),
+        );
+      const formulas: Record<string, string> = {};
+      if (formulaCell.trim() && formulaExpr.trim()) {
+        formulas[formulaCell.trim()] = formulaExpr.trim();
+      }
+      const res = await runWorker(session.token, {
+        worker: "deliverables",
+        action: "create_workbook",
+        args: {
+          output_path: `artifacts/workbook-${stamp}.xlsx`,
+          sheet_name: sheetName.trim() || "Sheet1",
+          rows,
+          formulas,
+        },
+      });
+      setDeliverableResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate .xlsx.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreatePptx(e: FormEvent) {
+    e.preventDefault();
+    if (isReviewer || busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      const stamp = Date.now();
+      const bullets = deckBullets
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const res = await runWorker(session.token, {
+        worker: "deliverables",
+        action: "create_board_deck",
+        args: {
+          output_path: `artifacts/board-deck-${stamp}.pptx`,
+          title: deckTitle.trim() || "Executive Briefing",
+          subtitle: deckSubtitle.trim(),
+          slides: [
+            { title: "Executive Summary", bullets },
+            {
+              title: "Recommendation & Next Steps",
+              bullets: [
+                "Maintain zero-egress on-premise AI workflow",
+                "Archive sealed deliverable with SHA-256 checksum",
+              ],
+            },
+          ],
+        },
+      });
+      setDeliverableResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate .pptx.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const tabs: Array<{ id: StudioTab; label: string }> = [
+    { id: "sandbox", label: "Sandbox" },
+    { id: "docx", label: "Word (.docx)" },
+    { id: "xlsx", label: "Excel (.xlsx)" },
+    { id: "pptx", label: "Deck (.pptx)" },
+  ];
+
+  const artifactPath =
+    typeof deliverableResult?.artifact_path === "string"
+      ? deliverableResult.artifact_path
+      : null;
 
   return (
     <div className="space-y-10">
@@ -98,43 +209,31 @@ export function SandboxPage({ session }: SandboxPageProps) {
             Sandbox &amp; Deliverables
           </h1>
           <p className="text-[14px] text-[#787774]">
-            Run isolated Python calculations or generate SHA-256 sealed Word
-            approval notes locally.
+            Isolated Python execution and SHA-256 sealed Word, Excel, and
+            PowerPoint generation.
           </p>
         </div>
 
-        <div className="inline-flex rounded-md border border-[#eaeaea] bg-white p-0.5">
-          <button
-            type="button"
-            onClick={() => setTab("sandbox")}
-            className={`btn-press rounded px-3 py-1.5 text-[12px] font-medium ${
-              tab === "sandbox"
-                ? "bg-[#111111] text-white"
-                : "text-[#787774] hover:text-[#111111]"
-            }`}
-          >
-            Python Sandbox
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("deliverables")}
-            className={`btn-press rounded px-3 py-1.5 text-[12px] font-medium ${
-              tab === "deliverables"
-                ? "bg-[#111111] text-white"
-                : "text-[#787774] hover:text-[#111111]"
-            }`}
-          >
-            Approval Note (.docx)
-          </button>
+        <div className="inline-flex flex-wrap rounded-md border border-[#eaeaea] bg-white p-0.5">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                setTab(t.id);
+                setError("");
+              }}
+              className={`btn-press rounded px-3 py-1.5 text-[12px] font-medium ${
+                tab === t.id
+                  ? "bg-[#111111] text-white"
+                  : "text-[#787774] hover:text-[#111111]"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
         </div>
       </header>
-
-      {isReviewer && (
-        <div className="rounded-lg border border-[#efe2ba] bg-[#fbf3db] px-4 py-3 text-[13px] text-[#956400]">
-          Reviewer role is read-only — code execution and deliverable generation
-          are disabled.
-        </div>
-      )}
 
       {error && (
         <div
@@ -145,7 +244,7 @@ export function SandboxPage({ session }: SandboxPageProps) {
         </div>
       )}
 
-      {tab === "sandbox" ? (
+      {tab === "sandbox" && (
         <section className="animate-enter stagger-1 space-y-4">
           <div className="surface-card overflow-hidden">
             <div className="flex items-center justify-between border-b border-[#eaeaea] bg-[#fbfbfa] px-4 py-2.5">
@@ -187,127 +286,172 @@ export function SandboxPage({ session }: SandboxPageProps) {
 
           {sandboxResult && (
             <div className="surface-card space-y-2.5 p-5">
-              <div className="flex items-center gap-2">
-                <Badge
-                  tone={sandboxResult.status === "ok" ? "green" : "red"}
-                >
-                  {sandboxResult.status || "done"}
-                </Badge>
-                <span className="font-mono-data text-[11px] text-[#787774]">
-                  {sandboxResult.task_id ? String(sandboxResult.task_id) : "sandbox"}
-                </span>
-              </div>
+              <Badge tone={sandboxResult.status === "ok" ? "green" : "red"}>
+                {sandboxResult.status || "done"}
+              </Badge>
               <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
-                {JSON.stringify(
-                  sandboxResult.result ?? sandboxResult,
-                  null,
-                  2,
-                )}
+                {JSON.stringify(sandboxResult.result ?? sandboxResult, null, 2)}
               </pre>
             </div>
           )}
         </section>
-      ) : (
-        <section className="animate-enter stagger-1 space-y-4">
-          <form
-            onSubmit={(e) => void handleCreateApprovalNote(e)}
-            className="surface-card space-y-5 p-6"
+      )}
+
+      {tab === "docx" && (
+        <form
+          onSubmit={(e) => void handleCreateDocx(e)}
+          className="surface-card space-y-5 p-6"
+        >
+          <input
+            value={docTitle}
+            onChange={(e) => setDocTitle(e.target.value)}
+            placeholder="Title"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <textarea
+            rows={3}
+            value={docSummary}
+            onChange={(e) => setDocSummary(e.target.value)}
+            placeholder="Executive summary"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <textarea
+            rows={4}
+            value={docFindings}
+            onChange={(e) => setDocFindings(e.target.value)}
+            placeholder="Key findings (one per line)"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <input
+            value={docRecommendation}
+            onChange={(e) => setDocRecommendation(e.target.value)}
+            placeholder="Recommendation"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <button
+            type="submit"
+            disabled={isReviewer || busy}
+            className="btn-press btn-primary px-4 py-2 text-[13px] font-medium"
           >
-            <div className="space-y-1.5">
-              <label
-                htmlFor="doc-title"
-                className="block text-[12px] font-medium text-[#2f3437]"
+            {busy ? "Generating..." : "Generate sealed .docx"}
+          </button>
+        </form>
+      )}
+
+      {tab === "xlsx" && (
+        <form
+          onSubmit={(e) => void handleCreateXlsx(e)}
+          className="surface-card space-y-5 p-6"
+        >
+          <input
+            value={sheetName}
+            onChange={(e) => setSheetName(e.target.value)}
+            placeholder="Sheet name"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <textarea
+            rows={5}
+            spellCheck={false}
+            value={csvRows}
+            onChange={(e) => setCsvRows(e.target.value)}
+            placeholder="CSV rows"
+            className="font-mono-data w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[13px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <div className="grid grid-cols-2 gap-3">
+            <input
+              value={formulaCell}
+              onChange={(e) => setFormulaCell(e.target.value)}
+              placeholder="Formula cell (e.g. B4)"
+              className="font-mono-data rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[13px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+            />
+            <input
+              value={formulaExpr}
+              onChange={(e) => setFormulaExpr(e.target.value)}
+              placeholder="Formula (e.g. =B2*B3)"
+              className="font-mono-data rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[13px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={isReviewer || busy}
+            className="btn-press btn-primary px-4 py-2 text-[13px] font-medium"
+          >
+            {busy ? "Generating..." : "Generate sealed .xlsx"}
+          </button>
+        </form>
+      )}
+
+      {tab === "pptx" && (
+        <form
+          onSubmit={(e) => void handleCreatePptx(e)}
+          className="surface-card space-y-5 p-6"
+        >
+          <input
+            value={deckTitle}
+            onChange={(e) => setDeckTitle(e.target.value)}
+            placeholder="Deck title"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <input
+            value={deckSubtitle}
+            onChange={(e) => setDeckSubtitle(e.target.value)}
+            placeholder="Subtitle"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <textarea
+            rows={4}
+            value={deckBullets}
+            onChange={(e) => setDeckBullets(e.target.value)}
+            placeholder="Executive summary bullets (one per line)"
+            className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
+          />
+          <button
+            type="submit"
+            disabled={isReviewer || busy}
+            className="btn-press btn-primary px-4 py-2 text-[13px] font-medium"
+          >
+            {busy ? "Generating..." : "Generate sealed .pptx"}
+          </button>
+        </form>
+      )}
+
+      {tab !== "sandbox" && deliverableResult && (
+        <div className="surface-card space-y-3 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={deliverableResult.status === "ok" ? "green" : "red"}>
+                {deliverableResult.status === "ok" ? "QA Verified" : "Error"}
+              </Badge>
+              {artifactPath && (
+                <span className="font-mono-data text-[12px] text-[#111111]">
+                  {artifactPath}
+                </span>
+              )}
+            </div>
+            {artifactPath && (
+              <button
+                type="button"
+                onClick={() => {
+                  const rel = relArtifactPath(artifactPath);
+                  const fname = rel.split("/").pop() || "artifact";
+                  void downloadArtifact(session.token, rel, fname).catch(
+                    (err) =>
+                      setError(
+                        err instanceof Error ? err.message : "Download failed.",
+                      ),
+                  );
+                }}
+                className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium"
               >
-                Title
-              </label>
-              <input
-                id="doc-title"
-                value={docTitle}
-                onChange={(e) => setDocTitle(e.target.value)}
-                disabled={isReviewer}
-                className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="doc-summary"
-                className="block text-[12px] font-medium text-[#2f3437]"
-              >
-                Executive summary
-              </label>
-              <textarea
-                id="doc-summary"
-                rows={3}
-                value={docSummary}
-                onChange={(e) => setDocSummary(e.target.value)}
-                disabled={isReviewer}
-                className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="doc-findings"
-                className="block text-[12px] font-medium text-[#2f3437]"
-              >
-                Key findings (one per line)
-              </label>
-              <textarea
-                id="doc-findings"
-                rows={4}
-                value={docFindings}
-                onChange={(e) => setDocFindings(e.target.value)}
-                disabled={isReviewer}
-                className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="doc-rec"
-                className="block text-[12px] font-medium text-[#2f3437]"
-              >
-                Recommendation
-              </label>
-              <input
-                id="doc-rec"
-                value={docRecommendation}
-                onChange={(e) => setDocRecommendation(e.target.value)}
-                disabled={isReviewer}
-                className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] outline-none focus:border-[#111111] focus:bg-white"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={isReviewer || busy}
-              className="btn-press btn-primary px-4 py-2 text-[13px] font-medium"
-            >
-              {busy ? "Generating..." : "Generate sealed .docx"}
-            </button>
-          </form>
-
-          {deliverableResult && (
-            <div className="surface-card space-y-2.5 p-5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge
-                  tone={deliverableResult.status === "ok" ? "green" : "red"}
-                >
-                  {deliverableResult.status === "ok" ? "Sealed .docx created" : "Error"}
-                </Badge>
-                {typeof deliverableResult.artifact_path === "string" && (
-                  <span className="font-mono-data text-[12px] text-[#111111]">
-                    {deliverableResult.artifact_path}
-                  </span>
-                )}
-              </div>
-              <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
-                {JSON.stringify(deliverableResult, null, 2)}
-              </pre>
-            </div>
-          )}
-        </section>
+                <DownloadIcon className="h-3.5 w-3.5" />
+                Download
+              </button>
+            )}
+          </div>
+          <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
+            {JSON.stringify(deliverableResult, null, 2)}
+          </pre>
+        </div>
       )}
     </div>
   );
