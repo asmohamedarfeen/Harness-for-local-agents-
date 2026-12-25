@@ -56,6 +56,7 @@ pub struct HttpResponse {
     pub reason: &'static str,
     pub content_type: &'static str,
     pub body: String,
+    pub cors_origin: Option<String>,
 }
 
 impl HttpResponse {
@@ -66,6 +67,18 @@ impl HttpResponse {
             reason: status_reason(status),
             content_type: "application/json",
             body: body.into(),
+            cors_origin: None,
+        }
+    }
+
+    /// Builds an empty `204 No Content` response (used for CORS preflight).
+    pub fn no_content() -> Self {
+        Self {
+            status: 204,
+            reason: status_reason(204),
+            content_type: "text/plain",
+            body: String::new(),
+            cors_origin: None,
         }
     }
 
@@ -76,6 +89,7 @@ impl HttpResponse {
             reason: "OK",
             content_type: "text/event-stream",
             body: body.into(),
+            cors_origin: None,
         }
     }
 
@@ -84,14 +98,27 @@ impl HttpResponse {
         Self::json(status, format!("{{\"error\":\"{}\"}}", escape_json(message)))
     }
 
+    /// Attaches a validated loopback CORS origin header.
+    pub fn with_cors_origin(mut self, origin: Option<String>) -> Self {
+        self.cors_origin = origin;
+        self
+    }
+
     /// Serializes this response into HTTP/1.1 wire bytes.
     pub fn to_http_bytes(&self) -> Vec<u8> {
+        let cors_headers = match &self.cors_origin {
+            Some(origin) => format!(
+                "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"
+            ),
+            None => String::new(),
+        };
         let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n",
             self.status,
             self.reason,
             self.content_type,
-            self.body.len()
+            self.body.len(),
+            cors_headers
         );
         let mut bytes = Vec::with_capacity(header.len() + self.body.len());
         bytes.extend_from_slice(header.as_bytes());
@@ -100,10 +127,24 @@ impl HttpResponse {
     }
 }
 
+fn allowed_loopback_origin(req: &HttpRequest) -> Option<String> {
+    let origin = req.header("origin")?.trim();
+    let without_scheme = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let host = without_scheme.split(':').next()?;
+    if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        Some(origin.to_string())
+    } else {
+        None
+    }
+}
+
 fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -229,15 +270,23 @@ pub struct TaskRecord {
 
 /// Dispatches an incoming [`HttpRequest`] against the shared daemon [`AppState`].
 pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpResponse {
+    let cors_origin = allowed_loopback_origin(req);
+    if req.method == "OPTIONS" {
+        return HttpResponse::no_content().with_cors_origin(cors_origin);
+    }
+
     let mut guard = match state.lock() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+        Err(_) => {
+            return HttpResponse::error_json(500, "internal state lock error")
+                .with_cors_origin(cors_origin);
+        }
     };
 
     let now_s = current_unix_s();
     let now_ms = current_unix_ms();
 
-    match (req.method.as_str(), req.path.as_str()) {
+    let response = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/health") => {
             let body = format!(
                 "{{\"status\":\"ok\",\"version\":\"0.3.0\",\"profile_id\":\"{}\",\"external_calls\":{}}}",
@@ -270,7 +319,8 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
             handle_get_task_events(&guard, req, task_id, now_s)
         }
         _ => HttpResponse::error_json(404, "route not found"),
-    }
+    };
+    response.with_cors_origin(cors_origin)
 }
 
 fn require_auth(state: &AppState, req: &HttpRequest, now_s: u64) -> Result<JwtClaims, HttpResponse> {
