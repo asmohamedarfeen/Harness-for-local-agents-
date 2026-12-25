@@ -35,13 +35,13 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 
     if (token.startsWith("**") && token.endsWith("**")) {
       nodes.push(
-        <strong key={key} className="font-semibold text-[#141310]">
+        <strong key={key} className="font-semibold text-[#09090b]">
           {token.slice(2, -2)}
         </strong>,
       );
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
       nodes.push(
-        <del key={key} className="text-[#6f6b61] line-through">
+        <del key={key} className="text-[#71717a] line-through">
           {token.slice(2, -2)}
         </del>,
       );
@@ -49,7 +49,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       nodes.push(
         <code
           key={key}
-          className="font-mono-data rounded border border-[#e4e1d8] bg-[#f2f0ea] px-1.5 py-[1px] text-[12px] text-[#141310]"
+          className="font-mono-data rounded-[5px] border border-[#dcdce2] bg-[#f1f1f3] px-1.5 py-[1px] text-[12px] text-[#09090b]"
         >
           {token.slice(1, -1)}
         </code>,
@@ -63,7 +63,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
             href={linkMatch[2]}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-0.5 text-[#1b5073] underline decoration-[#1b5073]/35 underline-offset-2 transition-colors hover:text-[#141310] hover:decoration-[#141310]"
+            className="inline-flex items-center gap-0.5 text-[#1d4ed8] underline decoration-[#1d4ed8]/30 underline-offset-2 transition-colors hover:text-[#09090b] hover:decoration-[#09090b]"
           >
             <span>{linkMatch[1]}</span>
             <ExternalArrowIcon className="h-3 w-3 shrink-0 opacity-70" />
@@ -74,7 +74,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       }
     } else if (token.startsWith("*") && token.endsWith("*")) {
       nodes.push(
-        <em key={key} className="italic text-[#2d2b26]">
+        <em key={key} className="italic text-[#27272a]">
           {token.slice(1, -1)}
         </em>,
       );
@@ -93,43 +93,55 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const lineCount = code ? code.split("\n").length : 0;
 
   async function handleCopy() {
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      window.setTimeout(() => setCopied(false), 1500);
     } catch {
       // ignore clipboard errors
     }
   }
 
   return (
-    <div className="my-5 overflow-hidden rounded-[10px] border border-[#e4e1d8] bg-[#f8f7f3]">
-      <div className="flex items-center justify-between border-b border-[#e4e1d8] bg-[#f2f0ea] px-3.5 py-1.5">
-        <span className="font-mono-data inline-flex items-center rounded border border-[#e4e1d8] bg-white px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.07em] text-[#5c5950]">
-          {lang || "text"}
-        </span>
+    <div className="surface-ide my-4 overflow-hidden">
+      <div className="flex items-center justify-between border-b border-[#252a34] bg-[#161920] px-3 py-1.5">
+        <div className="flex items-center gap-2">
+          <span className="font-mono-data rounded-[4px] border border-[#2c3340] bg-[#1c202a] px-1.5 py-[1px] text-[10.5px] font-medium text-[#cbd2de]">
+            {lang || "text"}
+          </span>
+          {lineCount > 1 && (
+            <span className="font-mono-data text-[10.5px] text-[#8b93a5]">
+              {lineCount}L
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={() => void handleCopy()}
           aria-label={copied ? "Code copied" : "Copy code"}
-          className="btn-press inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium text-[#5c5950] hover:bg-white hover:text-[#141310]"
+          className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+            copied
+              ? "border-[#1f5132] bg-[#122a1c] text-[#4ade80]"
+              : "border-transparent text-[#8b93a5] hover:border-[#2c3340] hover:bg-[#1f2430] hover:text-[#e4e7ec]"
+          }`}
         >
           {copied ? (
             <>
-              <CheckIcon className="h-3.5 w-3.5 text-[#23533a]" />
-              <span className="text-[#23533a]">Copied</span>
+              <CheckIcon className="h-3 w-3" />
+              <span>Copied</span>
             </>
           ) : (
             <>
-              <CopyIcon className="h-3.5 w-3.5" />
+              <CopyIcon className="h-3 w-3" />
               <span>Copy</span>
             </>
           )}
         </button>
       </div>
-      <pre className="font-mono-data overflow-x-auto p-4 text-[12px] leading-[1.6] text-[#2d2b26]">
+      <pre className="font-mono-data overflow-x-auto bg-[#0f1115] px-3.5 py-3 text-[12px] leading-[1.6] text-[#e4e7ec]">
         <code>{code}</code>
       </pre>
     </div>
@@ -168,7 +180,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
 
     // Horizontal rule
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push(<hr key={`hr-${i}`} className="my-7 border-[#e4e1d8]" />);
+      blocks.push(<hr key={`hr-${i}`} className="my-5 border-[#e4e4e7]" />);
       i++;
       continue;
     }
@@ -182,7 +194,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
         blocks.push(
           <h1
             key={`h1-${i}`}
-            className="font-editorial mt-8 mb-3.5 border-b border-[#e4e1d8] pb-2.5 text-[28px] text-[#141310] first:mt-0"
+            className="mt-6 mb-2.5 border-b border-[#e4e4e7] pb-2 text-[20px] font-semibold tracking-[-0.025em] text-[#09090b] first:mt-0"
           >
             {renderInline(text, `h1-${i}`)}
           </h1>,
@@ -191,7 +203,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
         blocks.push(
           <h2
             key={`h2-${i}`}
-            className="mt-7 mb-2 text-[19px] font-semibold tracking-[-0.018em] text-[#141310] first:mt-0"
+            className="mt-5 mb-1.5 text-[16px] font-semibold tracking-[-0.02em] text-[#09090b] first:mt-0"
           >
             {renderInline(text, `h2-${i}`)}
           </h2>,
@@ -200,7 +212,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
         blocks.push(
           <h3
             key={`h3-${i}`}
-            className="mt-6 mb-1.5 text-[15px] font-semibold tracking-[-0.01em] text-[#141310] first:mt-0"
+            className="mt-4 mb-1 text-[14px] font-semibold tracking-[-0.015em] text-[#09090b] first:mt-0"
           >
             {renderInline(text, `h3-${i}`)}
           </h3>,
@@ -209,7 +221,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
         blocks.push(
           <h4
             key={`h4-${i}`}
-            className="mt-5 mb-1 text-[13px] font-semibold uppercase tracking-[0.04em] text-[#5c5950] first:mt-0"
+            className="mt-4 mb-1 text-[11.5px] font-semibold tracking-[0.04em] text-[#52525b] uppercase first:mt-0"
           >
             {renderInline(text, `h4-${i}`)}
           </h4>,
@@ -219,7 +231,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       continue;
     }
 
-    // Blockquote — subtle inset container with typographic quote mark (no colored side bar)
+    // Blockquote
     if (trimmed.startsWith(">")) {
       const quoteLines: string[] = [];
       while (i < lines.length && lines[i].trim().startsWith(">")) {
@@ -229,17 +241,9 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       blocks.push(
         <blockquote
           key={`bq-${i}`}
-          className="surface-inset my-5 flex gap-3 px-4 py-3.5 text-[14px] leading-relaxed text-[#2d2b26]"
+          className="my-3.5 rounded-r-md border-l-2 border-[#09090b]/25 bg-[#f6f6f7] py-2 pr-3 pl-3.5 text-[13px] leading-relaxed text-[#52525b]"
         >
-          <span
-            aria-hidden="true"
-            className="font-editorial -mt-0.5 select-none text-[26px] leading-none text-[#6f6b61]"
-          >
-            &ldquo;
-          </span>
-          <span className="min-w-0 flex-1 italic">
-            {renderInline(quoteLines.join(" "), `bq-${i}`)}
-          </span>
+          {renderInline(quoteLines.join(" "), `bq-${i}`)}
         </blockquote>,
       );
       continue;
@@ -273,15 +277,15 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       blocks.push(
         <div
           key={`tbl-${i}`}
-          className="my-5 overflow-x-auto rounded-[10px] border border-[#e4e1d8] bg-white"
+          className="surface-card my-4 overflow-x-auto"
         >
-          <table className="font-mono-data w-full border-collapse text-[12.5px]">
+          <table className="w-full border-collapse text-[12.5px]">
             <thead>
-              <tr className="border-b border-[#e4e1d8] bg-[#f2f0ea]">
+              <tr className="border-b border-[#e4e4e7] bg-[#f6f6f7]">
                 {headers.map((h, hi) => (
                   <th
                     key={hi}
-                    className={`px-3.5 py-2.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#5c5950] ${
+                    className={`px-3 py-2 text-[11px] font-semibold tracking-[0.02em] text-[#52525b] ${
                       alignments[hi] || "text-left"
                     }`}
                   >
@@ -290,16 +294,13 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#e4e1d8]">
+            <tbody className="divide-y divide-[#ececef]">
               {rows.map((row, ri) => (
-                <tr
-                  key={ri}
-                  className="transition-colors hover:bg-[#f8f7f3]"
-                >
+                <tr key={ri} className="transition-colors hover:bg-[#f6f6f7]/70">
                   {row.map((cell, ci) => (
                     <td
                       key={ci}
-                      className={`px-3.5 py-2.5 font-sans text-[13px] text-[#2d2b26] tabular-nums ${
+                      className={`px-3 py-2 text-[12.5px] text-[#27272a] tabular-nums ${
                         alignments[ci] || "text-left"
                       }`}
                     >
@@ -315,7 +316,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       continue;
     }
 
-    // Unordered list (supports nested indentation)
+    // Unordered list
     if (/^\s*[-*•]\s+/.test(line)) {
       const items: Array<{ indent: number; text: string }> = [];
       while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
@@ -328,21 +329,21 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       blocks.push(
         <ul
           key={`ul-${i}`}
-          className="my-3.5 space-y-1.5 text-[14.5px] leading-[1.65]"
+          className="my-3 space-y-1 text-[13.5px] leading-[1.6]"
         >
           {items.map((item, idx) => (
             <li
               key={idx}
-              className={`flex items-start gap-2.5 text-[#2d2b26] ${
-                item.indent > 0 ? "ml-5" : ""
+              className={`flex items-start gap-2 text-[#27272a] ${
+                item.indent > 0 ? "ml-4" : ""
               }`}
             >
               <span
                 aria-hidden="true"
-                className={`mt-[10px] h-1.5 w-1.5 shrink-0 rounded-full ${
+                className={`mt-[8.5px] h-1.5 w-1.5 shrink-0 rounded-full ${
                   item.indent > 0
-                    ? "border border-[#6f6b61] bg-transparent"
-                    : "bg-[#141310]"
+                    ? "border border-[#71717a] bg-transparent"
+                    : "bg-[#52525b]"
                 }`}
               />
               <span className="min-w-0 flex-1">
@@ -365,7 +366,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       blocks.push(
         <ol
           key={`ol-${i}`}
-          className="my-3.5 list-decimal space-y-1.5 pl-5 text-[14.5px] leading-[1.65] text-[#2d2b26] marker:font-mono marker:text-[12px] marker:font-medium marker:text-[#5c5950]"
+          className="my-3 list-decimal space-y-1 pl-5 text-[13.5px] leading-[1.6] text-[#27272a] marker:font-mono marker:text-[12px] marker:text-[#71717a]"
         >
           {items.map((text, idx) => (
             <li key={idx}>{renderInline(text, `ol-${i}-${idx}`)}</li>
@@ -375,7 +376,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       continue;
     }
 
-    // Paragraph (combine consecutive non-special lines)
+    // Paragraph
     const paraLines: string[] = [trimmed];
     i++;
     while (
@@ -394,7 +395,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
     blocks.push(
       <p
         key={`p-${i}`}
-        className="my-3.5 text-[14.5px] leading-[1.7] text-[#2d2b26] first:mt-0 last:mb-0"
+        className="my-3 text-[13.5px] leading-[1.6] text-[#27272a] first:mt-0 last:mb-0"
       >
         {renderInline(paraLines.join(" "), `p-${i}`)}
       </p>,

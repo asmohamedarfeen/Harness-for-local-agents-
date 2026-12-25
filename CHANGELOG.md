@@ -4,6 +4,24 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-25
+
+### Changed
+- **Layered Light + Carbon Obsidian (`#0f1115`) Pro UI & Sandbox IDE (`v2.2.0`):**
+  - Replaced bloated editorial mockups and verbose filler across all views with a high-craft **Linear / Cursor / Vercel** layered light shell (`#f6f6f7` / `#ffffff` / `#e4e4e7` / `#09090b`) paired with **Carbon Obsidian (`#0f1115`)** IDE, terminal, and JSON inspector surfaces.
+  - Rebuilt `SandboxPage.tsx` as a real dark Carbon **Python IDE** with 4 editable file tabs (`script.py`, `asme_shell.py`, `hx_lmtd.py`, `psv_check.py`), pure-JSX syntax highlighter (zero `dangerouslySetInnerHTML`), active-line highlight gutter, split live terminal (`$ python3 -I`), and real status bar (`Python 3.12 · --network none · 2048 MB · 2 vCPU · Ln X, Col Y`).
+  - Rebuilt `.docx`, `.xlsx`, and `.pptx` tabs as compact split studios with a **Document Tree inspector**, a **pure-TS recursive-descent `.xlsx` formula evaluator** (zero `eval`), a **Slide Outline Stack**, and a SHA-256 sealed download bar.
+  - Streamlined `LoginPage.tsx` to a crisp centered card over a subtle dot-grid backdrop with live `getHealth()` daemon version & profile telemetry.
+  - Focused `WorkbenchPage.tsx` on a sleek conversation thread, dark Carbon expandable tool-call traces, elevated floating composer, compact artifact chips, and zero filler prose.
+  - Upgraded `OcrPage.tsx` (3-step pipeline, dark Carbon Raw viewer, docked P&ID coordinate HUD, banded Page Router confidence meter), `KnowledgePage.tsx` (command search + score bars), `ModelsPage.tsx` (hover-synced segmented VRAM gauge + mini context bars), and `AuditPage.tsx` (linked SHA-256 chain + dark Carbon Block Inspector).
+  - Upgraded `MarkdownRenderer.tsx` fenced code blocks to Carbon Obsidian panels, `AppLayout.tsx` to a crisp `232px` sidebar with `50px` translucent topbar, and refined `Badge.tsx`, `EgressBadge.tsx`, and `CommandPalette.tsx`.
+
+### Fixed
+- Kept rightmost `ModelsPage` VRAM axis tick (`24 GB`) on a single line (`whitespace-nowrap`).
+- Split touching `⌘K` / `⌘↵` keycap glyphs cleanly across `AppLayout.tsx`, `WorkbenchPage.tsx`, and `SandboxPage.tsx`.
+- Trimmed `AuditPage` hash-chain strip window to the latest 8 blocks so the final block and indicator are unclipped.
+- Docked the `OcrPage` P&ID coordinate HUD beneath the SVG canvas so edge tile `r3-c4` is never overlapped.
+
 ## [2.1.0] - 2026-12-25
 
 ### Added

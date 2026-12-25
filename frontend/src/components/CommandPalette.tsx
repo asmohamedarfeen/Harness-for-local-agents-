@@ -16,7 +16,7 @@ interface CommandItem {
   id: string;
   label: string;
   hint: string;
-  group: "Navigate" | "Actions" | "Session";
+  group: "Navigate" | "Actions";
   icon: typeof WorkbenchIcon;
   action: () => void;
 }
@@ -29,11 +29,7 @@ interface CommandPaletteProps {
   onSignOut: () => void;
 }
 
-const GROUP_ORDER: Array<CommandItem["group"]> = [
-  "Navigate",
-  "Actions",
-  "Session",
-];
+const GROUP_ORDER: Array<CommandItem["group"]> = ["Navigate", "Actions"];
 
 function renderHighlighted(text: string, query: string): ReactNode {
   const q = query.trim();
@@ -43,7 +39,7 @@ function renderHighlighted(text: string, query: string): ReactNode {
   return (
     <>
       {text.slice(0, idx)}
-      <mark className="rounded-[3px] bg-[#f8f0da] px-0.5 text-[#141310]">
+      <mark className="rounded-[3px] bg-[#fde68a]/65 px-0.5 text-[#09090b]">
         {text.slice(idx, idx + q.length)}
       </mark>
       {text.slice(idx + q.length)}
@@ -67,7 +63,7 @@ export function CommandPalette({
     () => [
       {
         id: "nav-workbench",
-        label: "Go to Workbench",
+        label: "Workbench",
         hint: "1",
         group: "Navigate",
         icon: WorkbenchIcon,
@@ -75,7 +71,7 @@ export function CommandPalette({
       },
       {
         id: "nav-knowledge",
-        label: "Go to Knowledge Base (RAG)",
+        label: "Knowledge",
         hint: "2",
         group: "Navigate",
         icon: KnowledgeIcon,
@@ -83,7 +79,7 @@ export function CommandPalette({
       },
       {
         id: "nav-ocr",
-        label: "Go to OCR & P&ID Studio",
+        label: "OCR Studio",
         hint: "3",
         group: "Navigate",
         icon: ScanIcon,
@@ -91,7 +87,7 @@ export function CommandPalette({
       },
       {
         id: "nav-sandbox",
-        label: "Go to Sandbox & Deliverables",
+        label: "Sandbox",
         hint: "4",
         group: "Navigate",
         icon: SandboxIcon,
@@ -99,7 +95,7 @@ export function CommandPalette({
       },
       {
         id: "nav-models",
-        label: "Go to Models & Hardware",
+        label: "Models",
         hint: "5",
         group: "Navigate",
         icon: ModelsIcon,
@@ -107,7 +103,7 @@ export function CommandPalette({
       },
       {
         id: "nav-audit",
-        label: "Go to Audit Ledger",
+        label: "Audit",
         hint: "6",
         group: "Navigate",
         icon: AuditIcon,
@@ -115,7 +111,7 @@ export function CommandPalette({
       },
       {
         id: "action-refresh",
-        label: "Refresh daemon status",
+        label: "Refresh status",
         hint: "R",
         group: "Actions",
         icon: RefreshIcon,
@@ -123,9 +119,9 @@ export function CommandPalette({
       },
       {
         id: "action-signout",
-        label: "Sign out of session",
+        label: "Sign out",
         hint: "Exit",
-        group: "Session",
+        group: "Actions",
         icon: LogoutIcon,
         action: onSignOut,
       },
@@ -200,18 +196,18 @@ export function CommandPalette({
 
   return (
     <div
-      className="animate-fade fixed inset-0 z-50 flex items-start justify-center bg-[#141310]/20 px-4 pt-[15vh] backdrop-blur-[2px]"
+      className="animate-fade fixed inset-0 z-50 flex items-start justify-center bg-[#09090b]/28 px-4 pt-[14vh] backdrop-blur-[2px]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
     >
       <div
-        className="surface-elevated animate-enter w-full max-w-[520px] overflow-hidden"
+        className="surface-elevated animate-enter w-full max-w-[460px] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 border-b border-[#e4e1d8] px-4 py-3.5">
-          <SearchIcon className="h-4 w-4 shrink-0 text-[#6f6b61]" />
+        <div className="flex items-center gap-2.5 border-b border-[#e4e4e7] bg-white px-3.5 py-3">
+          <SearchIcon className="h-4 w-4 shrink-0 text-[#71717a]" />
           <input
             ref={inputRef}
             value={query}
@@ -219,9 +215,9 @@ export function CommandPalette({
               setQuery(e.target.value);
               setActiveIndex(0);
             }}
-            placeholder="Jump to workspace or run action..."
+            placeholder="Jump to view or run action..."
             aria-label="Search commands"
-            className="w-full bg-transparent text-[14px] text-[#141310] placeholder-[#6f6b61] outline-none"
+            className="w-full bg-transparent text-[13.5px] text-[#09090b] placeholder-[#71717a] outline-none"
           />
           <kbd className="kbd-key shrink-0">ESC</kbd>
         </div>
@@ -230,22 +226,17 @@ export function CommandPalette({
           ref={listRef}
           role="listbox"
           aria-label="Available commands"
-          className="max-h-[430px] overflow-y-auto px-2 py-2"
+          className="max-h-[340px] overflow-y-auto p-1.5"
         >
           {filtered.length === 0 ? (
-            <div className="px-3 py-10 text-center">
-              <p className="text-[13px] font-medium text-[#2d2b26]">
-                No matching commands
-              </p>
-              <p className="mt-1 text-[12px] text-[#6f6b61]">
-                Try searching for Workbench, OCR, RAG, Sandbox, Models, or Audit.
-              </p>
+            <div className="px-3 py-9 text-center text-[12.5px] text-[#71717a]">
+              No matching commands
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {grouped.map(({ group, items: groupItems }) => (
                 <div key={group}>
-                  <div className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-[0.09em] text-[#6f6b61]">
+                  <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-semibold tracking-[0.04em] text-[#71717a] uppercase">
                     {group}
                   </div>
                   <div className="space-y-0.5">
@@ -264,18 +255,28 @@ export function CommandPalette({
                             item.action();
                             onClose();
                           }}
-                          className={`btn-press flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[13px] ${
+                          className={`relative flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors ${
                             isActive
-                              ? "bg-[#f2f0ea] text-[#141310]"
-                              : "text-[#2d2b26] hover:bg-[#f2f0ea]/70"
+                              ? "bg-[#f1f1f3] text-[#09090b] shadow-[inset_0_0_0_1px_rgba(9,9,11,0.05)]"
+                              : "text-[#27272a] hover:bg-[#f6f6f7]"
                           }`}
                         >
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <Icon
-                              className={`h-4 w-4 shrink-0 ${
-                                isActive ? "text-[#141310]" : "text-[#6f6b61]"
-                              }`}
+                          {isActive && (
+                            <span
+                              aria-hidden="true"
+                              className="absolute top-1.5 bottom-1.5 left-0 w-[2.5px] rounded-full bg-[#09090b]"
                             />
+                          )}
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                                isActive
+                                  ? "border-[#d4d4d8] bg-white text-[#09090b] shadow-[0_1px_1px_rgba(9,9,11,0.04)]"
+                                  : "border-[#e4e4e7] bg-[#fafafa] text-[#71717a]"
+                              }`}
+                            >
+                              <Icon className="h-3.5 w-3.5" />
+                            </span>
                             <span className="truncate font-medium">
                               {renderHighlighted(item.label, query)}
                             </span>
@@ -293,23 +294,18 @@ export function CommandPalette({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e4e1d8] bg-[#f8f7f3] px-4 py-2 text-[11px] text-[#5c5950]">
+        <div className="flex items-center justify-between border-t border-[#e4e4e7] bg-[#f6f6f7] px-3.5 py-2 text-[11px] text-[#71717a]">
           <div className="flex items-center gap-3">
-            <span className="inline-flex items-center gap-1">
-              <kbd className="kbd-key">↑</kbd>
-              <kbd className="kbd-key">↓</kbd>
-              <span className="ml-0.5">Navigate</span>
+            <span className="inline-flex items-center gap-1.5">
+              <kbd className="kbd-key">↑↓</kbd>
+              <span>Navigate</span>
             </span>
-            <span className="inline-flex items-center gap-1">
+            <span className="inline-flex items-center gap-1.5">
               <kbd className="kbd-key">↵</kbd>
-              <span className="ml-0.5">Select</span>
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <kbd className="kbd-key">ESC</kbd>
-              <span className="ml-0.5">Close</span>
+              <span>Select</span>
             </span>
           </div>
-          <span className="font-mono-data text-[10px] text-[#6f6b61]">
+          <span className="font-mono-data text-[10.5px] text-[#71717a]">
             {filtered.length} {filtered.length === 1 ? "item" : "items"}
           </span>
         </div>

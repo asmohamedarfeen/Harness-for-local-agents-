@@ -17,7 +17,7 @@ const TONE_STYLES: Record<BadgeTone, string> = {
 };
 
 const DOT_STYLES: Record<BadgeTone, string> = {
-  neutral: "bg-[var(--ink-muted)]",
+  neutral: "bg-[var(--ink-faint)]",
   green: "bg-[var(--pastel-green-ink)]",
   blue: "bg-[var(--pastel-blue-ink)]",
   yellow: "bg-[var(--pastel-yellow-ink)]",
@@ -25,14 +25,15 @@ const DOT_STYLES: Record<BadgeTone, string> = {
 };
 
 const SIZE_STYLES: Record<BadgeSize, string> = {
-  sm: "px-2 py-0.5 text-[10px] tracking-[0.055em]",
-  md: "px-2.5 py-1 text-[11px] tracking-[0.04em]",
+  sm: "px-1.5 py-[2px] text-[11px] leading-[1.2] tracking-[-0.005em]",
+  md: "px-2 py-0.5 text-[11.5px] leading-[1.35] tracking-[-0.005em]",
 };
 
 interface BadgeProps {
   tone?: BadgeTone;
   size?: BadgeSize;
   dot?: boolean;
+  pulse?: boolean;
   title?: string;
   children: ReactNode;
   className?: string;
@@ -42,6 +43,7 @@ export function Badge({
   tone = "neutral",
   size = "sm",
   dot = false,
+  pulse = false,
   title,
   children,
   className = "",
@@ -49,12 +51,14 @@ export function Badge({
   return (
     <span
       title={title}
-      className={`inline-flex items-center gap-1.5 rounded-full border font-medium uppercase whitespace-nowrap ${SIZE_STYLES[size]} ${TONE_STYLES[tone]} ${className}`}
+      className={`inline-flex items-center gap-1.5 rounded-md border font-medium whitespace-nowrap shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] ${SIZE_STYLES[size]} ${TONE_STYLES[tone]} ${className}`}
     >
       {dot && (
         <span
           aria-hidden="true"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT_STYLES[tone]}`}
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT_STYLES[tone]} ${
+            pulse ? "animate-soft-pulse" : ""
+          }`}
         />
       )}
       {children}

@@ -1,14 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { Badge } from "../components/Badge";
-import {
-  CheckIcon,
-  CloseIcon,
-  CopyIcon,
-  ImageIcon,
-  ScanIcon,
-  TableIcon,
-  UploadIcon,
-} from "../components/Icons";
+import { CheckIcon, CloseIcon, CopyIcon, RefreshIcon, ScanIcon, TableIcon, UploadIcon } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import { runWorker } from "../services/api";
 import type { Session } from "../types/api";
@@ -27,94 +19,59 @@ interface TileRect {
 }
 
 const OCR_TASKS = [
-  {
-    id: "Text Recognition:",
-    label: "Text Recognition",
-    hint: "Reports, SOPs, inspection sheets, handwritten notes",
-  },
-  {
-    id: "Table Recognition:",
-    label: "Table Recognition",
-    hint: "Dense grids, BOM schedules, thickness logs",
-  },
-  {
-    id: "Formula Recognition:",
-    label: "Formula Recognition",
-    hint: "Equations, ASME calculations, LaTeX expressions",
-  },
+  { id: "Text Recognition:", label: "Text" },
+  { id: "Table Recognition:", label: "Table" },
+  { id: "Formula Recognition:", label: "Formula" },
 ];
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+const formatBytes = (b: number) =>
+  b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
 
-function computePreviewTiles(
-  width: number,
-  height: number,
-  tileSize: number,
-  overlapRatio: number,
-): TileRect[] {
-  const safeW = Math.max(256, Math.min(32000, Math.round(width) || 4096));
-  const safeH = Math.max(256, Math.min(32000, Math.round(height) || 2896));
-  const safeTile = Math.max(128, Math.min(Math.max(safeW, safeH), Math.round(tileSize) || 1024));
-  const safeOverlap = Math.max(0, Math.min(0.6, Number.isFinite(overlapRatio) ? overlapRatio : 0.15));
-  const stride = Math.max(64, Math.round(safeTile * (1 - safeOverlap)));
-
-  const xs: number[] = [];
-  for (let x = 0; x < safeW; x += stride) {
-    xs.push(x);
-    if (x + safeTile >= safeW) break;
-  }
-  const ys: number[] = [];
-  for (let y = 0; y < safeH; y += stride) {
-    ys.push(y);
-    if (y + safeTile >= safeH) break;
-  }
-
+function computePreviewTiles(w: number, h: number, size: number, overlap: number): TileRect[] {
+  const safeW = Math.max(256, Math.min(32000, Math.round(w) || 4096));
+  const safeH = Math.max(256, Math.min(32000, Math.round(h) || 2896));
+  const safeTile = Math.max(128, Math.min(Math.max(safeW, safeH), Math.round(size) || 1024));
+  const stride = Math.max(64, Math.round(safeTile * (1 - Math.max(0, Math.min(0.6, overlap || 0)))));
+  const axis = (len: number) => {
+    const out: number[] = [];
+    for (let p = 0; p < len; p += stride) {
+      out.push(p);
+      if (p + safeTile >= len) break;
+    }
+    return out;
+  };
   const tiles: TileRect[] = [];
-  let rowIdx = 0;
-  for (const y of ys) {
-    let colIdx = 0;
-    for (const x of xs) {
-      const tw = Math.min(safeTile, safeW - x);
-      const th = Math.min(safeTile, safeH - y);
-      tiles.push({
-        tile_id: `r${rowIdx}-c${colIdx}`,
-        x,
-        y,
-        width: tw,
-        height: th,
-      });
-      colIdx++;
+  for (const [r, y] of axis(safeH).entries()) {
+    for (const [c, x] of axis(safeW).entries()) {
+      tiles.push({ tile_id: `r${r}-c${c}`, x, y, width: Math.min(safeTile, safeW - x), height: Math.min(safeTile, safeH - y) });
       if (tiles.length >= 120) return tiles;
     }
-    rowIdx++;
   }
   return tiles;
 }
 
-function computeTileOverlapPct(tile: TileRect, all: TileRect[]): number {
-  let maxOverlapRatio = 0;
+function tileOverlapPct(tile: TileRect, all: TileRect[]): number {
   const area = tile.width * tile.height;
   if (area <= 0) return 0;
-  for (const other of all) {
-    if (other.tile_id === tile.tile_id) continue;
-    const ix = Math.max(0, Math.min(tile.x + tile.width, other.x + other.width) - Math.max(tile.x, other.x));
-    const iy = Math.max(0, Math.min(tile.y + tile.height, other.y + other.height) - Math.max(tile.y, other.y));
-    const inter = ix * iy;
-    if (inter > 0) {
-      const ratio = inter / area;
-      if (ratio > maxOverlapRatio) maxOverlapRatio = ratio;
-    }
+  let maxRatio = 0;
+  for (const o of all) {
+    if (o.tile_id === tile.tile_id) continue;
+    const ix = Math.max(0, Math.min(tile.x + tile.width, o.x + o.width) - Math.max(tile.x, o.x));
+    const iy = Math.max(0, Math.min(tile.y + tile.height, o.y + o.height) - Math.max(tile.y, o.y));
+    maxRatio = Math.max(maxRatio, (ix * iy) / area);
   }
-  return maxOverlapRatio * 100;
+  return maxRatio * 100;
+}
+
+function countGrid(tiles: TileRect[]): string {
+  const ys = new Set(tiles.map((t) => t.y)).size;
+  const xs = new Set(tiles.map((t) => t.x)).size;
+  return `${xs}×${ys}`;
 }
 
 export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const isReviewer = session.role === "reviewer";
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   const [tab, setTab] = useState<"extract" | "tiler">("extract");
   const [task, setTask] = useState(OCR_TASKS[0].id);
@@ -127,72 +84,58 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const [previewBroken, setPreviewBroken] = useState(false);
   const [extracted, setExtracted] = useState("");
   const [outputView, setOutputView] = useState<"preview" | "raw">("preview");
-  const [copiedOutput, setCopiedOutput] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [tags, setTags] = useState<string[]>([]);
   const [indexed, setIndexed] = useState(false);
   const [error, setError] = useState("");
 
-  // P&ID Tiler & Router state
   const [imgWidth, setImgWidth] = useState("4096");
   const [imgHeight, setImgHeight] = useState("2896");
   const [tileSize, setTileSize] = useState("1024");
   const [overlap, setOverlap] = useState("0.15");
-  const [tilePlan, setTilePlan] = useState<{
-    count?: number;
-    tiles?: Array<{ tile_id?: string; x?: number; y?: number; width?: number; height?: number }>;
-  } | null>(null);
-  const [hoveredTileId, setHoveredTileId] = useState<string | null>(null);
-  const [selectedTileId, setSelectedTileId] = useState<string | null>(null);
+  const [tilePlan, setTilePlan] = useState<{ count?: number; tiles?: Array<Partial<TileRect>> } | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [routeConf, setRouteConf] = useState("0.72");
   const [routeSelectable, setRouteSelectable] = useState(true);
   const [routeTable, setRouteTable] = useState(false);
-  const [routeDecision, setRouteDecision] = useState<{
-    engine?: string;
-    escalate_vlm?: boolean;
-  } | null>(null);
+  const [routeDecision, setRouteDecision] = useState<{ engine?: string; escalate_vlm?: boolean } | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-    };
-  }, [previewUrl]);
+  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
 
-  const numericW = Math.max(256, Number(imgWidth) || 4096);
-  const numericH = Math.max(256, Number(imgHeight) || 2896);
-  const numericTile = Math.max(128, Number(tileSize) || 1024);
-  const numericOverlap = Math.max(0, Math.min(0.6, Number(overlap) || 0));
+  const numW = Math.max(256, Number(imgWidth) || 4096);
+  const numH = Math.max(256, Number(imgHeight) || 2896);
+  const numTile = Math.max(128, Number(tileSize) || 1024);
+  const numOverlap = Math.max(0, Math.min(0.6, Number(overlap) || 0));
+  const confValue = Math.max(0, Math.min(1, Number.isFinite(Number(routeConf)) ? Number(routeConf) : 0.72));
 
-  const previewTiles = useMemo(
-    () => computePreviewTiles(numericW, numericH, numericTile, numericOverlap),
-    [numericW, numericH, numericTile, numericOverlap],
-  );
-
-  const displayedTiles: TileRect[] = useMemo(() => {
-    if (tilePlan?.tiles && tilePlan.tiles.length > 0) {
+  const previewTiles = useMemo(() => computePreviewTiles(numW, numH, numTile, numOverlap), [numW, numH, numTile, numOverlap]);
+  const tiles: TileRect[] = useMemo(() => {
+    if (tilePlan?.tiles?.length) {
       return tilePlan.tiles.map((t, i) => ({
         tile_id: t.tile_id || `tile-${i}`,
         x: Number(t.x) || 0,
         y: Number(t.y) || 0,
-        width: Number(t.width) || numericTile,
-        height: Number(t.height) || numericTile,
+        width: Number(t.width) || numTile,
+        height: Number(t.height) || numTile,
       }));
     }
     return previewTiles;
-  }, [tilePlan, previewTiles, numericTile]);
+  }, [tilePlan, previewTiles, numTile]);
 
-  const activeTileId = hoveredTileId ?? selectedTileId ?? displayedTiles[0]?.tile_id ?? null;
-  const activeTile = useMemo(
-    () => displayedTiles.find((t) => t.tile_id === activeTileId) ?? null,
-    [displayedTiles, activeTileId],
-  );
-  const activeTileOverlap = useMemo(
-    () => (activeTile ? computeTileOverlapPct(activeTile, displayedTiles) : 0),
-    [activeTile, displayedTiles],
-  );
+  const activeId = hoverId ?? selectedId ?? tiles[0]?.tile_id ?? null;
+  const activeTile = useMemo(() => tiles.find((t) => t.tile_id === activeId) ?? null, [tiles, activeId]);
+  const activeOverlap = useMemo(() => (activeTile ? tileOverlapPct(activeTile, tiles) : 0), [activeTile, tiles]);
+  const gridLabel = useMemo(() => countGrid(tiles), [tiles]);
 
-  const confValue = Math.max(0, Math.min(1, Number.isFinite(Number(routeConf)) ? Number(routeConf) : 0.72));
-  const THRESHOLD = 0.8;
+  const lineCount = useMemo(() => (extracted ? extracted.split(/\r?\n/).length : 0), [extracted]);
+
+  const stepState = {
+    input: fileName ? "done" : "current",
+    ocr: busy ? "active" : extracted ? "done" : "idle",
+    tags: tags.length > 0 ? "done" : extracted ? "ready" : "idle",
+  } as const;
 
   async function processFile(file: File) {
     if (isReviewer || busy) return;
@@ -201,30 +144,23 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     setPreviewBroken(false);
     setFileName(file.name);
     setFileSize(file.size);
-    const heicMatch = /\.(heic|heif)$/i.test(file.name) || /image\/hei[cf]/i.test(file.type);
-    setIsHeic(heicMatch);
-
+    const heic = /\.(heic|heif)$/i.test(file.name) || /image\/hei[cf]/i.test(file.type);
+    setIsHeic(heic);
     if (previewUrl) URL.revokeObjectURL(previewUrl);
-    if (!heicMatch) {
-      setPreviewUrl(URL.createObjectURL(file));
-    } else {
-      setPreviewUrl(null);
-    }
+    setPreviewUrl(heic ? null : URL.createObjectURL(file));
 
     setBusy(true);
     try {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
-        reader.onerror = () => reject(new Error("Could not read image file."));
+        reader.onerror = () => reject(new Error("Could not read image."));
         reader.onload = () => resolve(String(reader.result || ""));
         reader.readAsDataURL(file);
       });
-      const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
-
       const res = await runWorker(session.token, {
         worker: "ocr",
         action: "extract_document",
-        args: { image_b64: base64, task, model_id: "glm-ocr:q8_0" },
+        args: { image_b64: dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl, task, model_id: "glm-ocr:q8_0" },
       });
       const payload = (res.result ?? {}) as { text?: string; tags?: string[] };
       setExtracted(String(payload.text || ""));
@@ -237,14 +173,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     }
   }
 
-  function handleDrop(e: DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragging(false);
-    const f = e.dataTransfer?.files?.[0];
-    if (f) void processFile(f);
-  }
-
-  function clearSelectedFile() {
+  function clearFile() {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setPreviewUrl(null);
     setPreviewBroken(false);
@@ -256,30 +185,23 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     setIndexed(false);
   }
 
-  async function handleCopyOutput() {
+  async function copyOutput() {
     if (!extracted) return;
     try {
       await navigator.clipboard.writeText(extracted);
-      setCopiedOutput(true);
-      window.setTimeout(() => setCopiedOutput(false), 1600);
-    } catch {
-      // ignore clipboard errors
-    }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch { /* ignore */ }
   }
 
-  async function handleIndexIntoRag() {
+  async function indexIntoRag() {
     if (!extracted.trim() || isReviewer) return;
     setError("");
     try {
       await runWorker(session.token, {
         worker: "rag",
         action: "index_doc",
-        args: {
-          document_id: `ocr-${fileName || Date.now()}.md`,
-          filename: `${fileName || "scan"} (OCR).md`,
-          text: extracted,
-          embed: true,
-        },
+        args: { document_id: `ocr-${fileName || Date.now()}.md`, filename: `${fileName || "scan"} (OCR).md`, text: extracted, embed: true },
       });
       setIndexed(true);
     } catch (err) {
@@ -287,7 +209,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     }
   }
 
-  async function handlePlanTiles() {
+  async function planTiles() {
     if (isReviewer || busy) return;
     setError("");
     setBusy(true);
@@ -295,16 +217,11 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
       const res = await runWorker(session.token, {
         worker: "ocr",
         action: "plan_pid_tiles",
-        args: {
-          image_width: Number(imgWidth) || 4096,
-          image_height: Number(imgHeight) || 2896,
-          tile_size: Number(tileSize) || 1024,
-          overlap_ratio: Number(overlap) || 0.15,
-        },
+        args: { image_width: numW, image_height: numH, tile_size: numTile, overlap_ratio: numOverlap },
       });
       const plan = (res.result ?? res) as typeof tilePlan;
       setTilePlan(plan);
-      setSelectedTileId(plan?.tiles?.[0]?.tile_id ?? null);
+      setSelectedId(plan?.tiles?.[0]?.tile_id ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Tile planning failed.");
     } finally {
@@ -312,7 +229,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     }
   }
 
-  async function handleRoutePage() {
+  async function routePage() {
     if (isReviewer || busy) return;
     setError("");
     setBusy(true);
@@ -320,12 +237,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
       const res = await runWorker(session.token, {
         worker: "ocr",
         action: "route_page",
-        args: {
-          has_selectable_text: routeSelectable,
-          avg_confidence: Number(routeConf) || 0.72,
-          has_complex_table: routeTable,
-          threshold: 0.8,
-        },
+        args: { has_selectable_text: routeSelectable, avg_confidence: confValue, has_complex_table: routeTable, threshold: 0.8 },
       });
       setRouteDecision((res.result ?? res) as typeof routeDecision);
     } catch (err) {
@@ -335,237 +247,210 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     }
   }
 
-  // SVG Canvas geometry
-  const svgPadX = 48;
-  const svgPadY = 36;
-  const canvasBoxW = 680;
-  const canvasBoxH = 380;
-  const innerW = canvasBoxW - svgPadX * 2;
-  const innerH = canvasBoxH - svgPadY * 2;
-  const scale = Math.min(innerW / numericW, innerH / numericH);
-  const drawW = numericW * scale;
-  const drawH = numericH * scale;
-  const originX = (canvasBoxW - drawW) / 2;
-  const originY = (canvasBoxH - drawH) / 2;
+  const boxW = 720;
+  const boxH = 360;
+  const padX = 52;
+  const padTop = 30;
+  const padBottom = 26;
+  const scale = Math.min((boxW - padX * 2) / numW, (boxH - padTop - padBottom) / numH);
+  const drawW = numW * scale;
+  const drawH = numH * scale;
+  const ox = (boxW - drawW) / 2;
+  const oy = padTop + (boxH - padTop - padBottom - drawH) / 2;
+
+  const isFastZone = confValue >= 0.8 && !routeTable && routeSelectable;
 
   return (
-    <div className="space-y-8">
-      <header className="animate-enter space-y-5">
-        <div className="space-y-2">
-          <h1 className="font-editorial text-[34px] leading-tight text-[#141310]">
-            OCR &amp; P&amp;ID Studio
-          </h1>
-          <p className="max-w-2xl text-[14px] text-[#5c5950]">
-            Extract structured Markdown, tables, LaTeX formulas, and equipment
-            tags locally using{" "}
-            <span className="font-mono-data text-[#2d2b26]">glm-ocr:q8_0</span>.
-          </p>
+    <div className="animate-enter space-y-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-[#09090b]">OCR Studio</h1>
+          <span className="font-mono-data inline-flex items-center gap-1.5 rounded-md border border-[#e4e4e7] bg-[#f4f4f5] px-2 py-0.5 text-[11px] font-medium text-[#52525b]">
+            <span className={`h-1.5 w-1.5 rounded-full ${busy ? "animate-soft-pulse bg-[#1d4ed8]" : "bg-[#166534]"}`} />
+            glm-ocr:q8_0
+          </span>
         </div>
 
-        {/* Underlined tab switch */}
-        <nav
-          aria-label="OCR Studio views"
-          className="flex items-center gap-6 border-b border-[#e4e1d8]"
-        >
+        <nav aria-label="OCR views" className="inline-flex rounded-lg border border-[#e4e4e7] bg-[#f4f4f5] p-0.5">
           <button
             type="button"
+            aria-selected={tab === "extract"}
             onClick={() => setTab("extract")}
-            className={`tab-underline inline-flex items-center gap-2 border-b-2 pb-3 text-[13px] font-medium transition-colors ${
+            className={`btn-press inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium ${
               tab === "extract"
-                ? "border-[#141310] text-[#141310]"
-                : "border-transparent text-[#5c5950] hover:text-[#141310]"
+                ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08)]"
+                : "text-[#52525b] hover:text-[#09090b]"
             }`}
           >
-            <ScanIcon className="h-4 w-4" />
-            Extract Document
+            <ScanIcon className="h-3.5 w-3.5" />
+            Extract
           </button>
           <button
             type="button"
+            aria-selected={tab === "tiler"}
             onClick={() => setTab("tiler")}
-            className={`tab-underline inline-flex items-center gap-2 border-b-2 pb-3 text-[13px] font-medium transition-colors ${
+            className={`btn-press inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium ${
               tab === "tiler"
-                ? "border-[#141310] text-[#141310]"
-                : "border-transparent text-[#5c5950] hover:text-[#141310]"
+                ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08)]"
+                : "text-[#52525b] hover:text-[#09090b]"
             }`}
           >
-            <TableIcon className="h-4 w-4" />
-            P&amp;ID Tiler &amp; Page Router
+            <TableIcon className="h-3.5 w-3.5" />
+            P&amp;ID Tiler
           </button>
         </nav>
       </header>
 
       {isReviewer && (
-        <div className="rounded-lg border border-[#e8d7a6] bg-[#f8f0da] px-4 py-3 text-[13px] text-[#7a5200]">
-          Reviewer role is read-only — document extraction, indexing, tile
-          planning, and routing calls are disabled.
+        <div className="rounded-md border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]">
+          Read-only reviewer mode. Extraction and routing actions are disabled.
         </div>
       )}
-
       {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-[#ebc8c7] bg-[#f9e7e7] px-4 py-3 text-[13px] text-[#8c2624]"
-        >
+        <div role="alert" className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-[12px] text-[#991b1b]">
           {error}
         </div>
       )}
 
-      {/* TAB 1: SPLIT-PANE EXTRACT DOCUMENT */}
-      {tab === "extract" && (
-        <section className="animate-enter stagger-1 grid grid-cols-1 gap-6 lg:grid-cols-[380px_1fr] lg:items-start">
-          {/* Left intake console */}
-          <div className="space-y-5">
-            <div className="surface-card overflow-hidden">
-              <div className="border-b border-[#e4e1d8] bg-[#f2f0ea] px-4 py-2.5">
-                <h2 className="text-[12px] font-semibold text-[#141310]">
-                  Extraction Mode
-                </h2>
-              </div>
-              <div className="divide-y divide-[#e4e1d8]">
-                {OCR_TASKS.map((t) => {
-                  const active = task === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setTask(t.id)}
-                      className={`flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition-colors ${
-                        active
-                          ? "bg-[#e5f0f7]/60 text-[#141310]"
-                          : "bg-white text-[#2d2b26] hover:bg-[#f8f7f3]"
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-medium text-[#141310]">
-                          {t.label}
-                        </div>
-                        <div className="mt-0.5 text-[12px] text-[#5c5950]">
-                          {t.hint}
-                        </div>
-                      </div>
-                      <span
-                        className={`mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                          active
-                            ? "border-[#1b5073] bg-[#1b5073] text-white"
-                            : "border-[#cfcbc0] bg-white"
-                        }`}
-                      >
-                        {active && <CheckIcon className="h-2.5 w-2.5" />}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+      {tab === "extract" ? (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[310px_1fr] lg:items-start">
+          {/* Left control rail */}
+          <div className="surface-card space-y-3 p-3">
+            {/* Compact 3-step pipeline indicator */}
+            <div className="flex items-center justify-between rounded-md border border-[#e4e4e7] bg-[#fafafa] px-2.5 py-2">
+              {([
+                { label: "Input", state: stepState.input },
+                { label: "GLM-OCR", state: stepState.ocr },
+                { label: "Tags", state: stepState.tags },
+              ] as const).map((step, idx) => (
+                <div key={step.label} className="flex items-center gap-1.5">
+                  {idx > 0 && <span aria-hidden="true" className="font-mono-data mr-0.5 text-[10px] text-[#a1a1aa]">→</span>}
+                  <span
+                    className={`flex h-4 w-4 items-center justify-center rounded-full border text-[9px] font-semibold ${
+                      step.state === "done"
+                        ? "border-[#166534] bg-[#166534] text-white"
+                        : step.state === "active"
+                          ? "animate-soft-pulse border-[#1d4ed8] bg-[#eff6ff] text-[#1d4ed8]"
+                          : step.state === "current" || step.state === "ready"
+                            ? "border-[#09090b] bg-white text-[#09090b]"
+                            : "border-[#d4d4d8] bg-white text-[#a1a1aa]"
+                    }`}
+                  >
+                    {step.state === "done" ? <CheckIcon className="h-2.5 w-2.5" /> : idx + 1}
+                  </span>
+                  <span
+                    className={`text-[11px] font-medium ${
+                      step.state === "idle" ? "text-[#a1a1aa]" : step.state === "active" ? "text-[#1d4ed8]" : "text-[#09090b]"
+                    }`}
+                  >
+                    {step.label}
+                  </span>
+                </div>
+              ))}
             </div>
 
-            {/* Tactile Drafting Intake Zone */}
+            {/* Segmented task selector */}
+            <div className="grid grid-cols-3 gap-0.5 rounded-md border border-[#e4e4e7] bg-[#f4f4f5] p-0.5">
+              {OCR_TASKS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTask(t.id)}
+                  className={`btn-press rounded px-2 py-1 text-[12px] font-medium ${
+                    task === t.id
+                      ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08)]"
+                      : "text-[#52525b] hover:text-[#09090b]"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Precision dropzone */}
             <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                if (!isReviewer) setDragging(true);
-              }}
+              onDragOver={(e) => { e.preventDefault(); if (!isReviewer) setDragging(true); }}
               onDragLeave={() => setDragging(false)}
-              onDrop={handleDrop}
-              className={`drafting-grid relative flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed px-6 py-8 text-center transition-colors ${
+              onDrop={(e: DragEvent<HTMLDivElement>) => {
+                e.preventDefault();
+                setDragging(false);
+                const f = e.dataTransfer?.files?.[0];
+                if (f) void processFile(f);
+              }}
+              className={`relative flex flex-col items-center justify-center gap-2.5 overflow-hidden rounded-md border border-dashed px-4 py-6 text-center transition-colors ${
                 dragging
-                  ? "border-[#1b5073] bg-[#e5f0f7]/50"
-                  : "border-[#cfcbc0] bg-[#f8f7f3]"
+                  ? "border-[#1d4ed8] bg-[#eff6ff]"
+                  : "border-[#d4d4d8] bg-[#fafafa] hover:border-[#a1a1aa]"
               }`}
             >
-              {/* Registration corner ticks */}
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute top-2 left-2 h-3 w-3 border-t border-l border-[#6f6b61]"
-              />
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute top-2 right-2 h-3 w-3 border-t border-r border-[#6f6b61]"
-              />
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute bottom-2 left-2 h-3 w-3 border-b border-l border-[#6f6b61]"
-              />
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute bottom-2 right-2 h-3 w-3 border-b border-r border-[#6f6b61]"
-              />
+              {/* Subtle precision corner brackets */}
+              <span aria-hidden="true" className="pointer-events-none absolute top-1.5 left-1.5 h-2.5 w-2.5 border-t border-l border-[#a1a1aa]" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-1.5 right-1.5 h-2.5 w-2.5 border-t border-r border-[#a1a1aa]" />
+              <span aria-hidden="true" className="pointer-events-none absolute bottom-1.5 left-1.5 h-2.5 w-2.5 border-b border-l border-[#a1a1aa]" />
+              <span aria-hidden="true" className="pointer-events-none absolute right-1.5 bottom-1.5 h-2.5 w-2.5 border-r border-b border-[#a1a1aa]" />
 
               <input
-                ref={fileInputRef}
+                ref={fileRef}
                 type="file"
                 accept="image/*,.heic,.heif"
                 aria-label="Upload image for OCR"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
-                  if (f) {
-                    void processFile(f);
-                    e.target.value = "";
-                  }
+                  if (f) { void processFile(f); e.target.value = ""; }
                 }}
               />
-
               {previewUrl && !previewBroken ? (
-                <div className="w-full overflow-hidden rounded-lg border border-[#e4e1d8] bg-white p-1.5">
+                <div className="w-full overflow-hidden rounded border border-[#e4e4e7] bg-white p-1">
                   <img
                     src={previewUrl}
-                    alt={`Preview of ${fileName}`}
+                    alt={fileName}
                     onError={() => setPreviewBroken(true)}
-                    className="mx-auto max-h-44 w-full rounded object-contain bg-[#f2f0ea]"
+                    className="max-h-40 w-full rounded-xs object-contain"
                   />
                 </div>
               ) : (
-                <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-[#e4e1d8] bg-white text-[#5c5950]">
-                  {isHeic ? (
-                    <ImageIcon className="h-5 w-5" />
-                  ) : (
-                    <UploadIcon className="h-5 w-5" />
-                  )}
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#e4e4e7] bg-white text-[#52525b] shadow-[0_1px_2px_rgba(9,9,11,0.04)]">
+                  {busy ? <RefreshIcon className="h-4 w-4 animate-spin text-[#1d4ed8]" /> : <UploadIcon className="h-4 w-4" />}
                 </div>
               )}
-
-              <div className="space-y-1">
-                <div className="text-[13.5px] font-medium text-[#141310]">
-                  {busy
-                    ? `Extracting ${fileName}...`
-                    : isHeic && fileName
-                      ? "HEIC image ready for local conversion"
-                      : "Drop a scan, table, or P&ID drawing"}
+              <div className="space-y-0.5">
+                <div className="text-[12.5px] font-medium text-[#09090b]">
+                  {busy ? "Extracting locally..." : isHeic && fileName ? "HEIC staged" : "Drop image or browse"}
                 </div>
-                <p className="text-[12px] text-[#5c5950]">
-                  PNG, JPG, WebP, and HEIC/HEIF (auto-converted locally)
-                </p>
+                <div className="font-mono-data text-[10.5px] text-[#71717a]">PNG · JPG · WebP · HEIC</div>
               </div>
-
               <button
                 type="button"
                 disabled={isReviewer || busy}
-                onClick={() => fileInputRef.current?.click()}
-                className="btn-press btn-primary mt-1 inline-flex items-center gap-1.5 px-4 py-2 text-[12px] font-medium"
+                onClick={() => fileRef.current?.click()}
+                className="btn-press btn-primary px-3 py-1.5 text-[12px] font-medium"
               >
-                <UploadIcon className="h-3.5 w-3.5" />
-                {busy ? "Extracting..." : fileName ? "Replace image" : "Choose image"}
+                {busy ? "Running..." : fileName ? "Replace" : "Choose file"}
               </button>
+              {busy && (
+                <div className="absolute right-0 bottom-0 left-0 h-0.5 overflow-hidden bg-[#dbeafe]">
+                  <div className="animate-soft-pulse h-full w-full bg-[#1d4ed8]" />
+                </div>
+              )}
             </div>
 
-            {/* Active file chip */}
             {fileName && (
-              <div className="surface-inset flex items-center justify-between gap-3 rounded-lg border border-[#e4e1d8] bg-[#f2f0ea] px-3.5 py-2.5">
-                <div className="min-w-0">
-                  <div className="truncate text-[12.5px] font-medium text-[#141310]">
-                    {fileName}
-                  </div>
-                  <div className="font-mono-data mt-0.5 text-[11px] text-[#5c5950]">
-                    {formatBytes(fileSize)}
-                    {isHeic ? " · HEIC/HEIF local decode" : ""} ·{" "}
-                    {task.replace(":", "")}
+              <div className="flex items-center justify-between gap-2 rounded-md border border-[#e4e4e7] bg-[#fafafa] px-2.5 py-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${busy ? "animate-soft-pulse bg-[#1d4ed8]" : extracted ? "bg-[#166534]" : "bg-[#71717a]"}`} />
+                  <div className="min-w-0">
+                    <div className="truncate font-mono-data text-[11.5px] font-medium text-[#09090b]">{fileName}</div>
+                    <div className="font-mono-data text-[10.5px] text-[#71717a]">
+                      {formatBytes(fileSize)} · {task.replace(" Recognition:", "")}
+                    </div>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={clearSelectedFile}
-                  aria-label="Clear selected file"
-                  className="btn-press btn-ghost p-1 text-[#5c5950] hover:text-[#141310]"
+                  onClick={clearFile}
+                  aria-label="Clear file"
+                  className="btn-press btn-ghost p-1 text-[#71717a] hover:text-[#09090b]"
                 >
                   <CloseIcon className="h-3.5 w-3.5" />
                 </button>
@@ -573,87 +458,61 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
             )}
           </div>
 
-          {/* Right editorial output sheet */}
-          <div className="surface-card overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e1d8] bg-[#f2f0ea] px-5 py-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-[12.5px] font-semibold text-[#141310]">
-                  Extraction Sheet
-                </h2>
-                {extracted && <Badge tone="green">glm-ocr:q8_0</Badge>}
+          {/* Right elevated output panel */}
+          <div className="surface-elevated overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e4e4e7] bg-[#fafafa] px-3.5 py-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] font-semibold text-[#09090b]">Output</span>
                 {extracted && (
-                  <span className="font-mono-data text-[11px] text-[#5c5950]">
-                    {extracted.split(/\r?\n/).length} lines
+                  <span className="font-mono-data rounded border border-[#e4e4e7] bg-white px-1.5 py-0.5 text-[10.5px] text-[#52525b]">
+                    {lineCount}L · {extracted.length.toLocaleString()}ch
                   </span>
                 )}
               </div>
-
               {extracted && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="inline-flex rounded-md border border-[#e4e1d8] bg-white p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setOutputView("preview")}
-                      className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                        outputView === "preview"
-                          ? "bg-[#141310] text-white"
-                          : "text-[#5c5950] hover:text-[#141310]"
-                      }`}
-                    >
-                      Preview
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOutputView("raw")}
-                      className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                        outputView === "raw"
-                          ? "bg-[#141310] text-white"
-                          : "text-[#5c5950] hover:text-[#141310]"
-                      }`}
-                    >
-                      Raw
-                    </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="inline-flex rounded-md border border-[#e4e4e7] bg-[#f4f4f5] p-0.5">
+                    {(["preview", "raw"] as const).map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setOutputView(v)}
+                        className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium capitalize ${
+                          outputView === v
+                            ? v === "raw"
+                              ? "bg-[#0f1115] text-[#f4f4f5]"
+                              : "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08)]"
+                            : "text-[#52525b] hover:text-[#09090b]"
+                        }`}
+                      >
+                        {v}
+                      </button>
+                    ))}
                   </div>
-
                   <button
                     type="button"
-                    onClick={() => void handleCopyOutput()}
-                    className="btn-press btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium"
+                    onClick={() => void copyOutput()}
+                    className="btn-press btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium"
                   >
-                    {copiedOutput ? (
-                      <>
-                        <CheckIcon className="h-3.5 w-3.5 text-[#23533a]" />
-                        <span className="text-[#23533a]">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <CopyIcon className="h-3.5 w-3.5" />
-                        Copy
-                      </>
-                    )}
+                    {copied ? <CheckIcon className="h-3 w-3 text-[#166534]" /> : <CopyIcon className="h-3 w-3" />}
+                    {copied ? "Copied" : "Copy"}
                   </button>
-
                   {indexed ? (
-                    <Badge tone="green">Indexed in RAG</Badge>
+                    <Badge tone="green" dot>Indexed</Badge>
                   ) : (
                     <button
                       type="button"
                       disabled={isReviewer}
-                      onClick={() => void handleIndexIntoRag()}
-                      className="btn-press btn-secondary px-2.5 py-1 text-[11px] font-medium"
+                      onClick={() => void indexIntoRag()}
+                      className="btn-press btn-secondary px-2 py-1 text-[11px] font-medium"
                     >
-                      Index into RAG
+                      Index RAG
                     </button>
                   )}
-
                   <button
                     type="button"
-                    onClick={() =>
-                      onAskWorkbench(
-                        `Review this OCR extraction from "${fileName}":\n\n${extracted}\n\nSummarize findings and draft key action items.`,
-                      )
-                    }
-                    className="btn-press btn-primary px-3 py-1 text-[11px] font-medium"
+                    onClick={() => onAskWorkbench(`Review this OCR extraction from "${fileName}":\n\n${extracted}`)}
+                    className="btn-press btn-primary px-2.5 py-1 text-[11px] font-medium"
                   >
                     Send to Workbench
                   </button>
@@ -662,561 +521,429 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
             </div>
 
             {extracted ? (
-              <div className="divide-y divide-[#e4e1d8]">
+              <div className="divide-y divide-[#e4e4e7]">
                 {tags.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-2 bg-[#f8f7f3] px-5 py-3">
-                    <span className="text-[11px] font-medium text-[#5c5950]">
-                      Detected equipment tags:
+                  <div className="flex flex-wrap items-center gap-1.5 bg-[#fafafa] px-3.5 py-2">
+                    <span className="font-mono-data text-[10.5px] font-medium uppercase tracking-wide text-[#71717a]">
+                      {tags.length} {tags.length === 1 ? "tag" : "tags"}
                     </span>
                     {tags.map((tag) => (
                       <button
                         key={tag}
                         type="button"
-                        onClick={() =>
-                          onAskWorkbench(
-                            `Inspect equipment tag "${tag}" found in OCR extraction "${fileName}". Check limits, risks, and maintenance notes from this excerpt:\n\n${extracted}`,
-                          )
-                        }
-                        title={`Open Workbench to inspect ${tag}`}
-                        className="btn-press font-mono-data inline-flex items-center rounded-full border border-[#c5ddec] bg-[#e5f0f7] px-2.5 py-0.5 text-[11px] font-medium text-[#1b5073] hover:border-[#1b5073]"
+                        onClick={() => onAskWorkbench(`Inspect equipment tag "${tag}" in "${fileName}":\n\n${extracted}`)}
+                        className="btn-press font-mono-data inline-flex items-center gap-1 rounded border border-[#bfdbfe] bg-[#eff6ff] px-1.5 py-0.5 text-[11px] font-medium text-[#1d4ed8] hover:border-[#1d4ed8] hover:bg-[#dbeafe]"
                       >
+                        <span className="h-1.5 w-1.5 rounded-full bg-[#1d4ed8]" />
                         {tag}
                       </button>
                     ))}
                   </div>
                 )}
 
-                <div className="min-h-[360px] bg-white p-6">
-                  {outputView === "preview" ? (
+                {outputView === "preview" ? (
+                  <div className="min-h-[320px] p-4">
                     <MarkdownRenderer content={extracted} />
-                  ) : (
-                    <pre className="font-mono-data whitespace-pre-wrap break-words rounded-lg bg-[#f2f0ea] p-4 text-[12.5px] leading-relaxed text-[#2d2b26]">
+                  </div>
+                ) : (
+                  <div className="surface-ide min-h-[320px] bg-[#0f1115] text-[#e4e4e7]">
+                    <div className="flex items-center justify-between border-b border-[#27272a] bg-[#161920] px-3.5 py-1.5">
+                      <span className="font-mono-data text-[10.5px] text-[#a1a1aa]">raw · markdown</span>
+                      <span className="font-mono-data text-[10.5px] text-[#71717a]">{lineCount} lines</span>
+                    </div>
+                    <pre className="font-mono-data max-h-[520px] overflow-auto whitespace-pre-wrap break-words p-4 text-[12px] leading-relaxed text-[#e4e4e7]">
                       {extracted}
                     </pre>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
             ) : (
-              <div className="flex min-h-[380px] flex-col items-center justify-center gap-3 bg-white px-6 py-16 text-center">
-                <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[#e4e1d8] bg-[#f8f7f3] text-[#6f6b61]">
+              <div className="flex min-h-[296px] flex-col items-center justify-center gap-3 px-4 py-12 text-center">
+                <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#e4e4e7] bg-[#fafafa] text-[#71717a]">
                   <ScanIcon className="h-5 w-5" />
                 </div>
-                <div className="space-y-1">
-                  <div className="font-editorial text-[20px] text-[#141310]">
-                    {busy ? "Reading document locally..." : "Ready to transcribe"}
-                  </div>
-                  <p className="max-w-sm text-[13px] text-[#5c5950]">
-                    Upload a document scan on the left. Structured Markdown,
-                    equipment tag chips, and RAG indexing controls will appear
-                    here.
-                  </p>
+                <div className="text-[13px] font-medium text-[#27272a]">
+                  {busy ? "Extracting locally..." : "Awaiting document"}
+                </div>
+                <div className="font-mono-data flex items-center gap-1.5 text-[10.5px] text-[#71717a]">
+                  <span className="kbd-key">Text</span>
+                  <span className="kbd-key">Table</span>
+                  <span className="kbd-key">Formula</span>
                 </div>
               </div>
             )}
           </div>
-        </section>
-      )}
-
-      {/* TAB 2: INTERACTIVE P&ID TILER & PAGE ROUTER */}
-      {tab === "tiler" && (
-        <section className="animate-enter stagger-1 space-y-6">
-          {/* Interactive P&ID Tile Canvas Card */}
-          <div className="surface-card overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e1d8] bg-[#f2f0ea] px-5 py-3">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h2 className="text-[13px] font-semibold text-[#141310]">
-                  Overlapping P&amp;ID Tile Planner
-                </h2>
-                {tilePlan ? (
-                  <Badge tone="green">
-                    Worker verified · {tilePlan.count ?? displayedTiles.length} tiles
-                  </Badge>
-                ) : (
-                  <Badge tone="yellow">
-                    Client preview · click Plan Tiles to verify via worker
-                  </Badge>
-                )}
-              </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="surface-elevated overflow-hidden">
+            {/* Compact 4-input dimension bar */}
+            <div className="flex flex-wrap items-end gap-2.5 border-b border-[#e4e4e7] bg-[#fafafa] px-3.5 py-2.5">
+              {[
+                { label: "W", title: "Image width (px)", val: imgWidth, set: setImgWidth },
+                { label: "H", title: "Image height (px)", val: imgHeight, set: setImgHeight },
+                { label: "Tile", title: "Tile edge size (px)", val: tileSize, set: setTileSize },
+                { label: "Overlap", title: "Overlap ratio (0–0.6)", val: overlap, set: setOverlap },
+              ].map((f) => (
+                <label key={f.label} title={f.title} className="space-y-1 text-[10.5px] font-semibold uppercase tracking-wide text-[#71717a]">
+                  <span className="block">{f.label}</span>
+                  <input
+                    value={f.val}
+                    onChange={(e) => { f.set(e.target.value); setTilePlan(null); }}
+                    className="input-archival font-mono-data block w-22 px-2 py-1 text-[12px] font-medium text-[#09090b]"
+                  />
+                </label>
+              ))}
               <button
                 type="button"
                 disabled={isReviewer || busy}
-                onClick={() => void handlePlanTiles()}
-                className="btn-press btn-primary px-4 py-1.5 text-[12px] font-medium"
+                onClick={() => void planTiles()}
+                className="btn-press btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium"
               >
-                {busy ? "Planning..." : "Plan Tiles"}
+                {busy && <RefreshIcon className="h-3.5 w-3.5 animate-spin" />}
+                Plan Tiles
               </button>
+              <div className="ml-auto flex items-center gap-2 pb-0.5">
+                <span className="font-mono-data rounded border border-[#e4e4e7] bg-white px-2 py-0.5 text-[11px] text-[#52525b]">
+                  {gridLabel} grid
+                </span>
+                <Badge tone={tilePlan ? "green" : "neutral"} dot>
+                  {tilePlan ? `${tilePlan.count ?? tiles.length} verified` : `${tiles.length} preview`}
+                </Badge>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 divide-y divide-[#e4e1d8] lg:grid-cols-[260px_1fr] lg:divide-x lg:divide-y-0">
-              {/* Geometry parameters */}
-              <div className="space-y-4 bg-white p-5">
-                <div className="grid grid-cols-2 gap-3 lg:grid-cols-1">
-                  <label className="block space-y-1 text-[12px] font-medium text-[#5c5950]">
-                    <span>Drawing width (px)</span>
-                    <input
-                      value={imgWidth}
-                      onChange={(e) => {
-                        setImgWidth(e.target.value);
-                        setTilePlan(null);
-                      }}
-                      className="input-archival font-mono-data w-full px-3 py-1.5 text-[13px]"
-                    />
-                  </label>
-                  <label className="block space-y-1 text-[12px] font-medium text-[#5c5950]">
-                    <span>Drawing height (px)</span>
-                    <input
-                      value={imgHeight}
-                      onChange={(e) => {
-                        setImgHeight(e.target.value);
-                        setTilePlan(null);
-                      }}
-                      className="input-archival font-mono-data w-full px-3 py-1.5 text-[13px]"
-                    />
-                  </label>
-                  <label className="block space-y-1 text-[12px] font-medium text-[#5c5950]">
-                    <span>Tile size (px)</span>
-                    <input
-                      value={tileSize}
-                      onChange={(e) => {
-                        setTileSize(e.target.value);
-                        setTilePlan(null);
-                      }}
-                      className="input-archival font-mono-data w-full px-3 py-1.5 text-[13px]"
-                    />
-                  </label>
-                  <label className="block space-y-1 text-[12px] font-medium text-[#5c5950]">
-                    <span>Overlap ratio (0 – 0.6)</span>
-                    <input
-                      value={overlap}
-                      onChange={(e) => {
-                        setOverlap(e.target.value);
-                        setTilePlan(null);
-                      }}
-                      className="input-archival font-mono-data w-full px-3 py-1.5 text-[13px]"
-                    />
-                  </label>
-                </div>
+            {/* Interactive SVG tile canvas on drafting grid + Dark Carbon HUD */}
+            <div className="relative p-3">
+              <div className="drafting-grid relative overflow-hidden rounded-md border border-[#e4e4e7]">
+                <svg viewBox={`0 0 ${boxW} ${boxH}`} className="h-auto w-full select-none" role="img" aria-label="P&ID tile plan canvas">
+                  {/* Sheet drop shadow */}
+                  <rect x={ox + 3} y={oy + 3} width={drawW} height={drawH} fill="#09090b" fillOpacity={0.05} />
+                  {/* Main sheet */}
+                  <rect x={ox} y={oy} width={drawW} height={drawH} fill="#ffffff" stroke="#09090b" strokeWidth="1.2" />
 
-                {/* Coordinate readout strip */}
-                <div className="rounded-lg bg-[#f2f0ea] p-3.5">
-                  <div className="text-[11px] font-medium text-[#5c5950]">
-                    Selected tile readout
-                  </div>
-                  {activeTile ? (
-                    <dl className="font-mono-data mt-2 grid grid-cols-2 gap-x-2 gap-y-1.5 text-[11.5px] tabular-nums">
-                      <dt className="text-[#6f6b61]">tile_id</dt>
-                      <dd className="text-right font-semibold text-[#1b5073]">
-                        {activeTile.tile_id}
-                      </dd>
-                      <dt className="text-[#6f6b61]">origin</dt>
-                      <dd className="text-right text-[#141310]">
-                        {activeTile.x}, {activeTile.y}
-                      </dd>
-                      <dt className="text-[#6f6b61]">size</dt>
-                      <dd className="text-right text-[#141310]">
-                        {activeTile.width} × {activeTile.height}
-                      </dd>
-                      <dt className="text-[#6f6b61]">overlap</dt>
-                      <dd className="text-right text-[#23533a]">
-                        {activeTileOverlap.toFixed(1)}%
-                      </dd>
-                    </dl>
-                  ) : (
-                    <div className="mt-2 text-[12px] text-[#6f6b61]">
-                      Hover or click any tile on the canvas.
-                    </div>
-                  )}
-                </div>
-              </div>
+                  {/* Top width dimension line */}
+                  <g stroke="#71717a" strokeWidth="0.8">
+                    <line x1={ox} y1={oy - 12} x2={ox + drawW} y2={oy - 12} />
+                    <line x1={ox} y1={oy - 16} x2={ox} y2={oy - 8} />
+                    <line x1={ox + drawW} y1={oy - 16} x2={ox + drawW} y2={oy - 8} />
+                  </g>
+                  <rect x={ox + drawW / 2 - 26} y={oy - 18} width={52} height={12} rx={2} fill="#fafafa" />
+                  <text x={ox + drawW / 2} y={oy - 9} textAnchor="middle" fontSize="9.5" fontWeight="600" fontFamily="ui-monospace, monospace" fill="#27272a">
+                    {numW} px
+                  </text>
 
-              {/* Pure-SVG Drafting Canvas */}
-              <div className="space-y-3 bg-white p-5">
-                <div className="drafting-grid overflow-hidden rounded-lg border border-[#e4e1d8] bg-[#f8f7f3]">
-                  <svg
-                    viewBox={`0 0 ${canvasBoxW} ${canvasBoxH}`}
-                    className="h-auto w-full select-none"
-                    role="img"
-                    aria-label={`P&ID tile geometry canvas showing ${displayedTiles.length} overlapping tiles over ${numericW} by ${numericH} pixels`}
+                  {/* Left height dimension line */}
+                  <g stroke="#71717a" strokeWidth="0.8">
+                    <line x1={ox - 12} y1={oy} x2={ox - 12} y2={oy + drawH} />
+                    <line x1={ox - 16} y1={oy} x2={ox - 8} y2={oy} />
+                    <line x1={ox - 16} y1={oy + drawH} x2={ox - 8} y2={oy + drawH} />
+                  </g>
+                  <text
+                    x={ox - 20}
+                    y={oy + drawH / 2}
+                    textAnchor="middle"
+                    fontSize="9.5"
+                    fontWeight="600"
+                    fontFamily="ui-monospace, monospace"
+                    fill="#27272a"
+                    transform={`rotate(-90 ${ox - 20} ${oy + drawH / 2})`}
                   >
-                    {/* Drawing outer boundary */}
-                    <rect
-                      x={originX}
-                      y={originY}
-                      width={drawW}
-                      height={drawH}
-                      fill="#ffffff"
-                      stroke="#141310"
-                      strokeWidth="1.25"
-                    />
+                    {numH} px
+                  </text>
 
-                    {/* Top width dimension line */}
-                    <line
-                      x1={originX}
-                      y1={originY - 14}
-                      x2={originX + drawW}
-                      y2={originY - 14}
-                      stroke="#6f6b61"
-                      strokeWidth="0.9"
-                    />
-                    <line x1={originX} y1={originY - 19} x2={originX} y2={originY - 9} stroke="#6f6b61" strokeWidth="0.9" />
-                    <line
-                      x1={originX + drawW}
-                      y1={originY - 19}
-                      x2={originX + drawW}
-                      y2={originY - 9}
-                      stroke="#6f6b61"
-                      strokeWidth="0.9"
-                    />
-                    <text
-                      x={originX + drawW / 2}
-                      y={originY - 18}
-                      textAnchor="middle"
-                      fontSize="10.5"
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                      fill="#5c5950"
-                    >
-                      {numericW} px
-                    </text>
-
-                    {/* Left height dimension line */}
-                    <line
-                      x1={originX - 14}
-                      y1={originY}
-                      x2={originX - 14}
-                      y2={originY + drawH}
-                      stroke="#6f6b61"
-                      strokeWidth="0.9"
-                    />
-                    <line x1={originX - 19} y1={originY} x2={originX - 9} y2={originY} stroke="#6f6b61" strokeWidth="0.9" />
-                    <line
-                      x1={originX - 19}
-                      y1={originY + drawH}
-                      x2={originX - 9}
-                      y2={originY + drawH}
-                      stroke="#6f6b61"
-                      strokeWidth="0.9"
-                    />
-                    <text
-                      x={originX - 20}
-                      y={originY + drawH / 2}
-                      textAnchor="middle"
-                      fontSize="10.5"
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                      fill="#5c5950"
-                      transform={`rotate(-90 ${originX - 20} ${originY + drawH / 2})`}
-                    >
-                      {numericH} px
-                    </text>
-
-                    {/* Non-active tiles */}
-                    {displayedTiles.map((t) => {
-                      const isActive = t.tile_id === activeTileId;
-                      if (isActive) return null;
-                      const rx = originX + t.x * scale;
-                      const ry = originY + t.y * scale;
-                      const rw = t.width * scale;
-                      const rh = t.height * scale;
-                      return (
-                        <g
-                          key={t.tile_id}
-                          onMouseEnter={() => setHoveredTileId(t.tile_id)}
-                          onMouseLeave={() => setHoveredTileId(null)}
-                          onClick={() => setSelectedTileId(t.tile_id)}
-                          className="cursor-pointer"
-                        >
-                          <rect
-                            x={rx}
-                            y={ry}
-                            width={rw}
-                            height={rh}
-                            fill="#1b5073"
-                            fillOpacity="0.06"
-                            stroke="#1b5073"
-                            strokeOpacity="0.45"
-                            strokeWidth="0.9"
-                          />
-                          {rw > 48 && rh > 34 && (() => {
-                            const labelX = rx + rw / 2;
-                            const isBottomClipped = t.y > 0 && rh < numericTile * scale * 0.85;
-                            const labelY = isBottomClipped ? ry + rh - 10 : ry + rh / 2 + 3.5;
-                            return (
-                              <g pointerEvents="none">
-                                <rect
-                                  x={labelX - 19}
-                                  y={labelY - 9}
-                                  width={38}
-                                  height={13}
-                                  rx={3}
-                                  fill="#f8f7f3"
-                                  fillOpacity="0.9"
-                                />
-                                <text
-                                  x={labelX}
-                                  y={labelY}
-                                  textAnchor="middle"
-                                  fontSize="9.5"
-                                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                                  fill="#1b5073"
-                                  fillOpacity="0.85"
-                                >
-                                  {t.tile_id}
-                                </text>
-                              </g>
-                            );
-                          })()}
-                        </g>
-                      );
-                    })}
-
-                    {/* Active tile drawn on top */}
-                    {activeTile && (
+                  {/* Tile rectangles (inactive first, active on top) */}
+                  {tiles.map((t) => {
+                    const active = t.tile_id === activeId;
+                    if (active) return null;
+                    const rx = ox + t.x * scale;
+                    const ry = oy + t.y * scale;
+                    const rw = t.width * scale;
+                    const rh = t.height * scale;
+                    const showLabel = rw > 42 && rh > 20;
+                    const isEdgeBottom = ry + rh > oy + drawH - 18;
+                    const ly = isEdgeBottom ? ry + rh - Math.min(11, rh / 2) : ry + rh / 2;
+                    return (
                       <g
-                        onClick={() => setSelectedTileId(activeTile.tile_id)}
+                        key={t.tile_id}
+                        onMouseEnter={() => setHoverId(t.tile_id)}
+                        onMouseLeave={() => setHoverId(null)}
+                        onClick={() => setSelectedId(t.tile_id)}
                         className="cursor-pointer"
                       >
                         <rect
-                          x={originX + activeTile.x * scale}
-                          y={originY + activeTile.y * scale}
-                          width={activeTile.width * scale}
-                          height={activeTile.height * scale}
-                          fill="#1b5073"
-                          fillOpacity="0.22"
-                          stroke="#1b5073"
-                          strokeWidth="1.8"
+                          x={rx}
+                          y={ry}
+                          width={rw}
+                          height={rh}
+                          fill="#1d4ed8"
+                          fillOpacity={0.04}
+                          stroke="#1d4ed8"
+                          strokeOpacity={0.42}
+                          strokeWidth={0.85}
                         />
-                        {activeTile.width * scale > 44 && activeTile.height * scale > 22 && (
-                          <text
-                            x={originX + (activeTile.x + activeTile.width / 2) * scale}
-                            y={originY + (activeTile.y + activeTile.height / 2) * scale + 3.5}
-                            textAnchor="middle"
-                            fontSize="10"
-                            fontWeight="600"
-                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                            fill="#141310"
-                          >
-                            {activeTile.tile_id}
-                          </text>
+                        {showLabel && (
+                          <g pointerEvents="none">
+                            <rect
+                              x={rx + rw / 2 - 20}
+                              y={ly - 7}
+                              width={40}
+                              height={14}
+                              rx={3}
+                              fill="#ffffff"
+                              fillOpacity={0.96}
+                              stroke="#e4e4e7"
+                              strokeWidth={0.6}
+                            />
+                            <text
+                              x={rx + rw / 2}
+                              y={ly + 3}
+                              textAnchor="middle"
+                              fontSize="8.5"
+                              fontWeight="500"
+                              fontFamily="ui-monospace, monospace"
+                              fill="#1d4ed8"
+                            >
+                              {t.tile_id}
+                            </text>
+                          </g>
                         )}
                       </g>
-                    )}
-                  </svg>
-                </div>
-
-                {/* Compact tile chip index */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {displayedTiles.slice(0, 24).map((t) => {
-                    const active = t.tile_id === activeTileId;
-                    return (
-                      <button
-                        key={t.tile_id}
-                        type="button"
-                        onMouseEnter={() => setHoveredTileId(t.tile_id)}
-                        onMouseLeave={() => setHoveredTileId(null)}
-                        onClick={() => setSelectedTileId(t.tile_id)}
-                        className={`font-mono-data rounded border px-2 py-0.5 text-[11px] transition-colors ${
-                          active
-                            ? "border-[#1b5073] bg-[#e5f0f7] font-medium text-[#1b5073]"
-                            : "border-[#e4e1d8] bg-[#f8f7f3] text-[#5c5950] hover:border-[#cfcbc0] hover:text-[#141310]"
-                        }`}
-                      >
-                        {t.tile_id}
-                      </button>
                     );
                   })}
-                  {displayedTiles.length > 24 && (
-                    <span className="font-mono-data px-1 text-[11px] text-[#6f6b61]">
-                      +{displayedTiles.length - 24} more
-                    </span>
-                  )}
-                </div>
+
+                  {/* Active tile rendered last so border & halo pill sit cleanly above neighbors */}
+                  {activeTile && (() => {
+                    const rx = ox + activeTile.x * scale;
+                    const ry = oy + activeTile.y * scale;
+                    const rw = activeTile.width * scale;
+                    const rh = activeTile.height * scale;
+                    const showLabel = rw > 34 && rh > 16;
+                    const isEdgeBottom = ry + rh > oy + drawH - 18;
+                    const ly = isEdgeBottom ? ry + rh - Math.min(11, rh / 2) : ry + rh / 2;
+                    return (
+                      <g
+                        onMouseEnter={() => setHoverId(activeTile.tile_id)}
+                        onMouseLeave={() => setHoverId(null)}
+                        onClick={() => setSelectedId(activeTile.tile_id)}
+                        className="cursor-pointer"
+                      >
+                        <rect
+                          x={rx}
+                          y={ry}
+                          width={rw}
+                          height={rh}
+                          fill="#1d4ed8"
+                          fillOpacity={0.14}
+                          stroke="#0f1115"
+                          strokeWidth={1.6}
+                        />
+                        {/* Corner tick marks on selected tile */}
+                        <path
+                          d={`M${rx} ${ry + 6}V${ry}h6 M${rx + rw - 6} ${ry}h6v6 M${rx} ${ry + rh - 6}v6h6 M${rx + rw - 6} ${ry + rh}h6v-6`}
+                          fill="none"
+                          stroke="#1d4ed8"
+                          strokeWidth={2}
+                        />
+                        {showLabel && (
+                          <g pointerEvents="none">
+                            <rect
+                              x={rx + rw / 2 - 22}
+                              y={ly - 7.5}
+                              width={44}
+                              height={15}
+                              rx={3}
+                              fill="#0f1115"
+                              fillOpacity={0.96}
+                            />
+                            <text
+                              x={rx + rw / 2}
+                              y={ly + 3}
+                              textAnchor="middle"
+                              fontSize="8.5"
+                              fontWeight="600"
+                              fontFamily="ui-monospace, monospace"
+                              fill="#f4f4f5"
+                            >
+                              {activeTile.tile_id}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  })()}
+                </svg>
+
+                {/* Dark Carbon docked coordinate HUD strip (never overlaps edge tiles) */}
+                {activeTile && (
+                  <div className="surface-ide font-mono-data flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[#252a34] bg-[#0f1115] px-3.5 py-2 text-[11px] text-[#e4e4e7]">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                        <span className="h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+                        {activeTile.tile_id}
+                      </span>
+                      <span className="text-[#52525b]">|</span>
+                      <span>
+                        <span className="text-[#71717a]">xy </span>
+                        {activeTile.x}, {activeTile.y}
+                      </span>
+                      <span className="text-[#52525b]">|</span>
+                      <span>
+                        <span className="text-[#71717a]">dim </span>
+                        {activeTile.width}×{activeTile.height}
+                      </span>
+                      <span className="text-[#52525b]">|</span>
+                      <span className={activeOverlap > 0 ? "text-[#86efac]" : "text-[#a1a1aa]"}>
+                        <span className="text-[#71717a]">ovlp </span>
+                        {activeOverlap.toFixed(1)}%
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-[#71717a]">hover or click tile to inspect</span>
+                  </div>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Page Engine Router with Visual Threshold Meter */}
-          <div className="surface-card overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e1d8] bg-[#f2f0ea] px-5 py-3">
-              <h2 className="text-[13px] font-semibold text-[#141310]">
-                Page Engine Router (Digital / OCR / VLM)
-              </h2>
+          {/* Inline Page Router panel */}
+          <div className="surface-card space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="text-[12.5px] font-semibold text-[#09090b]">Page Router</span>
+                <span className="font-mono-data rounded border border-[#e4e4e7] bg-[#f4f4f5] px-1.5 py-0.5 text-[10.5px] text-[#52525b]">
+                  threshold 0.80
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Badge tone={isFastZone ? "green" : "yellow"} dot>
+                  {isFastZone ? "Fast Path" : "VLM Escalation"}
+                </Badge>
+                {routeDecision && (
+                  <Badge tone={routeDecision.escalate_vlm ? "blue" : "green"} dot>
+                    {routeDecision.engine || "ocr"}{routeDecision.escalate_vlm ? " · VLM" : ""}
+                  </Badge>
+                )}
+              </div>
+            </div>
+
+            {/* Multi-band confidence meter + pixel-aligned slider directly beneath */}
+            <div className="space-y-1.5">
+              <div className="relative h-5 w-full overflow-hidden rounded-md border border-[#e4e4e7]">
+                {/* Amber / VLM zone (0 - 80%) */}
+                <div
+                  className="absolute inset-y-0 left-0 flex items-center pl-2.5 text-[10px] font-semibold uppercase tracking-wide text-[#92400e]"
+                  style={{ width: "80%", backgroundColor: "#fffbeb" }}
+                >
+                  VLM Zone
+                </div>
+                {/* Green / Fast zone (80 - 100%) */}
+                <div
+                  className="absolute inset-y-0 right-0 flex items-center justify-end pr-2.5 text-[10px] font-semibold uppercase tracking-wide text-[#166534]"
+                  style={{ width: "20%", backgroundColor: "#f0fdf4" }}
+                >
+                  Fast
+                </div>
+                {/* Active fill overlay */}
+                <div
+                  className="pointer-events-none absolute inset-y-0 left-0 transition-all duration-150"
+                  style={{
+                    width: `${confValue * 100}%`,
+                    backgroundColor: confValue >= 0.8 ? "rgba(22, 101, 52, 0.22)" : "rgba(180, 83, 9, 0.18)",
+                  }}
+                />
+                {/* Crisp 0.80 threshold tick */}
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-y-0 z-10 w-0.5 bg-[#09090b]"
+                  style={{ left: "80%" }}
+                  title="Threshold 0.80"
+                />
+                {/* Live marker line */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 z-10 w-0.5"
+                  style={{
+                    left: `${confValue * 100}%`,
+                    backgroundColor: confValue >= 0.8 ? "#166534" : "#b45309",
+                  }}
+                />
+              </div>
+
+              {/* Pixel-aligned full-width slider */}
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value={confValue}
+                onChange={(e) => setRouteConf(Number(e.target.value).toFixed(2))}
+                aria-label="OCR confidence slider"
+                className="m-0 block w-full"
+              />
+
+              <div className="font-mono-data relative h-3.5 text-[10px] text-[#71717a]">
+                <span className="absolute left-0">0.00</span>
+                <span className="absolute -translate-x-1/2 font-semibold text-[#09090b]" style={{ left: "80%" }}>0.80</span>
+                <span className="absolute right-0">1.00</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#52525b]">
+                <span>Conf</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value={routeConf}
+                  onChange={(e) => setRouteConf(e.target.value)}
+                  aria-label="OCR confidence value"
+                  className="input-archival font-mono-data w-18 px-2 py-1 text-center text-[12px]"
+                />
+              </label>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={routeSelectable}
+                onClick={() => setRouteSelectable((v) => !v)}
+                className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium ${
+                  routeSelectable
+                    ? "border-[#09090b] bg-[#09090b] text-white"
+                    : "border-[#e4e4e7] bg-[#fafafa] text-[#52525b] hover:text-[#09090b]"
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${routeSelectable ? "bg-[#86efac]" : "bg-[#a1a1aa]"}`} />
+                Selectable text
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={routeTable}
+                onClick={() => setRouteTable((v) => !v)}
+                className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium ${
+                  routeTable
+                    ? "border-[#09090b] bg-[#09090b] text-white"
+                    : "border-[#e4e4e7] bg-[#fafafa] text-[#52525b] hover:text-[#09090b]"
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${routeTable ? "bg-[#fcd34d]" : "bg-[#a1a1aa]"}`} />
+                Complex table
+              </button>
+
               <button
                 type="button"
                 disabled={isReviewer || busy}
-                onClick={() => void handleRoutePage()}
-                className="btn-press btn-primary px-4 py-1.5 text-[12px] font-medium"
+                onClick={() => void routePage()}
+                className="btn-press btn-primary ml-auto px-3.5 py-1.5 text-[12px] font-medium"
               >
-                Evaluate Route
+                Route
               </button>
             </div>
-
-            <div className="space-y-6 bg-white p-6">
-              {/* Visual threshold meter */}
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                  <span className="font-medium text-[#141310]">
-                    OCR confidence vs escalation threshold
-                  </span>
-                  <span className="font-mono-data tabular-nums text-[#5c5950]">
-                    conf{" "}
-                    <strong className="text-[#141310]">
-                      {confValue.toFixed(2)}
-                    </strong>{" "}
-                    · threshold{" "}
-                    <strong className="text-[#141310]">0.80</strong>
-                  </span>
-                </div>
-
-                {/* Bar meter */}
-                <div className="relative pt-5 pb-4">
-                  <div
-                    className="font-mono-data absolute top-0 -translate-x-1/2 text-[10.5px] font-medium text-[#7a5200]"
-                    style={{ left: `${THRESHOLD * 100}%` }}
-                  >
-                    0.80 threshold
-                  </div>
-                  <div className="relative h-5 w-full overflow-hidden rounded-full border border-[#e4e1d8] bg-[#f2f0ea]">
-                    <div
-                      className="h-full transition-all duration-150"
-                      style={{
-                        width: `${confValue * 100}%`,
-                        backgroundColor:
-                          confValue >= THRESHOLD && !routeTable
-                            ? "#cfe0d4"
-                            : "#c5ddec",
-                      }}
-                    />
-                    <div
-                      aria-hidden="true"
-                      className="absolute top-0 bottom-0 w-0.5 bg-[#7a5200]"
-                      style={{ left: `${THRESHOLD * 100}%` }}
-                    />
-                    <div
-                      aria-hidden="true"
-                      className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[#141310]"
-                      style={{ left: `${confValue * 100}%` }}
-                    />
-                  </div>
-                  <div className="font-mono-data mt-1.5 flex justify-between text-[10.5px] tabular-nums text-[#6f6b61]">
-                    <span>0.00</span>
-                    <span>0.25</span>
-                    <span>0.50</span>
-                    <span>0.75</span>
-                    <span>1.00</span>
-                  </div>
-                </div>
-
-                {/* Synchronized full-width slider aligned directly with meter bar + compact numeric input */}
-                <div className="space-y-2.5">
-                  <input
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.01"
-                    value={confValue}
-                    onChange={(e) => setRouteConf(Number(e.target.value).toFixed(2))}
-                    aria-label="Average OCR confidence slider"
-                    className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-[#e4e1d8] accent-[#141310]"
-                  />
-                  <div className="flex items-center justify-between text-[11px] text-[#5c5950]">
-                    <span>Exact confidence value (0.00 – 1.00)</span>
-                    <input
-                      type="number"
-                      min="0"
-                      max="1"
-                      step="0.01"
-                      value={routeConf}
-                      onChange={(e) => setRouteConf(e.target.value)}
-                      aria-label="Average OCR confidence numeric input"
-                      className="input-archival font-mono-data w-20 px-2.5 py-1 text-center text-[12px] tabular-nums"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Tactile toggle switches */}
-              <div className="grid grid-cols-1 gap-3 border-t border-[#e4e1d8] pt-5 sm:grid-cols-2">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={routeSelectable}
-                  onClick={() => setRouteSelectable((v) => !v)}
-                  className="flex items-center justify-between gap-4 rounded-lg border border-[#e4e1d8] bg-[#f8f7f3] px-4 py-3 text-left transition-colors hover:border-[#cfcbc0]"
-                >
-                  <div>
-                    <div className="text-[13px] font-medium text-[#141310]">
-                      Selectable text layer
-                    </div>
-                    <div className="font-mono-data text-[11px] text-[#5c5950]">
-                      has_selectable_text
-                    </div>
-                  </div>
-                  <span
-                    className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors ${
-                      routeSelectable
-                        ? "border-[#141310] bg-[#141310]"
-                        : "border-[#cfcbc0] bg-[#ebe8e0]"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                        routeSelectable ? "translate-x-4" : "translate-x-0.5"
-                      }`}
-                    />
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={routeTable}
-                  onClick={() => setRouteTable((v) => !v)}
-                  className="flex items-center justify-between gap-4 rounded-lg border border-[#e4e1d8] bg-[#f8f7f3] px-4 py-3 text-left transition-colors hover:border-[#cfcbc0]"
-                >
-                  <div>
-                    <div className="text-[13px] font-medium text-[#141310]">
-                      Complex table / drawing
-                    </div>
-                    <div className="font-mono-data text-[11px] text-[#5c5950]">
-                      has_complex_table
-                    </div>
-                  </div>
-                  <span
-                    className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors ${
-                      routeTable
-                        ? "border-[#141310] bg-[#141310]"
-                        : "border-[#cfcbc0] bg-[#ebe8e0]"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                        routeTable ? "translate-x-4" : "translate-x-0.5"
-                      }`}
-                    />
-                  </span>
-                </button>
-              </div>
-
-              {/* Routing decision readout */}
-              {routeDecision && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#e4e1d8] bg-[#f2f0ea] px-4 py-3.5">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <Badge tone={routeDecision.escalate_vlm ? "blue" : "green"}>
-                      Engine: {routeDecision.engine || "ocr"}
-                    </Badge>
-                    <span className="text-[13px] text-[#2d2b26]">
-                      {routeDecision.escalate_vlm
-                        ? "Escalates to Vision model (qwen3.5:9b / gemma4:26b)"
-                        : "Handled locally without heavy VLM escalation"}
-                    </span>
-                  </div>
-                  <Badge tone={routeDecision.escalate_vlm ? "blue" : "neutral"}>
-                    {routeDecision.escalate_vlm ? "VLM Escalation" : "Fast Path"}
-                  </Badge>
-                </div>
-              )}
-            </div>
           </div>
-        </section>
+        </div>
       )}
     </div>
   );
