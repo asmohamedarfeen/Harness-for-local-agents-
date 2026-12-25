@@ -4,6 +4,16 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-25
+
+### Added
+- **Phase 2 â€” Stage 2 (`P2.2`): Autonomous Multi-Step Agent Tool Loop:**
+  - New `rust_daemon/crates/lc-server/src/agent.rs` implementing `POST /api/agent/run` over SSE using `lc-agent::AgentLoopGuard` (`max_turns: 6`, repeated-error circuit breaker) and `lc-policy::evaluate`.
+  - Executes real Python specialist workers (`sandbox.run`, `sandbox.check`, `deliverable.docx`, `ocr.validate`) iteratively and feeds structured tool results back to local Ollama `qwen3.5:9b`.
+  - Added artifact checkpoint tracking (`AppState.undo_paths`) and `POST /api/tasks/{id}/undo` to cleanly remove files created by a task.
+  - Upgraded `WorkbenchPage.tsx` with **Agent Mode** toggle, collapsible inline **Tool Call Cards** (status badge, args, result, duration), and **Undo files** button.
+  - Added plan doc `docs/plans/2026-12-25-phase-2-stage-2.md`.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

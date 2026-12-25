@@ -2,12 +2,14 @@
 //!
 //! Built strictly on Rust `std` and local workspace crates with zero external dependencies.
 
+pub mod agent;
 pub mod auth;
 pub mod routes;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -16,6 +18,7 @@ use lc_core::LcError;
 use lc_router::{HardwareProfile, ModelRouter};
 use lc_sovereignty::EgressCounter;
 
+pub use agent::{handle_agent_run, parse_tool_call, ParsedToolCall};
 pub use auth::{
     base64url_decode, base64url_encode, constant_time_eq, extract_json_bool, extract_json_string,
     extract_json_u64, hmac_sha256, issue_jwt, role_from_str, role_to_str, verify_jwt, JwtClaims,
@@ -42,6 +45,7 @@ pub struct AppState {
     pub tasks: Vec<TaskRecord>,
     pub conversations: HashMap<String, Vec<ChatMessage>>,
     pub cancelled_tasks: HashSet<String>,
+    pub undo_paths: HashMap<String, Vec<PathBuf>>,
     pub next_task_seq: u64,
 }
 
@@ -56,6 +60,7 @@ impl AppState {
             tasks: Vec::new(),
             conversations: HashMap::new(),
             cancelled_tasks: HashSet::new(),
+            undo_paths: HashMap::new(),
             next_task_seq: 1,
         }
     }
@@ -83,6 +88,9 @@ pub fn serve_listener(
                     Ok(Some(req)) if req.method == "POST" && req.path == "/api/chat/stream" => {
                         handle_stream_chat(&state_clone, &req, &mut stream);
                     }
+                    Ok(Some(req)) if req.method == "POST" && req.path == "/api/agent/run" => {
+                        handle_agent_run(&state_clone, &req, &mut stream);
+                    }
                     Ok(Some(req)) => {
                         let response = route_request(&state_clone, &req);
                         let _ = stream.write_all(&response.to_http_bytes());
@@ -102,6 +110,16 @@ pub fn serve_listener(
         let response = match parse_http_request(&mut stream) {
             Ok(Some(req)) if req.method == "POST" && req.path == "/api/chat/stream" => {
                 handle_stream_chat(&state, &req, &mut stream);
+                handled += 1;
+                if let Some(limit) = max_connections {
+                    if handled >= limit {
+                        break;
+                    }
+                }
+                continue;
+            }
+            Ok(Some(req)) if req.method == "POST" && req.path == "/api/agent/run" => {
+                handle_agent_run(&state, &req, &mut stream);
                 handled += 1;
                 if let Some(limit) = max_connections {
                     if handled >= limit {

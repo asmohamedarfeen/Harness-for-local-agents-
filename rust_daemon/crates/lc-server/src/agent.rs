@@ -1,0 +1,541 @@
+//! Bounded autonomous multi-step agent tool loop (`POST /api/agent/run`).
+//!
+//! Reuses `lc-agent::AgentLoopGuard`, `lc-policy::evaluate`, and the isolated
+//! Python `backend.worker_runner` JSON-RPC bridge with zero external crates.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lc_agent::AgentLoopGuard;
+use lc_core::{escape_json, TraceContext};
+use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
+use lc_router::{classify_role, TaskHints};
+
+use crate::auth::{extract_json_string, role_to_str};
+use crate::routes::{
+    allowed_loopback_origin, current_unix_ms, current_unix_s, format_iso8601_utc,
+    is_live_llm_enabled, require_auth, resolve_repo_root, write_sse_chunk, HttpRequest,
+    HttpResponse,
+};
+use crate::{AppState, ChatMessage};
+
+const MAX_AGENT_TURNS: u32 = 6;
+
+const AGENT_SYSTEM_PROMPT: &str = "\
+You are LocalCodex, a sovereign on-premise AI agent running locally.\n\
+You may call ONE local tool per turn by replying ONLY with a JSON object:\n\
+{\"tool\": \"sandbox.run\", \"args\": {\"code\": \"print(12 * 12)\"}}\n\
+Available tools:\n\
+- sandbox.run: Execute isolated Python math/logic. args: {\"code\": \"<python>\"}\n\
+- sandbox.check: Check Python code safety. args: {\"code\": \"<python>\"}\n\
+- deliverable.docx: Create a sealed Word approval note. args: {\"title\": \"...\", \"summary\": \"...\", \"findings\": [{\"title\": \"Finding 1\", \"detail\": \"...\"}], \"recommendation\": \"...\"}\n\
+- ocr.validate: Validate file header magic bytes. args: {\"filename\": \"...\", \"size_bytes\": 1024}\n\
+When you have the final answer for the user, reply in plain Markdown (do NOT output a tool JSON object).";
+
+/// Parsed tool invocation emitted by the local model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub tool: String,
+    pub args_json: String,
+}
+
+/// Extracts a single `{"tool":"...","args":{...}}` call from model output (raw or fenced).
+pub fn parse_tool_call(text: &str) -> Option<ParsedToolCall> {
+    let candidate = if let Some(start) = text.find("```json") {
+        let after = &text[start + "```json".len()..];
+        after.split("```").next().unwrap_or(after).trim()
+    } else if let Some(start) = text.find("```") {
+        let after = &text[start + "```".len()..];
+        after.split("```").next().unwrap_or(after).trim()
+    } else {
+        text.trim()
+    };
+
+    if !candidate.starts_with('{') || !candidate.ends_with('}') {
+        return None;
+    }
+    let tool = extract_json_string(candidate, "tool")?;
+    let args_json = extract_raw_object(candidate, "args").unwrap_or_else(|| "{}".to_string());
+    Some(ParsedToolCall { tool, args_json })
+}
+
+fn extract_raw_object(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let after = json[pos + needle.len()..].trim_start();
+    let after_colon = after.strip_prefix(':')?.trim_start();
+    if !after_colon.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in after_colon.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(after_colon[..=idx].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn map_tool_to_worker(tool: &str, args_json: &str, task_id: &str) -> Option<(&'static str, &'static str, String)> {
+    match tool {
+        "sandbox.run" => Some(("sandbox", "run_calc", args_json.to_string())),
+        "sandbox.check" => Some(("sandbox", "check_safety", args_json.to_string())),
+        "ocr.validate" => Some(("ocr", "validate_magic", args_json.to_string())),
+        "deliverable.docx" => {
+            let trimmed = args_json.trim();
+            let with_path = if trimmed.contains("\"output_path\"") {
+                trimmed.to_string()
+            } else if let Some(inner) = trimmed.strip_prefix('{') {
+                format!(
+                    "{{\"output_path\":\"artifacts/{task_id}-approval-note.docx\",{inner}"
+                )
+            } else {
+                format!("{{\"output_path\":\"artifacts/{task_id}-approval-note.docx\"}}")
+            };
+            Some(("deliverables", "create_approval_note", with_path))
+        }
+        _ => None,
+    }
+}
+
+fn run_python_worker(
+    trace_id: &str,
+    task_id: &str,
+    worker: &str,
+    action: &str,
+    args_json: &str,
+) -> (bool, String, Option<String>) {
+    let rpc = format!(
+        "{{\"trace_id\":\"{}\",\"task_id\":\"{}\",\"worker\":\"{}\",\"action\":\"{}\",\"args\":{args_json}}}",
+        escape_json(trace_id),
+        escape_json(task_id),
+        escape_json(worker),
+        escape_json(action)
+    );
+    let mut cmd = Command::new("python3");
+    cmd.args(["-m", "backend.worker_runner"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(root) = resolve_repo_root() {
+        cmd.current_dir(root);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, format!("{{\"error\":\"spawn failed: {}\"}}", escape_json(&e.to_string())), None),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(rpc.as_bytes());
+    }
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return (false, format!("{{\"error\":\"wait failed: {}\"}}", escape_json(&e.to_string())), None),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let ok = extract_json_string(&stdout, "status").as_deref() == Some("ok");
+    let artifact_path = extract_json_string(&stdout, "artifact_path");
+    let body = if stdout.is_empty() {
+        format!(
+            "{{\"error\":\"{}\"}}",
+            escape_json(&String::from_utf8_lossy(&output.stderr))
+        )
+    } else {
+        stdout
+    };
+    (ok, body, artifact_path)
+}
+
+fn call_ollama_chat(model_id: &str, messages: &[ChatMessage]) -> Result<String, String> {
+    let base_url = std::env::var("LC_OLLAMA_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    let host_port = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| "Ollama URL must use loopback http://".to_string())?
+        .split('/')
+        .next()
+        .unwrap_or("127.0.0.1:11434");
+    let host = host_port.split(':').next().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return Err(format!("Blocked non-loopback Ollama host: {host}"));
+    }
+
+    let msg_json: Vec<String> = messages
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                escape_json(&m.role),
+                escape_json(&m.content)
+            )
+        })
+        .collect();
+    let payload = format!(
+        "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":false,\"think\":false,\"options\":{{\"num_predict\":2048,\"num_ctx\":16384,\"temperature\":0.2}}}}",
+        escape_json(model_id),
+        msg_json.join(",")
+    );
+    let http_req = format!(
+        "POST /api/chat HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| format!("failed connecting to Ollama at {host_port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    stream
+        .write_all(http_req.as_bytes())
+        .map_err(|e| format!("failed writing Ollama request: {e}"))?;
+    let _ = stream.flush();
+
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed reading Ollama response: {e}"))?;
+    let (_head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed Ollama HTTP response".to_string())?;
+    extract_json_string(body, "content")
+        .ok_or_else(|| format!("missing content in Ollama reply: {}", &body[..body.len().min(200)]))
+}
+
+/// Executes a bounded multi-step tool loop over SSE (`POST /api/agent/run`).
+pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &mut impl Write) {
+    let cors_origin = allowed_loopback_origin(req);
+    let now_s = current_unix_s();
+    let now_ms = current_unix_ms();
+
+    let (task_id, trace_id, model_id, role_str, user_role, prompt, mode) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let resp = HttpResponse::error_json(500, "internal state lock error")
+                    .with_cors_origin(cors_origin);
+                let _ = out.write_all(&resp.to_http_bytes());
+                return;
+            }
+        };
+        let claims = match require_auth(&guard, req, now_s) {
+            Ok(c) => c,
+            Err(resp) => {
+                let _ = out.write_all(&resp.with_cors_origin(cors_origin).to_http_bytes());
+                return;
+            }
+        };
+        if claims.role == Role::Reviewer {
+            let resp = HttpResponse::error_json(403, "reviewer role cannot run agent tasks")
+                .with_cors_origin(cors_origin);
+            let _ = out.write_all(&resp.to_http_bytes());
+            return;
+        }
+        let prompt = match extract_json_string(&req.body, "prompt") {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => {
+                let resp = HttpResponse::error_json(400, "missing or empty 'prompt'")
+                    .with_cors_origin(cors_origin);
+                let _ = out.write_all(&resp.to_http_bytes());
+                return;
+            }
+        };
+        let mode_str = extract_json_string(&req.body, "mode").unwrap_or_else(|| "sandbox_auto".into());
+        let mode = match mode_str.as_str() {
+            "plan" => PermissionMode::Plan,
+            "request_review" => PermissionMode::RequestReview,
+            _ => PermissionMode::SandboxAuto,
+        };
+        let hints = TaskHints {
+            prompt: prompt.clone(),
+            has_image_or_pdf: false,
+            is_compaction_or_summary: false,
+            is_indexing: false,
+        };
+        let model_role = classify_role(&hints);
+        let plan = match guard.router.select(model_role) {
+            Ok(p) => p,
+            Err(e) => {
+                let resp = HttpResponse::error_json(500, &e.to_string())
+                    .with_cors_origin(cors_origin);
+                let _ = out.write_all(&resp.to_http_bytes());
+                return;
+            }
+        };
+        let seq = guard.next_task_seq;
+        guard.next_task_seq += 1;
+        let task_id = format!("agent-{seq}");
+        let trace_id = format!("tr-agent-{seq}");
+        let ctx = TraceContext::new(&trace_id, &task_id);
+        guard.audit.append(
+            &ctx,
+            now_ms,
+            "agent_started",
+            format!(
+                "{{\"actor\":\"{}\",\"role\":\"{}\",\"model\":\"{}\",\"mode\":\"{}\"}}",
+                escape_json(&claims.sub),
+                role_to_str(claims.role),
+                escape_json(&plan.model_id),
+                escape_json(&mode_str)
+            ),
+        );
+        (task_id, trace_id, plan.model_id, model_role.as_str().to_string(), claims.role, prompt, mode)
+    };
+
+    let cors_headers = match &cors_origin {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n"
+        ),
+        None => String::new(),
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n{cors_headers}\r\n"
+    );
+    if out.write_all(head.as_bytes()).is_err() || out.flush().is_err() {
+        return;
+    }
+
+    let ts = format_iso8601_utc(now_s);
+    let _ = write_sse_chunk(
+        out,
+        &trace_id,
+        &task_id,
+        &ts,
+        "model_selected",
+        &format!(
+            "{{\"role\":\"{}\",\"model\":\"{}\",\"agent_mode\":true}}",
+            escape_json(&role_str),
+            escape_json(&model_id)
+        ),
+    );
+
+    let mut messages = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: AGENT_SYSTEM_PROMPT.into(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: prompt.clone(),
+        },
+    ];
+    let mut guard_loop = AgentLoopGuard::new(MAX_AGENT_TURNS);
+    let mut created_artifacts: Vec<PathBuf> = Vec::new();
+    let mut tool_calls_count: usize = 0;
+
+    if !is_live_llm_enabled() {
+        let final_text = format!("[dry-run agent model={model_id}] {prompt}");
+        let _ = write_sse_chunk(
+            out,
+            &trace_id,
+            &task_id,
+            &ts,
+            "token_delta",
+            &format!("{{\"delta\":\"{}\"}}", escape_json(&final_text)),
+        );
+    } else {
+        for turn in 1..=MAX_AGENT_TURNS {
+            if let Ok(st) = state.lock() {
+                if st.cancelled_tasks.contains(&task_id) {
+                    break;
+                }
+            }
+            if guard_loop.next_turn().is_err() {
+                break;
+            }
+            let _ = write_sse_chunk(
+                out,
+                &trace_id,
+                &task_id,
+                &ts,
+                "agent_step",
+                &format!("{{\"turn\":{turn},\"max_turns\":{MAX_AGENT_TURNS}}}"),
+            );
+            if let Ok(mut st) = state.lock() {
+                st.egress.record_local_allowed();
+            }
+
+            let reply = match call_ollama_chat(&model_id, &messages) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = write_sse_chunk(
+                        out,
+                        &trace_id,
+                        &task_id,
+                        &ts,
+                        "model_error",
+                        &format!("{{\"error\":\"{}\"}}", escape_json(&e)),
+                    );
+                    break;
+                }
+            };
+
+            if let Some(call) = parse_tool_call(&reply) {
+                tool_calls_count += 1;
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "tool_call",
+                    &format!(
+                        "{{\"turn\":{turn},\"tool\":\"{}\",\"args\":{}}}",
+                        escape_json(&call.tool),
+                        call.args_json
+                    ),
+                );
+
+                let policy_tool = match call.tool.as_str() {
+                    "sandbox.run" | "sandbox.check" => "sandbox.run",
+                    "deliverable.docx" => "deliverable.create",
+                    "ocr.validate" => "ocr.read",
+                    _ => "unknown.tool",
+                };
+                let outcome = lc_policy::evaluate(user_role, mode, &ToolRequest::new(policy_tool, &call.tool));
+                if outcome.decision == Decision::Deny {
+                    let err = format!("{{\"error\":\"policy denied: {}\"}}", escape_json(outcome.reason));
+                    let _ = write_sse_chunk(
+                        out,
+                        &trace_id,
+                        &task_id,
+                        &ts,
+                        "tool_result",
+                        &format!(
+                            "{{\"tool\":\"{}\",\"ok\":false,\"result\":{err}}}",
+                            escape_json(&call.tool)
+                        ),
+                    );
+                    messages.push(ChatMessage { role: "assistant".into(), content: reply });
+                    messages.push(ChatMessage { role: "user".into(), content: format!("Tool error: {err}") });
+                    continue;
+                }
+
+                let start = Instant::now();
+                let (ok, result_json, artifact_path) =
+                    match map_tool_to_worker(&call.tool, &call.args_json, &task_id) {
+                        Some((worker, action, args_json)) => {
+                            run_python_worker(&trace_id, &task_id, worker, action, &args_json)
+                        }
+                        None => (
+                            false,
+                            format!("{{\"error\":\"unsupported tool '{}'\"}}", escape_json(&call.tool)),
+                            None,
+                        ),
+                    };
+                let duration_ms = start.elapsed().as_millis();
+
+                if let Some(ap) = &artifact_path {
+                    let full = resolve_repo_root()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(ap);
+                    created_artifacts.push(full);
+                    let _ = write_sse_chunk(
+                        out,
+                        &trace_id,
+                        &task_id,
+                        &ts,
+                        "file_written",
+                        &format!("{{\"path\":\"{}\"}}", escape_json(ap)),
+                    );
+                }
+
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "tool_result",
+                    &format!(
+                        "{{\"tool\":\"{}\",\"ok\":{ok},\"duration_ms\":{duration_ms},\"result\":{result_json}}}",
+                        escape_json(&call.tool)
+                    ),
+                );
+
+                if ok {
+                    guard_loop.record_success();
+                } else if guard_loop.record_error(&call.tool).is_err() {
+                    let _ = write_sse_chunk(
+                        out,
+                        &trace_id,
+                        &task_id,
+                        &ts,
+                        "model_error",
+                        "{\"error\":\"circuit breaker tripped after repeated tool errors\"}",
+                    );
+                    break;
+                }
+
+                messages.push(ChatMessage { role: "assistant".into(), content: reply });
+                messages.push(ChatMessage {
+                    role: "user".into(),
+                    content: format!("Tool `{}` result: {result_json}\nNow continue or provide the final answer to the user in plain Markdown.", call.tool),
+                });
+            } else {
+                let final_text = reply;
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "token_delta",
+                    &format!("{{\"delta\":\"{}\"}}", escape_json(&final_text)),
+                );
+                break;
+            }
+        }
+    }
+
+    if let Ok(mut st) = state.lock() {
+        st.cancelled_tasks.remove(&task_id);
+        if !created_artifacts.is_empty() {
+            st.undo_paths.insert(task_id.clone(), created_artifacts);
+        }
+        let ext = st.egress.external_calls();
+        let allowed = st.egress.allowed_local_calls();
+        let blocked = st.egress.blocked_attempts();
+        let _ = write_sse_chunk(
+            out,
+            &trace_id,
+            &task_id,
+            &ts,
+            "egress_snapshot",
+            &format!(
+                "{{\"external_calls\":{ext},\"allowed_local_calls\":{allowed},\"blocked_attempts\":{blocked}}}"
+            ),
+        );
+    }
+
+    let _ = write_sse_chunk(
+        out,
+        &trace_id,
+        &task_id,
+        &ts,
+        "task_completed",
+        &format!(
+            "{{\"model\":\"{}\",\"tool_calls\":{tool_calls_count},\"task_id\":\"{}\"}}",
+            escape_json(&model_id),
+            escape_json(&task_id)
+        ),
+    );
+}

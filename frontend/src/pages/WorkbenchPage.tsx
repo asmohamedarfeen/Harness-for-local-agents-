@@ -22,7 +22,9 @@ import {
   cancelTask,
   downloadArtifact,
   listArtifacts,
+  streamAgentRun,
   streamChat,
+  undoTask,
 } from "../services/api";
 import type {
   AppView,
@@ -30,6 +32,7 @@ import type {
   ChatTurn,
   Session,
   TaskMode,
+  ToolCallTrace,
 } from "../types/api";
 
 interface WorkbenchPageProps {
@@ -146,6 +149,7 @@ export function WorkbenchPage({
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<TaskMode>("request_review");
+  const [agentMode, setAgentMode] = useState(false);
   const [images, setImages] = useState<AttachedImage[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -298,60 +302,132 @@ export function WorkbenchPage({
     const t0 = performance.now();
     let streamedText = "";
     let selectedModel = "";
+    let toolCalls: ToolCallTrace[] = [];
+    let wroteArtifact = false;
+
+    const handleEvent = (evt: {
+      task_id?: string;
+      event?: string;
+      event_type?: string;
+      payload?: Record<string, unknown>;
+    }) => {
+      if (evt.task_id) setActiveTaskId(evt.task_id);
+      const payload = evt.payload ?? {};
+      const evtName = evt.event || evt.event_type || "";
+
+      if (evtName === "model_selected") {
+        selectedModel = String(payload.model || "");
+        setLivePhase(
+          agentMode
+            ? `Agent ready (${selectedModel})`
+            : `Model selected: ${selectedModel}`,
+        );
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === assistantId
+              ? { ...t, model: selectedModel, taskId: evt.task_id }
+              : t,
+          ),
+        );
+      } else if (evtName === "model_loading") {
+        setLivePhase(`Loading ${String(payload.model || selectedModel)}...`);
+      } else if (evtName === "agent_step") {
+        setLivePhase(
+          `Agent step ${String(payload.turn || 1)}/${String(payload.max_turns || 6)}...`,
+        );
+      } else if (evtName === "tool_call") {
+        const toolName = String(payload.tool || "tool");
+        setLivePhase(`Running tool: ${toolName}...`);
+        toolCalls = [
+          ...toolCalls,
+          {
+            id: `tc-${toolCalls.length + 1}`,
+            tool: toolName,
+            args: (payload.args as Record<string, unknown>) ?? {},
+          },
+        ];
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === assistantId ? { ...t, toolCalls: [...toolCalls] } : t,
+          ),
+        );
+      } else if (evtName === "tool_result") {
+        const toolName = String(payload.tool || "");
+        let idx = -1;
+        for (let i = toolCalls.length - 1; i >= 0; i--) {
+          if (toolCalls[i].tool === toolName && toolCalls[i].ok === undefined) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx >= 0) {
+          toolCalls[idx] = {
+            ...toolCalls[idx],
+            ok: Boolean(payload.ok),
+            durationMs: Number(payload.duration_ms ?? 0),
+            result: payload.result,
+          };
+          setTurns((prev) =>
+            prev.map((t) =>
+              t.id === assistantId ? { ...t, toolCalls: [...toolCalls] } : t,
+            ),
+          );
+        }
+      } else if (evtName === "token_delta") {
+        const delta = String(payload.delta || "");
+        streamedText += delta;
+        setLivePhase(`Streaming from ${selectedModel || "local model"}...`);
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === assistantId ? { ...t, content: streamedText } : t,
+          ),
+        );
+      } else if (evtName === "file_written") {
+        wroteArtifact = true;
+        setLivePhase(`Saved ${String(payload.path || "artifact")}`);
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === assistantId ? { ...t, hasArtifacts: true } : t,
+          ),
+        );
+        void refreshArtifacts();
+      } else if (evtName === "model_error") {
+        setError(String(payload.error || "Local model error"));
+      } else if (evtName === "task_completed") {
+        const dur = (performance.now() - t0) / 1000;
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === assistantId
+              ? { ...t, streaming: false, durationSec: dur, hasArtifacts: wroteArtifact }
+              : t,
+          ),
+        );
+        void refreshArtifacts();
+        onRefreshNetwork();
+      }
+    };
 
     try {
-      await streamChat(
-        session.token,
-        {
-          prompt: cleanPrompt,
-          conversation_id: conversationId,
-          images: attached.map((img) => img.base64),
-          has_image_or_pdf: attached.length > 0,
-        },
-        (evt) => {
-          if (evt.task_id) setActiveTaskId(evt.task_id);
-          const payload = evt.payload ?? {};
-          const evtName = evt.event || evt.event_type || "";
-
-          if (evtName === "model_selected") {
-            selectedModel = String(payload.model || "");
-            setLivePhase(`Model selected: ${selectedModel}`);
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === assistantId ? { ...t, model: selectedModel } : t,
-              ),
-            );
-          } else if (evtName === "model_loading") {
-            setLivePhase(`Loading ${String(payload.model || selectedModel)}...`);
-          } else if (evtName === "token_delta") {
-            const delta = String(payload.delta || "");
-            streamedText += delta;
-            setLivePhase(`Streaming from ${selectedModel || "local model"}...`);
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === assistantId ? { ...t, content: streamedText } : t,
-              ),
-            );
-          } else if (evtName === "file_written") {
-            setLivePhase(`Saved ${String(payload.path || "artifact")}`);
-            void refreshArtifacts();
-          } else if (evtName === "model_error") {
-            setError(String(payload.error || "Local model error"));
-          } else if (evtName === "task_completed") {
-            const dur = (performance.now() - t0) / 1000;
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === assistantId
-                  ? { ...t, streaming: false, durationSec: dur }
-                  : t,
-              ),
-            );
-            void refreshArtifacts();
-            onRefreshNetwork();
-          }
-        },
-        controller.signal,
-      );
+      if (agentMode && attached.length === 0) {
+        await streamAgentRun(
+          session.token,
+          { prompt: cleanPrompt, mode },
+          handleEvent,
+          controller.signal,
+        );
+      } else {
+        await streamChat(
+          session.token,
+          {
+            prompt: cleanPrompt,
+            conversation_id: conversationId,
+            images: attached.map((img) => img.base64),
+            has_image_or_pdf: attached.length > 0,
+          },
+          handleEvent,
+          controller.signal,
+        );
+      }
     } catch (err) {
       if ((err as { name?: string }).name !== "AbortError") {
         setError(err instanceof Error ? err.message : "Streaming request failed.");
@@ -506,6 +582,19 @@ export function WorkbenchPage({
                         Raw
                       </button>
                     </div>
+                    {turn.hasArtifacts && turn.taskId && !turn.streaming && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void undoTask(session.token, turn.taskId!).then(() => {
+                            void refreshArtifacts();
+                          });
+                        }}
+                        className="btn-press btn-secondary px-2.5 py-1 text-[11px] font-medium text-[#9f2f2d]"
+                      >
+                        Undo files
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={!turn.content}
@@ -530,6 +619,52 @@ export function WorkbenchPage({
                     </button>
                   </div>
                 </div>
+
+                {turn.toolCalls && turn.toolCalls.length > 0 && (
+                  <div className="space-y-2 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-3">
+                    {turn.toolCalls.map((tc) => (
+                      <details
+                        key={tc.id}
+                        className="rounded-lg border border-[#eaeaea] bg-white px-3.5 py-2"
+                      >
+                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[12px]">
+                          <span className="flex items-center gap-2">
+                            <Badge
+                              tone={
+                                tc.ok === true
+                                  ? "green"
+                                  : tc.ok === false
+                                    ? "red"
+                                    : "blue"
+                              }
+                            >
+                              {tc.ok === true
+                                ? "Tool OK"
+                                : tc.ok === false
+                                  ? "Tool Err"
+                                  : "Running"}
+                            </Badge>
+                            <span className="font-mono-data font-medium text-[#111111]">
+                              {tc.tool}
+                            </span>
+                          </span>
+                          {tc.durationMs !== undefined && (
+                            <span className="font-mono-data text-[11px] text-[#9b9a97]">
+                              {tc.durationMs}ms
+                            </span>
+                          )}
+                        </summary>
+                        <pre className="font-mono-data mt-2 overflow-x-auto rounded bg-[#f4f3ef] p-2.5 text-[11px] text-[#2f3437]">
+                          {JSON.stringify(
+                            { args: tc.args, result: tc.result },
+                            null,
+                            2,
+                          )}
+                        </pre>
+                      </details>
+                    ))}
+                  </div>
+                )}
 
                 <div className="p-6">
                   {!turn.content && turn.streaming ? (
@@ -655,6 +790,19 @@ export function WorkbenchPage({
                 {m.label}
               </button>
             ))}
+
+            <button
+              type="button"
+              disabled={isReviewer || busy}
+              onClick={() => setAgentMode((v) => !v)}
+              className={`btn-press rounded-md border px-2.5 py-1 text-[12px] font-medium ${
+                agentMode
+                  ? "border-[#dce7da] bg-[#edf3ec] text-[#346538]"
+                  : "border-[#eaeaea] bg-white text-[#787774] hover:text-[#111111]"
+              }`}
+            >
+              {agentMode ? "Agent: On" : "Agent Mode"}
+            </button>
 
             <button
               type="button"

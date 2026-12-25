@@ -173,7 +173,7 @@ impl HttpResponse {
     }
 }
 
-fn allowed_loopback_origin(req: &HttpRequest) -> Option<String> {
+pub(crate) fn allowed_loopback_origin(req: &HttpRequest) -> Option<String> {
     let origin = req.header("origin")?.trim();
     let without_scheme = origin
         .strip_prefix("http://")
@@ -366,6 +366,10 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
             let task_id = &path["/api/tasks/".len()..path.len() - "/cancel".len()];
             handle_cancel_task(&mut guard, req, task_id, now_s)
         }
+        ("POST", path) if path.starts_with("/api/tasks/") && path.ends_with("/undo") => {
+            let task_id = &path["/api/tasks/".len()..path.len() - "/undo".len()];
+            handle_undo_task(&mut guard, req, task_id, now_s)
+        }
         ("GET", path) if path.starts_with("/api/tasks/") && path.ends_with("/events") => {
             let task_id = &path["/api/tasks/".len()..path.len() - "/events".len()];
             handle_get_task_events(&guard, req, task_id, now_s)
@@ -375,7 +379,7 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
     response.with_cors_origin(cors_origin)
 }
 
-fn require_auth(state: &AppState, req: &HttpRequest, now_s: u64) -> Result<JwtClaims, HttpResponse> {
+pub(crate) fn require_auth(state: &AppState, req: &HttpRequest, now_s: u64) -> Result<JwtClaims, HttpResponse> {
     if state.jwt_secret.is_empty() {
         return Err(HttpResponse::error_json(500, "JWT secret is not configured"));
     }
@@ -430,7 +434,7 @@ fn handle_login(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse
     HttpResponse::json(200, body)
 }
 
-fn is_live_llm_enabled() -> bool {
+pub(crate) fn is_live_llm_enabled() -> bool {
     matches!(
         std::env::var("LC_DRY_RUN").as_deref(),
         Ok("0") | Ok("false") | Ok("FALSE") | Ok("no") | Ok("off")
@@ -974,7 +978,7 @@ fn extract_json_object_raw(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn resolve_repo_root() -> Option<PathBuf> {
+pub(crate) fn resolve_repo_root() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("backend/worker_runner.py").is_file() {
             return Some(cwd);
@@ -1137,14 +1141,14 @@ fn format_egress_event(state: &AppState, trace_id: &str, task_id: &str, timestam
     )
 }
 
-fn current_unix_s() -> u64 {
+pub(crate) fn current_unix_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn current_unix_ms() -> u64 {
+pub(crate) fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1334,7 +1338,33 @@ fn handle_cancel_task(
     )
 }
 
-fn write_sse_chunk(
+fn handle_undo_task(
+    state: &mut AppState,
+    req: &HttpRequest,
+    task_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    let paths = state.undo_paths.remove(task_id).unwrap_or_default();
+    let mut removed = Vec::new();
+    for p in paths {
+        if p.exists() && std::fs::remove_file(&p).is_ok() {
+            removed.push(format!("\"{}\"", escape_json(&p.to_string_lossy())));
+        }
+    }
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"task_id\":\"{}\",\"removed\":[{}]}}",
+            escape_json(task_id),
+            removed.join(",")
+        ),
+    )
+}
+
+pub(crate) fn write_sse_chunk(
     out: &mut impl Write,
     trace_id: &str,
     task_id: &str,

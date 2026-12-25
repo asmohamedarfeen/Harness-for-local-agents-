@@ -109,6 +109,15 @@ export interface KnowledgeDoc {
   chunks: RagChunk[];
 }
 
+export interface ToolCallTrace {
+  id: string;
+  tool: string;
+  args: Record<string, unknown>;
+  ok?: boolean;
+  durationMs?: number;
+  result?: unknown;
+}
+
 export interface ChatTurn {
   id: string;
   role: "user" | "assistant";
@@ -117,6 +126,9 @@ export interface ChatTurn {
   durationSec?: number;
   images?: string[];
   streaming?: boolean;
+  taskId?: string;
+  toolCalls?: ToolCallTrace[];
+  hasArtifacts?: boolean;
 }
 
 export interface ArtifactItem {

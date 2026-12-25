@@ -267,6 +267,69 @@ export async function downloadArtifact(
   URL.revokeObjectURL(url);
 }
 
+export function undoTask(
+  token: string,
+  taskId: string,
+): Promise<{ task_id: string; removed: string[] }> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}/undo`, {
+    method: "POST",
+    token,
+  });
+}
+
+export async function streamAgentRun(
+  token: string,
+  payload: { prompt: string; mode?: TaskMode },
+  onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${baseUrl}/api/agent/run`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      prompt: payload.prompt,
+      mode: payload.mode || "sandbox_auto",
+    }),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const text = await response.text();
+      if (text) detail = text.slice(0, 200);
+    } catch {
+      // keep status
+    }
+    throw new Error(detail);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const raw = trimmed.slice(5).trim();
+      if (!raw) continue;
+      try {
+        onEvent(JSON.parse(raw) as StreamEvent);
+      } catch {
+        // ignore partial lines
+      }
+    }
+  }
+}
+
 export async function streamChat(
   token: string,
   payload: {
