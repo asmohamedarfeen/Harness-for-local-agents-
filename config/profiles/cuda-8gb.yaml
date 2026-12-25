@@ -1,0 +1,73 @@
+# Hardware Profile: Windows NVIDIA RTX 4060 (8 GB VRAM)
+# Cross-platform parity stack with Mac M4 24GB.
+# Keep num_ctx <= 12288 on 8GB VRAM to prevent KV-cache spillover into system RAM.
+
+profile_id: cuda-8gb
+
+hardware:
+  backend: cuda
+  swap_policy: single_active_heavy
+  max_concurrency: 1
+  memory_gb: 8
+  prefix_caching: true
+
+models:
+  planner:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen3.5:9b
+    context_limit: 12288
+    tool_grammar: gbnf
+    supports_vision: true
+    supports_tools: true
+    vram_gb: 6.2
+    is_heavy: true
+  coder:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen3.5:9b
+    context_limit: 12288
+    tool_grammar: gbnf
+    supports_vision: true
+    supports_tools: true
+    vram_gb: 6.2
+    is_heavy: true
+  vision:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen3.5:9b
+    context_limit: 8192
+    tool_grammar: gbnf
+    supports_vision: true
+    supports_tools: true
+    vram_gb: 6.2
+    is_heavy: true
+  ocr:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: glm-ocr:q8_0
+    context_limit: 8192
+    supports_vision: true
+    supports_tools: false
+    vram_gb: 1.8
+    is_heavy: true
+  fast:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen3.5:4b
+    context_limit: 8192
+    tool_grammar: gbnf
+    supports_vision: true
+    supports_tools: true
+    think: false
+    vram_gb: 4.0
+    is_heavy: true
+  embedder:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: nomic-embed-text
+    context_limit: 8192
+    supports_tools: false
+    dimensions: 768
+    vram_gb: 0.4
+    is_heavy: false

@@ -4,6 +4,20 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-25
+
+### Added
+- Added `OCR` (`glm-ocr:q8_0`) and optional `HEAVY` (`gemma4:26b`) model roles in `ModelRole` and `config/models.yaml`.
+- Added Windows RTX 4060 8 GB parity profile (`config/profiles/cuda-8gb.yaml`) and built-in `cuda-8gb` config in `backend/core/config.py`.
+- Added vision `images`, `think`, `num_ctx`, and `/api/embeddings` (`embed()`) support in `OllamaAdapter`, plus `LC_DRY_RUN` and `check_llm_health()` wiring in `backend/main.py`.
+
+### Changed
+- Updated `config/profiles/metal-24gb.yaml` and built-in `metal-24gb` profile to `qwen3.5:9b` (`planner`/`coder`/`vision`), `qwen3.5:4b` (`fast`, `think: false`), `glm-ocr:q8_0` (`ocr`), `nomic-embed-text` (`embedder`), and `gemma4:26b` (`heavy`).
+- Updated `testing/backend/unit/test_model_router.py` for shared `qwen3.5:9b` residency, `cuda-8gb` swaps, and `OllamaAdapter` payload checks.
+
+### Fixed
+- Fixed `AttributeError` in `OllamaAdapter.generate()` dry-run mode where `request.effort.value` was referenced directly instead of `request.metadata.get("effort", "medium")`.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

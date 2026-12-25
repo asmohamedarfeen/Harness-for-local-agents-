@@ -31,6 +31,7 @@ class ModelSpec:
     dimensions: int | None = None
     quant: str | None = None
     tool_call_parser: str | None = None
+    think: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this model spec for diagnostic output."""
@@ -48,6 +49,7 @@ class ModelSpec:
             "dimensions": self.dimensions,
             "quant": self.quant,
             "tool_call_parser": self.tool_call_parser,
+            "think": self.think,
         }
 
 
@@ -132,51 +134,164 @@ def _builtin_profiles() -> dict[str, WorkbenchConfig]:
                 backend=HardwareBackend.METAL,
                 swap_policy=SwapPolicy.SINGLE_ACTIVE_HEAVY,
                 max_concurrency=1,
-                prefix_caching=False,
+                prefix_caching=True,
                 memory_budget_gb=24.0,
             ),
             models={
                 ModelRole.PLANNER: ModelSpec(
                     role=ModelRole.PLANNER,
                     provider="ollama",
-                    model_id="qwen3:14b-q4_K_M",
+                    model_id="qwen3.5:9b",
                     base_url=ollama_url,
                     context_limit=24576,
                     tool_grammar="gbnf",
-                    vram_gb=10.5,
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=7.6,
                     is_heavy=True,
                 ),
                 ModelRole.CODER: ModelSpec(
                     role=ModelRole.CODER,
                     provider="ollama",
-                    model_id="qwen2.5-coder:14b-q4_K_M",
+                    model_id="qwen3.5:9b",
                     base_url=ollama_url,
                     context_limit=24576,
                     tool_grammar="gbnf",
-                    vram_gb=10.0,
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=7.6,
                     is_heavy=True,
                 ),
                 ModelRole.VISION: ModelSpec(
                     role=ModelRole.VISION,
                     provider="ollama",
-                    model_id="qwen2.5vl:7b-q4_K_M",
+                    model_id="qwen3.5:9b",
                     base_url=ollama_url,
                     context_limit=16384,
                     tool_grammar="gbnf",
                     supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=7.6,
+                    is_heavy=True,
+                ),
+                ModelRole.OCR: ModelSpec(
+                    role=ModelRole.OCR,
+                    provider="ollama",
+                    model_id="glm-ocr:q8_0",
+                    base_url=ollama_url,
+                    context_limit=16384,
+                    supports_vision=True,
                     supports_tools=False,
-                    vram_gb=6.5,
+                    vram_gb=1.8,
+                    is_heavy=False,
+                ),
+                ModelRole.FAST: ModelSpec(
+                    role=ModelRole.FAST,
+                    provider="ollama",
+                    model_id="qwen3.5:4b",
+                    base_url=ollama_url,
+                    context_limit=16384,
+                    tool_grammar="gbnf",
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=4.0,
+                    is_heavy=False,
+                    think=False,
+                ),
+                ModelRole.EMBEDDER: ModelSpec(
+                    role=ModelRole.EMBEDDER,
+                    provider="ollama",
+                    model_id="nomic-embed-text",
+                    base_url=ollama_url,
+                    context_limit=8192,
+                    supports_tools=False,
+                    vram_gb=0.4,
+                    is_heavy=False,
+                    dimensions=768,
+                ),
+                ModelRole.HEAVY: ModelSpec(
+                    role=ModelRole.HEAVY,
+                    provider="ollama",
+                    model_id="gemma4:26b",
+                    base_url=ollama_url,
+                    context_limit=24576,
+                    tool_grammar="gbnf",
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=16.0,
+                    is_heavy=True,
+                ),
+            },
+        ),
+        "cuda-8gb": WorkbenchConfig(
+            hardware=HardwareConfig(
+                profile="cuda-8gb",
+                backend=HardwareBackend.CUDA,
+                swap_policy=SwapPolicy.SINGLE_ACTIVE_HEAVY,
+                max_concurrency=1,
+                prefix_caching=True,
+                memory_budget_gb=8.0,
+            ),
+            models={
+                ModelRole.PLANNER: ModelSpec(
+                    role=ModelRole.PLANNER,
+                    provider="ollama",
+                    model_id="qwen3.5:9b",
+                    base_url=ollama_url,
+                    context_limit=12288,
+                    tool_grammar="gbnf",
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=6.2,
+                    is_heavy=True,
+                ),
+                ModelRole.CODER: ModelSpec(
+                    role=ModelRole.CODER,
+                    provider="ollama",
+                    model_id="qwen3.5:9b",
+                    base_url=ollama_url,
+                    context_limit=12288,
+                    tool_grammar="gbnf",
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=6.2,
+                    is_heavy=True,
+                ),
+                ModelRole.VISION: ModelSpec(
+                    role=ModelRole.VISION,
+                    provider="ollama",
+                    model_id="qwen3.5:9b",
+                    base_url=ollama_url,
+                    context_limit=8192,
+                    tool_grammar="gbnf",
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=6.2,
+                    is_heavy=True,
+                ),
+                ModelRole.OCR: ModelSpec(
+                    role=ModelRole.OCR,
+                    provider="ollama",
+                    model_id="glm-ocr:q8_0",
+                    base_url=ollama_url,
+                    context_limit=8192,
+                    supports_vision=True,
+                    supports_tools=False,
+                    vram_gb=1.8,
                     is_heavy=True,
                 ),
                 ModelRole.FAST: ModelSpec(
                     role=ModelRole.FAST,
                     provider="ollama",
-                    model_id="qwen2.5:3b-instruct-q4_K_M",
+                    model_id="qwen3.5:4b",
                     base_url=ollama_url,
-                    context_limit=16384,
+                    context_limit=8192,
                     tool_grammar="gbnf",
-                    vram_gb=2.5,
-                    is_heavy=False,
+                    supports_vision=True,
+                    supports_tools=True,
+                    vram_gb=4.0,
+                    is_heavy=True,
+                    think=False,
                 ),
                 ModelRole.EMBEDDER: ModelSpec(
                     role=ModelRole.EMBEDDER,
@@ -524,10 +639,18 @@ def _apply_yaml_overrides(config: WorkbenchConfig, data: dict[str, Any]) -> None
                     base_url=str(raw_spec.get("base_url", "http://127.0.0.1:11434")),
                     context_limit=int(raw_spec.get("context_limit", 16384)),
                     tool_grammar=str(raw_spec.get("tool_grammar", "gbnf")),
-                    supports_vision=bool(raw_spec.get("supports_vision", role == ModelRole.VISION)),
-                    supports_tools=bool(raw_spec.get("supports_tools", role != ModelRole.VISION)),
+                    supports_vision=bool(
+                        raw_spec.get("supports_vision", role in {ModelRole.VISION, ModelRole.OCR})
+                    ),
+                    supports_tools=bool(
+                        raw_spec.get("supports_tools", role not in {ModelRole.VISION, ModelRole.OCR, ModelRole.EMBEDDER})
+                    ),
                     vram_gb=float(raw_spec.get("vram_gb", 0.0)),
-                    is_heavy=bool(raw_spec.get("is_heavy", role not in {ModelRole.FAST, ModelRole.EMBEDDER})),
+                    is_heavy=bool(
+                        raw_spec.get("is_heavy", role not in {ModelRole.FAST, ModelRole.EMBEDDER, ModelRole.OCR})
+                    ),
+                    dimensions=int(raw_spec["dimensions"]) if raw_spec.get("dimensions") is not None else None,
+                    think=bool(raw_spec["think"]) if raw_spec.get("think") is not None else None,
                 )
             else:
                 for key in (
@@ -543,6 +666,7 @@ def _apply_yaml_overrides(config: WorkbenchConfig, data: dict[str, Any]) -> None
                     "dimensions",
                     "quant",
                     "tool_call_parser",
+                    "think",
                 ):
                     if key in raw_spec and raw_spec[key] is not None:
                         setattr(existing, key, raw_spec[key])
@@ -561,7 +685,7 @@ def load_config(
     """Load and validate a ``WorkbenchConfig`` from built-ins, optional YAML, and env vars.
 
     Environment overrides:
-    - ``HARDWARE_PROFILE`` selects one of ``metal-24gb``, ``cuda-24gb``, ``cuda-48gb``, ``cuda-80gb``.
+    - ``HARDWARE_PROFILE`` selects one of ``metal-24gb``, ``cuda-8gb``, ``cuda-24gb``, ``cuda-48gb``, ``cuda-80gb``.
     - ``LOCALCODEX_LOG_LEVEL`` overrides logging verbosity.
     """
     profiles = _builtin_profiles()

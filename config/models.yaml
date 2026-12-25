@@ -1,7 +1,7 @@
 # Declarative Top-Level Model & Hardware Profile Registry
 # Zero external URLs or cloud endpoints permitted.
 
-version: "1.0"
+version: "1.1"
 
 hardware_detection:
   auto_detect_order:
@@ -13,6 +13,7 @@ hardware_detection:
 
 profiles:
   metal-24gb: config/profiles/metal-24gb.yaml
+  cuda-8gb: config/profiles/cuda-8gb.yaml
   cuda-24gb: config/profiles/cuda-24gb.yaml
   cuda-48gb: config/profiles/cuda-48gb.yaml
   cuda-80gb: config/profiles/cuda-80gb.yaml
@@ -21,5 +22,7 @@ roles:
   - planner
   - coder
   - vision
+  - ocr
   - fast
   - embedder
+  - heavy

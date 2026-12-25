@@ -11,8 +11,10 @@ class ModelRole(str, Enum):
     PLANNER = "planner"
     CODER = "coder"
     VISION = "vision"
+    OCR = "ocr"
     FAST = "fast"
     EMBEDDER = "embedder"
+    HEAVY = "heavy"
 
 
 class HardwareBackend(str, Enum):
