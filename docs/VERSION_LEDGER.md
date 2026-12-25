@@ -28,3 +28,4 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `c0dc849` | 2026-12-25 | `feat/stage-6-optimizer-lb` | `0.6.0` | docs(stage-6): add progress.5 log and Stage 6 optimizer/LB plan |
 | `a658855` | 2026-12-25 | `feat/stage-6-optimizer-lb` | `1.0.0` | feat(balancer): add sticky APC routing, failover, and priority queue to lc-router |
 | `34e791c` | 2026-12-25 | `feat/stage-6-optimizer-lb` | `1.0.0` | chore(deploy): add air-gapped compose profiles and local backup script |
+| `dae3d4f` | 2026-12-25 | `feature/ui-overhaul` | `2.1.0` | feat(ui): archival instrument paper editorial overhaul (v2.1.0) |
