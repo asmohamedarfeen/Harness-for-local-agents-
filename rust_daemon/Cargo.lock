@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "lc-agent"
+version = "0.3.0"
+dependencies = [
+ "lc-audit",
+ "lc-core",
+ "lc-policy",
+]
+
+[[package]]
 name = "lc-audit"
 version = "0.1.0"
 dependencies = [
@@ -19,6 +28,26 @@ name = "lc-policy"
 version = "0.1.0"
 dependencies = [
  "lc-core",
+]
+
+[[package]]
+name = "lc-router"
+version = "0.3.0"
+dependencies = [
+ "lc-core",
+ "lc-sovereignty",
+]
+
+[[package]]
+name = "lc-server"
+version = "0.3.0"
+dependencies = [
+ "lc-agent",
+ "lc-audit",
+ "lc-core",
+ "lc-policy",
+ "lc-router",
+ "lc-sovereignty",
 ]
 
 [[package]]

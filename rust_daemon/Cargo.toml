@@ -5,4 +5,7 @@ members = [
     "crates/lc-sovereignty",
     "crates/lc-audit",
     "crates/lc-policy",
+    "crates/lc-router",
+    "crates/lc-agent",
+    "crates/lc-server",
 ]
