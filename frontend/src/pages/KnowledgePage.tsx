@@ -38,10 +38,16 @@ function getExt(name: string): string {
 
 function extTone(ext: string): string {
   switch (ext) {
-    case "MD":
-      return "border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]";
+    case "PDF":
+      return "border-[#fecaca] bg-[#fef2f2] text-[#991b1b]";
+    case "XLSX":
+    case "XLSM":
+    case "XLS":
     case "CSV":
       return "border-[#bbf7d0] bg-[#f0fdf4] text-[#166534]";
+    case "DOCX":
+    case "MD":
+      return "border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]";
     case "JSON":
       return "border-[#fde68a] bg-[#fffbeb] text-[#92400e]";
     case "LOG":
@@ -49,6 +55,21 @@ function extTone(ext: string): string {
     default:
       return "border-[#e4e4e7] bg-[#f4f4f5] text-[#52525b]";
   }
+}
+
+const BINARY_DOC_RE = /\.(pdf|xlsx|xlsm|xls|docx)$/i;
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const idx = dataUrl.indexOf(",");
+      resolve(idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl);
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 function highlightMatches(text: string, query: string): ReactNode {
@@ -120,14 +141,27 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     let count = 0;
     try {
       for (const file of list) {
-        const text = await file.text();
-        if (!text.trim()) continue;
-        await runWorker(session.token, {
-          worker: "rag",
-          action: "index_doc",
-          args: { text: text.slice(0, 200_000), document_id: file.name, filename: file.name, page_no: 1, max_chars: 900, embed: true },
-        });
-        count++;
+        if (file.size > 10 * 1024 * 1024) {
+          throw new Error(`"${file.name}" exceeds the 10 MB local limit.`);
+        }
+        if (BINARY_DOC_RE.test(file.name)) {
+          const content_b64 = await readFileAsBase64(file);
+          await runWorker(session.token, {
+            worker: "rag",
+            action: "index_file",
+            args: { document_id: file.name, filename: file.name, content_b64, page_no: 1, max_chars: 900, embed: true },
+          });
+          count++;
+        } else {
+          const text = await file.text();
+          if (!text.trim()) continue;
+          await runWorker(session.token, {
+            worker: "rag",
+            action: "index_doc",
+            args: { text: text.slice(0, 200_000), document_id: file.name, filename: file.name, page_no: 1, max_chars: 900, embed: true },
+          });
+          count++;
+        }
       }
       setResults(null);
       await refreshDocs();
@@ -244,7 +278,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
           ref={fileRef}
           type="file"
           multiple
-          accept=".md,.txt,.csv,.log,.json"
+          accept=".pdf,.xlsx,.xlsm,.docx,.md,.txt,.csv,.log,.json"
           aria-label="Upload knowledge documents"
           className="hidden"
           onChange={(e) => { if (e.target.files?.length) { void ingestFiles(e.target.files); e.target.value = ""; } }}
@@ -255,7 +289,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
           </div>
           <span className="font-medium text-[#09090b]">{indexing ? "Chunking & embedding locally..." : "Drop or select files"}</span>
           <div className="hidden items-center gap-1 sm:flex">
-            {["MD", "TXT", "CSV", "LOG", "JSON"].map((ext) => (
+            {["PDF", "XLSX", "DOCX", "MD", "TXT", "CSV", "LOG", "JSON"].map((ext) => (
               <span key={ext} className="font-mono-data rounded border border-[#e4e4e7] bg-[#f4f4f5] px-1.5 py-0.25 text-[10px] text-[#71717a]">
                 .{ext.toLowerCase()}
               </span>

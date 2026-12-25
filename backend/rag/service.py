@@ -279,6 +279,35 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
         )
         return {**meta, "chunks": chunks}
 
+    if action == "index_file":
+        import base64
+
+        from backend.rag.extractors import extract_text_from_bytes
+
+        doc_id = str(args.get("document_id") or args["filename"])
+        filename = str(args.get("filename") or doc_id)
+        raw_b64 = str(args["content_b64"])
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        data = base64.b64decode(raw_b64)
+        raw_text, extract_meta = extract_text_from_bytes(filename, data)
+        chunks = chunk_document(
+            text=raw_text[:200_000],
+            document_id=doc_id,
+            page_no=int(args.get("page_no", 1)),
+            max_chars=int(args.get("max_chars", 900)),
+        )
+        embed_flag = bool(args.get("embed", True))
+        meta = upsert_document(
+            doc_id,
+            filename,
+            raw_text[:200_000],
+            chunks,
+            embed=embed_flag,
+            db_path=args.get("db_path"),
+        )
+        return {**meta, **extract_meta, "extracted_chars": len(raw_text), "chunks": chunks}
+
     if action == "list_docs":
         docs = list_documents(db_path=args.get("db_path"))
         return {"documents": docs, "count": len(docs)}
