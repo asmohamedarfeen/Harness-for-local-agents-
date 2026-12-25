@@ -107,8 +107,16 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const numW = Math.max(256, Number(imgWidth) || 4096);
   const numH = Math.max(256, Number(imgHeight) || 2896);
   const numTile = Math.max(128, Number(tileSize) || 1024);
-  const numOverlap = Math.max(0, Math.min(0.6, Number(overlap) || 0));
-  const confValue = Math.max(0, Math.min(1, Number.isFinite(Number(routeConf)) ? Number(routeConf) : 0.72));
+  const parsedOverlap = Number(overlap);
+  const numOverlap = Math.max(
+    0,
+    Math.min(0.6, overlap.trim() !== "" && Number.isFinite(parsedOverlap) ? parsedOverlap : 0.15),
+  );
+  const parsedConf = Number(routeConf);
+  const confValue = Math.max(
+    0,
+    Math.min(1, routeConf.trim() !== "" && Number.isFinite(parsedConf) ? parsedConf : 0.72),
+  );
 
   const previewTiles = useMemo(() => computePreviewTiles(numW, numH, numTile, numOverlap), [numW, numH, numTile, numOverlap]);
   const tiles: TileRect[] = useMemo(() => {

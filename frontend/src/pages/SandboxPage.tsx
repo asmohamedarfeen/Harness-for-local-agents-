@@ -850,6 +850,10 @@ export function SandboxPage({ session }: SandboxPageProps) {
       : [sandboxPayload.stdout, sandboxPayload.stderr].filter(Boolean).join("\n")
     : "";
 
+  const isPolicyBlock =
+    typeof sandboxPayload?.stderr === "string" &&
+    sandboxPayload.stderr.includes("Script rejected by safety policy");
+
   const sandboxOk =
     sandboxPayload?.ok === true ||
     sandboxPayload?.safe === true ||
@@ -864,7 +868,9 @@ export function SandboxPage({ session }: SandboxPageProps) {
           : { label: "BLOCKED", cls: "border-[#f59e0b]/40 bg-[#f59e0b]/15 text-[#fcd34d]" }
         : sandboxPayload.ok
           ? { label: "PASS", cls: "border-[#22c55e]/40 bg-[#22c55e]/15 text-[#86efac]" }
-          : { label: "ERR", cls: "border-[#ef4444]/40 bg-[#ef4444]/15 text-[#fca5a5]" }
+          : isPolicyBlock
+            ? { label: "BLOCKED", cls: "border-[#f59e0b]/40 bg-[#f59e0b]/15 text-[#fcd34d]" }
+            : { label: "ERR", cls: "border-[#ef4444]/40 bg-[#ef4444]/15 text-[#fca5a5]" }
     : null;
 
   const activeLineOffset =
@@ -1230,13 +1236,29 @@ export function SandboxPage({ session }: SandboxPageProps) {
                     )}
 
                     {sandboxPayload.stderr && (
-                      <pre className="whitespace-pre-wrap rounded-lg border border-[#ef4444]/35 bg-[#ef4444]/10 p-2.5 text-[11.5px] leading-relaxed text-[#fca5a5]">
-                        {sandboxPayload.stderr}
-                      </pre>
+                      <div className="space-y-1">
+                        <div
+                          className={`text-[10px] font-semibold tracking-[0.06em] ${
+                            isPolicyBlock ? "text-[#fcd34d]" : "text-[#fca5a5]"
+                          }`}
+                        >
+                          {isPolicyBlock ? "SAFETY GUARD (EXPECTED PROTECTION)" : "STDERR"}
+                        </div>
+                        <pre
+                          className={`whitespace-pre-wrap rounded-lg border p-2.5 text-[11.5px] leading-relaxed ${
+                            isPolicyBlock
+                              ? "border-[#f59e0b]/40 bg-[#f59e0b]/10 text-[#fcd34d]"
+                              : "border-[#ef4444]/35 bg-[#ef4444]/10 text-[#fca5a5]"
+                          }`}
+                        >
+                          {sandboxPayload.stderr}
+                        </pre>
+                      </div>
                     )}
 
                     {Array.isArray(sandboxPayload.violations) &&
-                      sandboxPayload.violations.length > 0 && (
+                      sandboxPayload.violations.length > 0 &&
+                      !isPolicyBlock && (
                         <div className="space-y-1.5">
                           <div className="text-[10px] font-semibold tracking-[0.06em] text-[#fcd34d]">
                             SAFETY VIOLATIONS ({sandboxPayload.violations.length})

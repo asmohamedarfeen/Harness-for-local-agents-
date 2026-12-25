@@ -248,6 +248,8 @@ export function AuditPage({ session }: AuditPageProps) {
                 Invalid
               </span>
             )
+          ) : error ? (
+            <Badge tone="yellow" dot>Restricted</Badge>
           ) : (
             <Badge tone="neutral" dot>Loading</Badge>
           )}
