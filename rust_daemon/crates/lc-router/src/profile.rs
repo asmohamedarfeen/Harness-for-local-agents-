@@ -8,7 +8,14 @@ use lc_core::LcError;
 use lc_sovereignty::{validate_local_url, DEFAULT_ALLOWED_HOSTS};
 
 /// Known hardware profile identifiers supported by LocalCodex.
-const KNOWN_PROFILE_IDS: &[&str] = &["metal-24gb", "cuda-24gb", "cuda-48gb", "cuda-80gb"];
+const KNOWN_PROFILE_IDS: &[&str] = &[
+    "metal-24gb",
+    "cuda-24gb",
+    "cuda-48gb",
+    "cuda-80gb",
+    "win-cuda-ollama",
+    "win-cpu-ollama",
+];
 
 /// Logical model role routed by the hardware-aware scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,12 +119,39 @@ impl HardwareProfile {
     }
 }
 
-/// Detects the active hardware profile identifier.
+/// Returns whether a CUDA-capable GPU is available.
 ///
-/// Uses `HARDWARE_PROFILE` when it matches one of the known profile IDs; otherwise
-/// selects `"metal-24gb"` on Apple Silicon macOS and defaults to `"metal-24gb"`.
-pub fn detect_profile_id() -> &'static str {
-    if let Ok(val) = env::var("HARDWARE_PROFILE") {
+/// Respects `LOCALCODEX_HAS_CUDA` (`"1"`/`"true"` or `"0"`/`"false"`) first,
+/// otherwise checks whether `nvidia-smi` exists on `PATH`.
+fn detect_cuda_available() -> bool {
+    if let Ok(val) = env::var("LOCALCODEX_HAS_CUDA") {
+        let trimmed = val.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    let bin_name = if cfg!(windows) {
+        "nvidia-smi.exe"
+    } else {
+        "nvidia-smi"
+    };
+    env::split_paths(&path_var).any(|dir| dir.join(bin_name).is_file())
+}
+
+/// Deterministic hardware profile selection helper for testing and runtime routing.
+pub fn detect_profile_id_for(
+    env_override: Option<&str>,
+    os: &str,
+    arch: &str,
+    has_cuda: bool,
+) -> &'static str {
+    if let Some(val) = env_override {
         let trimmed = val.trim();
         for &known in KNOWN_PROFILE_IDS {
             if trimmed == known {
@@ -125,11 +159,34 @@ pub fn detect_profile_id() -> &'static str {
             }
         }
     }
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if os == "macos" && arch == "aarch64" {
         "metal-24gb"
+    } else if os == "windows" {
+        if has_cuda {
+            "win-cuda-ollama"
+        } else {
+            "win-cpu-ollama"
+        }
+    } else if has_cuda {
+        "cuda-24gb"
     } else {
         "metal-24gb"
     }
+}
+
+/// Detects the active hardware profile identifier.
+///
+/// Uses `HARDWARE_PROFILE` when it matches one of the known profile IDs; otherwise
+/// selects `"metal-24gb"` on Apple Silicon macOS, `"win-cuda-ollama"`/`"win-cpu-ollama"`
+/// on Windows, `"cuda-24gb"` when CUDA is detected elsewhere, and defaults to `"metal-24gb"`.
+pub fn detect_profile_id() -> &'static str {
+    let env_override = env::var("HARDWARE_PROFILE").ok();
+    detect_profile_id_for(
+        env_override.as_deref(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        detect_cuda_available(),
+    )
 }
 
 #[derive(Default)]
@@ -400,4 +457,69 @@ pub fn load_hardware_profile(path: &Path) -> Result<HardwareProfile, LcError> {
     let content = fs::read_to_string(path)
         .map_err(|e| LcError::Io(format!("failed to read profile '{}': {e}", path.display())))?;
     parse_hardware_profile(&content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_profile_id_for_env_override() {
+        assert_eq!(
+            detect_profile_id_for(Some("  cuda-80gb  "), "windows", "x86_64", false),
+            "cuda-80gb"
+        );
+        assert_eq!(
+            detect_profile_id_for(Some("win-cuda-ollama"), "macos", "aarch64", false),
+            "win-cuda-ollama"
+        );
+        assert_eq!(
+            detect_profile_id_for(Some("win-cpu-ollama"), "linux", "x86_64", true),
+            "win-cpu-ollama"
+        );
+    }
+
+    #[test]
+    fn test_detect_profile_id_for_macos_aarch64() {
+        assert_eq!(
+            detect_profile_id_for(None, "macos", "aarch64", false),
+            "metal-24gb"
+        );
+        assert_eq!(
+            detect_profile_id_for(None, "macos", "aarch64", true),
+            "metal-24gb"
+        );
+    }
+
+    #[test]
+    fn test_detect_profile_id_for_windows() {
+        assert_eq!(
+            detect_profile_id_for(None, "windows", "x86_64", true),
+            "win-cuda-ollama"
+        );
+        assert_eq!(
+            detect_profile_id_for(None, "windows", "x86_64", false),
+            "win-cpu-ollama"
+        );
+    }
+
+    #[test]
+    fn test_detect_profile_id_for_unknown_env_fallback() {
+        assert_eq!(
+            detect_profile_id_for(Some("unknown-profile"), "windows", "x86_64", true),
+            "win-cuda-ollama"
+        );
+        assert_eq!(
+            detect_profile_id_for(Some("unknown-profile"), "windows", "x86_64", false),
+            "win-cpu-ollama"
+        );
+        assert_eq!(
+            detect_profile_id_for(Some("unknown-profile"), "linux", "x86_64", true),
+            "cuda-24gb"
+        );
+        assert_eq!(
+            detect_profile_id_for(Some("unknown-profile"), "linux", "x86_64", false),
+            "metal-24gb"
+        );
+    }
 }

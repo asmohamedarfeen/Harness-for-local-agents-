@@ -1,0 +1,51 @@
+# Hardware Profile: Windows Workstation / Laptop with NVIDIA CUDA + Native Ollama
+# Matches ARCHITECTURE.md Section 7 schema.
+
+profile_id: win-cuda-ollama
+
+hardware:
+  backend: cuda
+  swap_policy: single_active_heavy
+  max_concurrency: 1
+  memory_gb: 16
+  prefix_caching: true
+
+models:
+  planner:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen3:14b-q4_K_M
+    context_limit: 24576
+    tool_grammar: gbnf
+    supports_tools: true
+    vram_gb: 10.5
+  coder:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen2.5-coder:14b-q4_K_M
+    context_limit: 24576
+    tool_grammar: gbnf
+    supports_tools: true
+    vram_gb: 10.0
+  vision:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen2.5vl:7b-q4_K_M
+    context_limit: 16384
+    supports_vision: true
+    supports_tools: false
+    vram_gb: 6.5
+  fast:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen2.5:3b-instruct-q4_K_M
+    context_limit: 16384
+    tool_grammar: gbnf
+    supports_tools: true
+    vram_gb: 2.5
+  embedder:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: nomic-embed-text
+    dimensions: 768
+    vram_gb: 0.4

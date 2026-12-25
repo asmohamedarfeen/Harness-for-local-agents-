@@ -4,6 +4,20 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-25
+
+### Added
+- **Windows & macOS Hardware Profiles:** Added `config/profiles/win-cuda-ollama.yaml` (Windows 11 native NVIDIA CUDA via Ollama) and `config/profiles/win-cpu-ollama.yaml` (Windows 11 CPU fallback via Ollama).
+- **Cross-Platform Launch & Backup Scripts:** Added `deploy/compose/compose.win-ollama.yml`, `deploy/scripts/backup_local.ps1` (ZIP + SHA-256 manifest), `deploy/scripts/start_local.ps1` (Windows native launcher with `-DryRun` and CUDA/CPU auto-detection), and `deploy/scripts/start_local.sh` (macOS Apple Silicon Metal launcher with `--dry-run` and Ollama KV/flash-attention tuning).
+- **Python Backend Auto-Detection:** Added `win-cuda-ollama` and `win-cpu-ollama` built-in profiles and `detect_default_profile()` in `backend/core/config.py`, plus `testing/backend/unit/test_win_mac_profiles.py`.
+- **Plan:** Added `docs/plans/2026-12-25-win-mac-optimization.md`.
+
+### Changed
+- **Rust Router OS Detection (`lc-router`):** Added `win-cuda-ollama` and `win-cpu-ollama` to `KNOWN_PROFILE_IDS` and implemented OS/CUDA-aware `detect_profile_id_for()` and `detect_cuda_available()`. Updated `test_detect_profile_id_returns_known` in `lc-router::tests`.
+
+### Security
+- **Cross-Platform Policy Hardening (`lc-policy`):** Blocked Windows destructive shell patterns (`Remove-Item -Recurse -Force C:\`, `Format-Volume`, `del /s /q C:\`, `rd /s /q C:\`, `rmdir /s /q C:\`), Windows egress commands (`iwr`, `irm`, `Invoke-WebRequest`, `Invoke-RestMethod`, `bitsadmin`, `certutil`, plus `.exe` and backslash-path variants), Windows/macOS sensitive system paths (`C:\Windows`, `C:\Program Files`, `C:\ProgramData`, `/System`, `/Library/Keychains`), and user credential directories (`/.ssh`, `/.aws`, `/.gnupg`).
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

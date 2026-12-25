@@ -1,0 +1,51 @@
+# Hardware Profile: Windows CPU-Only Laptop + Native Ollama
+# Matches ARCHITECTURE.md Section 7 schema.
+
+profile_id: win-cpu-ollama
+
+hardware:
+  backend: cpu
+  swap_policy: single_active_heavy
+  max_concurrency: 1
+  memory_gb: 16
+  prefix_caching: false
+
+models:
+  planner:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen2.5:7b-instruct-q4_K_M
+    context_limit: 8192
+    tool_grammar: gbnf
+    supports_tools: true
+    vram_gb: 0.0
+  coder:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen2.5-coder:7b-instruct-q4_K_M
+    context_limit: 8192
+    tool_grammar: gbnf
+    supports_tools: true
+    vram_gb: 0.0
+  vision:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen2.5vl:3b-q4_K_M
+    context_limit: 8192
+    supports_vision: true
+    supports_tools: false
+    vram_gb: 0.0
+  fast:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: qwen2.5:3b-instruct-q4_K_M
+    context_limit: 8192
+    tool_grammar: gbnf
+    supports_tools: true
+    vram_gb: 0.0
+  embedder:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: nomic-embed-text
+    dimensions: 768
+    vram_gb: 0.0

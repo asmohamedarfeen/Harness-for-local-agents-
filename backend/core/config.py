@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import platform
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -166,6 +169,136 @@ def _builtin_profiles() -> dict[str, WorkbenchConfig]:
                     supports_vision=True,
                     supports_tools=False,
                     vram_gb=6.5,
+                    is_heavy=True,
+                ),
+                ModelRole.FAST: ModelSpec(
+                    role=ModelRole.FAST,
+                    provider="ollama",
+                    model_id="qwen2.5:3b-instruct-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=16384,
+                    tool_grammar="gbnf",
+                    vram_gb=2.5,
+                    is_heavy=False,
+                ),
+                ModelRole.EMBEDDER: ModelSpec(
+                    role=ModelRole.EMBEDDER,
+                    provider="ollama",
+                    model_id="nomic-embed-text",
+                    base_url=ollama_url,
+                    context_limit=8192,
+                    supports_tools=False,
+                    vram_gb=0.4,
+                    is_heavy=False,
+                    dimensions=768,
+                ),
+            },
+        ),
+        "win-cuda-ollama": WorkbenchConfig(
+            hardware=HardwareConfig(
+                profile="win-cuda-ollama",
+                backend=HardwareBackend.CUDA,
+                swap_policy=SwapPolicy.SINGLE_ACTIVE_HEAVY,
+                max_concurrency=1,
+                prefix_caching=True,
+                memory_budget_gb=16.0,
+            ),
+            models={
+                ModelRole.PLANNER: ModelSpec(
+                    role=ModelRole.PLANNER,
+                    provider="ollama",
+                    model_id="qwen3:14b-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=24576,
+                    tool_grammar="gbnf",
+                    vram_gb=10.5,
+                    is_heavy=True,
+                ),
+                ModelRole.CODER: ModelSpec(
+                    role=ModelRole.CODER,
+                    provider="ollama",
+                    model_id="qwen2.5-coder:14b-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=24576,
+                    tool_grammar="gbnf",
+                    vram_gb=10.0,
+                    is_heavy=True,
+                ),
+                ModelRole.VISION: ModelSpec(
+                    role=ModelRole.VISION,
+                    provider="ollama",
+                    model_id="qwen2.5vl:7b-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=16384,
+                    tool_grammar="gbnf",
+                    supports_vision=True,
+                    supports_tools=False,
+                    vram_gb=6.5,
+                    is_heavy=True,
+                ),
+                ModelRole.FAST: ModelSpec(
+                    role=ModelRole.FAST,
+                    provider="ollama",
+                    model_id="qwen2.5:3b-instruct-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=16384,
+                    tool_grammar="gbnf",
+                    vram_gb=2.5,
+                    is_heavy=False,
+                ),
+                ModelRole.EMBEDDER: ModelSpec(
+                    role=ModelRole.EMBEDDER,
+                    provider="ollama",
+                    model_id="nomic-embed-text",
+                    base_url=ollama_url,
+                    context_limit=8192,
+                    supports_tools=False,
+                    vram_gb=0.4,
+                    is_heavy=False,
+                    dimensions=768,
+                ),
+            },
+        ),
+        "win-cpu-ollama": WorkbenchConfig(
+            hardware=HardwareConfig(
+                profile="win-cpu-ollama",
+                backend=HardwareBackend.CPU,
+                swap_policy=SwapPolicy.SINGLE_ACTIVE_HEAVY,
+                max_concurrency=1,
+                prefix_caching=False,
+                memory_budget_gb=16.0,
+            ),
+            models={
+                ModelRole.PLANNER: ModelSpec(
+                    role=ModelRole.PLANNER,
+                    provider="ollama",
+                    model_id="qwen2.5:7b-instruct-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=16384,
+                    tool_grammar="gbnf",
+                    vram_gb=5.0,
+                    is_heavy=True,
+                ),
+                ModelRole.CODER: ModelSpec(
+                    role=ModelRole.CODER,
+                    provider="ollama",
+                    model_id="qwen2.5-coder:7b-instruct-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=16384,
+                    tool_grammar="gbnf",
+                    vram_gb=5.0,
+                    is_heavy=True,
+                ),
+                ModelRole.VISION: ModelSpec(
+                    role=ModelRole.VISION,
+                    provider="ollama",
+                    model_id="qwen2.5vl:3b-q4_K_M",
+                    base_url=ollama_url,
+                    context_limit=8192,
+                    tool_grammar="gbnf",
+                    supports_vision=True,
+                    supports_tools=False,
+                    vram_gb=3.2,
                     is_heavy=True,
                 ),
                 ModelRole.FAST: ModelSpec(
@@ -407,6 +540,40 @@ def _builtin_profiles() -> dict[str, WorkbenchConfig]:
     }
 
 
+def detect_default_profile(
+    *,
+    platform_name: str | None = None,
+    machine: str | None = None,
+    has_cuda: bool | None = None,
+) -> str:
+    """Detect the default built-in hardware profile for the current OS and GPU."""
+    plat = (sys.platform if platform_name is None else platform_name).lower()
+    mach = (platform.machine() if machine is None else machine).lower()
+
+    if has_cuda is None:
+        env_cuda = os.getenv("LOCALCODEX_HAS_CUDA")
+        if env_cuda is not None:
+            normalized = env_cuda.strip().lower()
+            if normalized in {"1", "true"}:
+                cuda = True
+            elif normalized in {"0", "false"}:
+                cuda = False
+            else:
+                cuda = shutil.which("nvidia-smi") is not None
+        else:
+            cuda = shutil.which("nvidia-smi") is not None
+    else:
+        cuda = has_cuda
+
+    if plat == "darwin" and mach in {"arm64", "aarch64"}:
+        return "metal-24gb"
+    if plat.startswith("win"):
+        return "win-cuda-ollama" if cuda else "win-cpu-ollama"
+    if cuda:
+        return "cuda-24gb"
+    return _DEFAULT_PROFILE
+
+
 def available_profiles() -> tuple[str, ...]:
     """Return the names of all built-in hardware profiles."""
     return tuple(_builtin_profiles().keys())
@@ -561,11 +728,13 @@ def load_config(
     """Load and validate a ``WorkbenchConfig`` from built-ins, optional YAML, and env vars.
 
     Environment overrides:
-    - ``HARDWARE_PROFILE`` selects one of ``metal-24gb``, ``cuda-24gb``, ``cuda-48gb``, ``cuda-80gb``.
+    - ``HARDWARE_PROFILE`` selects one of ``metal-24gb``, ``win-cuda-ollama``, ``win-cpu-ollama``, ``cuda-24gb``, ``cuda-48gb``, ``cuda-80gb``.
     - ``LOCALCODEX_LOG_LEVEL`` overrides logging verbosity.
     """
     profiles = _builtin_profiles()
-    selected = (profile or os.getenv("HARDWARE_PROFILE") or _DEFAULT_PROFILE).strip().lower()
+    selected = (
+        profile or os.getenv("HARDWARE_PROFILE") or detect_default_profile()
+    ).strip().lower()
     if selected not in profiles:
         raise ConfigurationError(
             f"Unknown hardware profile '{selected}'. Available: {', '.join(profiles.keys())}",

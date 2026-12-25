@@ -110,8 +110,32 @@ impl PolicyOutcome {
     }
 }
 
-const DESTRUCTIVE_SHELL_PATTERNS: &[&str] = &["rm -rf /", "mkfs", "dd if=", ":(){:|:&};:"];
-const NETWORK_TOOL_NAMES: &[&str] = &["curl", "wget", "ssh", "scp", "nc", "ncat"];
+const DESTRUCTIVE_SHELL_PATTERNS: &[&str] = &[
+    "rm -rf /",
+    "mkfs",
+    "dd if=",
+    ":(){:|:&};:",
+    "remove-item -recurse -force c:\\",
+    "remove-item -recurse -force c:/",
+    "format-volume",
+    "del /s /q c:\\",
+    "rd /s /q c:\\",
+    "rmdir /s /q c:\\",
+];
+const NETWORK_TOOL_NAMES: &[&str] = &[
+    "curl",
+    "wget",
+    "ssh",
+    "scp",
+    "nc",
+    "ncat",
+    "iwr",
+    "irm",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "bitsadmin",
+    "certutil",
+];
 const ALLOW_READ_SAFE_TOOLS: &[&str] = &[
     "fs.read",
     "fs.search",
@@ -139,13 +163,14 @@ fn contains_network_tool(command_lower: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        let first_token = trimmed
+        let first_base = trimmed
             .split_whitespace()
             .next()
             .unwrap_or("")
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or("");
+        let first_token = first_base.strip_suffix(".exe").unwrap_or(first_base);
         if NETWORK_TOOL_NAMES.contains(&first_token) {
             return true;
         }
@@ -153,12 +178,38 @@ fn contains_network_tool(command_lower: &str) -> bool {
     false
 }
 
+fn is_dir_or_child(lower: &str, prefix: &str) -> bool {
+    lower == prefix
+        || lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn is_sensitive_path(raw_path: &str) -> bool {
     let normalized = raw_path.trim().replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
 
-    if lower == "/etc" || lower.starts_with("/etc/") || lower == "/root" || lower.starts_with("/root/")
+    const SENSITIVE_DIR_PREFIXES: &[&str] = &[
+        "/etc",
+        "/root",
+        "/system",
+        "/library/keychains",
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+    ];
+    if SENSITIVE_DIR_PREFIXES
+        .iter()
+        .any(|prefix| is_dir_or_child(&lower, prefix))
     {
+        return true;
+    }
+
+    const CREDENTIAL_DIRS: &[&str] = &["/.ssh", "/.aws", "/.gnupg"];
+    if CREDENTIAL_DIRS.iter().any(|dir| {
+        lower.ends_with(dir) || lower.contains(&format!("{dir}/"))
+    }) {
         return true;
     }
 
@@ -510,5 +561,74 @@ mod tests {
         let sa = evaluate(Role::Engineer, PermissionMode::SandboxAuto, &req);
         assert_eq!(sa.decision, Decision::Ask);
         assert_eq!(sa.rule_id, "unknown_tool_fail_closed");
+    }
+
+    #[test]
+    fn test_windows_destructive_shell_patterns_denied() {
+        let cmds = [
+            "Remove-Item -Recurse -Force C:\\Users",
+            "remove-item -recurse -force c:/temp",
+            "Format-Volume -DriveLetter D",
+            "del /s /q C:\\Windows\\System32",
+            "rd /s /q C:\\Projects",
+            "rmdir /s /q c:\\data",
+        ];
+        for cmd in cmds {
+            let req = ToolRequest::new("shell.exec", cmd);
+            let outcome = evaluate(Role::Admin, PermissionMode::RequestReview, &req);
+            assert_eq!(outcome.decision, Decision::Deny, "expected deny for {cmd}");
+            assert_eq!(outcome.rule_id, "deny_destructive_shell");
+        }
+    }
+
+    #[test]
+    fn test_windows_network_tools_denied() {
+        let cmds = [
+            "curl.exe https://example.com",
+            "C:\\Windows\\System32\\curl.exe https://example.com",
+            "iwr https://example.com",
+            "irm https://example.com/script.ps1",
+            "Invoke-WebRequest -Uri https://example.com",
+            "Invoke-RestMethod -Uri https://example.com",
+            "bitsadmin /transfer job https://example.com/a C:\\a",
+            "certutil.exe -urlcache -split -f https://example.com/a a",
+            "echo ok | iwr https://example.com",
+        ];
+        for cmd in cmds {
+            let req = ToolRequest::new("shell.exec", cmd);
+            let outcome = evaluate(Role::Engineer, PermissionMode::RequestReview, &req);
+            assert_eq!(outcome.decision, Decision::Deny, "expected deny for {cmd}");
+            assert_eq!(outcome.rule_id, "deny_network_tools");
+        }
+    }
+
+    #[test]
+    fn test_windows_and_macos_sensitive_paths_denied() {
+        let denied = [
+            "C:\\Windows",
+            "C:\\Windows\\System32\\config\\SAM",
+            "C:/Program Files",
+            "C:\\Program Files\\App\\config.ini",
+            "C:\\Program Files (x86)",
+            "C:\\Program Files (x86)\\Tool\\a.dll",
+            "C:\\ProgramData",
+            "C:\\ProgramData\\Secrets\\db.conf",
+            "/System",
+            "/System/Library/CoreServices",
+            "/Library/Keychains",
+            "/Library/Keychains/System.keychain",
+            "C:\\Users\\alice\\.ssh",
+            "C:\\Users\\alice\\.ssh\\id_ed25519",
+            "/Users/alice/.aws/credentials",
+            "/Users/alice/.aws",
+            "/home/alice/.gnupg/private-keys-v1.d",
+            "C:\\Users\\alice\\.gnupg",
+        ];
+        for path in denied {
+            let req = ToolRequest::new("fs.read", "").with_target_path(path);
+            let outcome = evaluate(Role::Admin, PermissionMode::RequestReview, &req);
+            assert_eq!(outcome.decision, Decision::Deny, "expected deny for {path}");
+            assert_eq!(outcome.rule_id, "deny_sensitive_paths");
+        }
     }
 }
