@@ -145,15 +145,22 @@ export function getNetworkStatus(): Promise<NetworkStatus> {
 
 export function createTask(
   token: string,
-  payload: { prompt: string; has_image_or_pdf?: boolean; mode?: TaskMode },
+  payload: {
+    prompt: string;
+    has_image_or_pdf?: boolean;
+    mode?: TaskMode;
+    images?: string[];
+  },
 ): Promise<TaskResponse> {
+  const images = payload.images ?? [];
   return request<TaskResponse>("/api/tasks", {
     method: "POST",
     token,
     body: {
       prompt: payload.prompt,
-      has_image_or_pdf: Boolean(payload.has_image_or_pdf),
+      has_image_or_pdf: Boolean(payload.has_image_or_pdf) || images.length > 0,
       mode: payload.mode || "request_review",
+      images,
     },
   });
 }

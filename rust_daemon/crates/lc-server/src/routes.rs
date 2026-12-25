@@ -12,8 +12,8 @@ use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, ModelRole, TaskHints};
 
 use crate::auth::{
-    extract_json_bool, extract_json_string, extract_json_u64, issue_jwt, role_from_str,
-    role_to_str, verify_jwt, JwtClaims,
+    extract_json_bool, extract_json_string, extract_json_string_array, extract_json_u64,
+    issue_jwt, role_from_str, role_to_str, verify_jwt, JwtClaims,
 };
 use crate::AppState;
 
@@ -217,8 +217,8 @@ pub fn parse_http_request(stream: &mut impl Read) -> Result<Option<HttpRequest>,
                 content_length = trimmed_value
                     .parse::<usize>()
                     .map_err(|_| LcError::InvalidInput("invalid Content-Length header".into()))?;
-                if content_length > 1024 * 1024 {
-                    return Err(LcError::InvalidInput("HTTP body exceeds 1 MiB limit".into()));
+                if content_length > 12 * 1024 * 1024 {
+                    return Err(LcError::InvalidInput("HTTP body exceeds 12 MiB limit".into()));
                 }
             }
             headers.push((trimmed_name, trimmed_value));
@@ -385,7 +385,11 @@ fn is_live_llm_enabled() -> bool {
     )
 }
 
-fn call_local_ollama(model_id: &str, prompt: &str) -> Result<(String, u64), String> {
+fn call_local_ollama(
+    model_id: &str,
+    prompt: &str,
+    images: &[String],
+) -> Result<(String, u64), String> {
     use std::net::TcpStream;
     use std::time::Duration;
 
@@ -400,8 +404,19 @@ fn call_local_ollama(model_id: &str, prompt: &str) -> Result<(String, u64), Stri
         return Err(format!("Blocked non-loopback Ollama host: {host}"));
     }
 
+    let images_field = if images.is_empty() {
+        String::new()
+    } else {
+        let joined = images
+            .iter()
+            .map(|b64| format!("\"{}\"", escape_json(b64)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(",\"images\":[{joined}]")
+    };
+
     let payload = format!(
-        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false,\"options\":{{\"num_predict\":8192,\"num_ctx\":16384,\"temperature\":0.25}}}}",
+        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false{images_field},\"options\":{{\"num_predict\":8192,\"num_ctx\":16384,\"temperature\":0.25}}}}",
         escape_json(model_id),
         escape_json(prompt)
     );
@@ -485,7 +500,9 @@ fn handle_create_task(
         Some(p) if !p.trim().is_empty() => p,
         _ => return HttpResponse::error_json(400, "missing or empty 'prompt'"),
     };
-    let has_image_or_pdf = extract_json_bool(&req.body, "has_image_or_pdf").unwrap_or(false);
+    let images = extract_json_string_array(&req.body, "images");
+    let has_image_or_pdf =
+        extract_json_bool(&req.body, "has_image_or_pdf").unwrap_or(false) || !images.is_empty();
     let mode = extract_json_string(&req.body, "mode").unwrap_or_else(|| "request_review".into());
 
     let hints = TaskHints {
@@ -537,7 +554,7 @@ fn handle_create_task(
 
     if is_live_llm_enabled() {
         state.egress.record_local_allowed();
-        match call_local_ollama(&plan.model_id, &prompt) {
+        match call_local_ollama(&plan.model_id, &prompt, &images) {
             Ok((text, tokens_out)) => {
                 events.push(format_stream_event(
                     &trace_id,

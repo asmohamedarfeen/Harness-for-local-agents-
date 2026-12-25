@@ -1,6 +1,20 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { Badge, type BadgeTone } from "../components/Badge";
-import { ArrowUpIcon, CheckIcon, CloseIcon, RefreshIcon } from "../components/Icons";
+import {
+  ArrowUpIcon,
+  CheckIcon,
+  CloseIcon,
+  ImageIcon,
+  RefreshIcon,
+} from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import {
   approveTask,
@@ -122,12 +136,49 @@ function formatTime(raw: string | number | undefined): string {
   return Number.isNaN(dt.getTime()) ? String(raw) : dt.toLocaleTimeString();
 }
 
+interface AttachedImage {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  dataUrl: string;
+  base64: string;
+}
+
+function fileToAttachedImage(file: File): Promise<AttachedImage> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const comma = dataUrl.indexOf(",");
+      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      resolve({
+        id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || "pasted-image.png",
+        sizeBytes: file.size,
+        dataUrl,
+        base64,
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps) {
   const isReviewer = session.role === "reviewer";
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<TaskMode>("request_review");
   const [hasAttachment, setHasAttachment] = useState(false);
+  const [images, setImages] = useState<AttachedImage[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [lastDurationSec, setLastDurationSec] = useState<number | null>(null);
@@ -144,7 +195,10 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
     return () => window.clearInterval(id);
   }, [busy]);
 
-  const runSteps = getRunSteps(activePromptSnapshot || prompt, hasAttachment);
+  const runSteps = getRunSteps(
+    activePromptSnapshot || prompt,
+    hasAttachment || images.length > 0,
+  );
   const activeStepIndex = busy
     ? runSteps.reduce(
         (acc, step, idx) => (elapsedSec >= step.afterSec ? idx : acc),
@@ -160,8 +214,69 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
   const [workerBusy, setWorkerBusy] = useState<string | null>(null);
   const [workerResult, setWorkerResult] = useState<WorkerResponse | null>(null);
 
+  async function addImageFiles(files: FileList | File[]) {
+    const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    if (list.length === 0) return;
+    setError("");
+    const oversized = list.find((f) => f.size > 8 * 1024 * 1024);
+    if (oversized) {
+      setError(`Image "${oversized.name}" exceeds the 8 MB local limit.`);
+      return;
+    }
+    try {
+      const converted = await Promise.all(list.map(fileToAttachedImage));
+      setImages((prev) => [...prev, ...converted].slice(0, 4));
+      setHasAttachment(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to attach image.");
+    }
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    if (isReviewer || busy) return;
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgFiles = items
+      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter((f): f is File => f !== null);
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      void addImageFiles(imgFiles);
+    }
+  }
+
+  function handleDragOver(e: DragEvent<HTMLFormElement>) {
+    if (isReviewer || busy) return;
+    e.preventDefault();
+    if (!isDragging) setIsDragging(true);
+  }
+
+  function handleDragLeave(e: DragEvent<HTMLFormElement>) {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDragging(false);
+  }
+
+  function handleDrop(e: DragEvent<HTMLFormElement>) {
+    if (isReviewer || busy) return;
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer?.files?.length) {
+      void addImageFiles(e.dataTransfer.files);
+    }
+  }
+
+  function removeImage(id: string) {
+    setImages((prev) => {
+      const next = prev.filter((img) => img.id !== id);
+      if (next.length === 0) setHasAttachment(false);
+      return next;
+    });
+  }
+
   async function submitTask() {
-    const cleanPrompt = prompt.trim();
+    const cleanPrompt =
+      prompt.trim() ||
+      (images.length > 0 ? "Analyze the attached image carefully." : "");
     if (!cleanPrompt || isReviewer || busy) return;
 
     setError("");
@@ -172,11 +287,14 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
     try {
       const task = await createTask(session.token, {
         prompt: cleanPrompt,
-        has_image_or_pdf: hasAttachment,
+        has_image_or_pdf: hasAttachment || images.length > 0,
         mode,
+        images: images.map((img) => img.base64),
       });
       setActiveTask(task);
       setPrompt("");
+      setImages([]);
+      setHasAttachment(false);
       const evts = await getTaskEvents(session.token, task.task_id);
       setEvents(evts);
       setLastDurationSec((performance.now() - t0) / 1000);
@@ -281,21 +399,81 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
         </div>
       )}
 
-      {/* Minimalist Task Composer */}
+      {/* Minimalist Task Composer — supports Paste & Drag-and-Drop images */}
       <form
         onSubmit={handleFormSubmit}
-        className="surface-card animate-enter stagger-1 overflow-hidden"
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={`surface-card animate-enter stagger-1 relative overflow-hidden ${
+          isDragging ? "border-dashed border-[#1f6c9f] bg-[#e1f3fe]/20" : ""
+        }`}
       >
+        {isDragging && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-[#fbfbfa]/90 text-[14px] font-medium text-[#1f6c9f]">
+            Drop image to attach for vision model
+          </div>
+        )}
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          aria-label="Upload image"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files?.length) {
+              void addImageFiles(e.target.files);
+              e.target.value = "";
+            }
+          }}
+        />
+
+        {images.length > 0 && (
+          <div className="flex flex-wrap gap-2.5 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-3">
+            {images.map((img) => (
+              <div
+                key={img.id}
+                className="flex items-center gap-2.5 rounded-lg border border-[#eaeaea] bg-white p-1.5 pr-2.5"
+              >
+                <img
+                  src={img.dataUrl}
+                  alt={img.name}
+                  className="h-10 w-10 rounded object-cover"
+                />
+                <div className="min-w-0">
+                  <div className="max-w-[140px] truncate text-[12px] font-medium text-[#111111]">
+                    {img.name}
+                  </div>
+                  <div className="font-mono-data text-[10px] text-[#9b9a97]">
+                    {formatBytes(img.sizeBytes)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => removeImage(img.id)}
+                  aria-label={`Remove ${img.name}`}
+                  className="btn-press ml-1 rounded p-1 text-[#787774] hover:bg-[#fdebeb] hover:text-[#9f2f2d]"
+                >
+                  <CloseIcon className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         <textarea
           rows={4}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
+          onPaste={handlePaste}
           onKeyDown={handleKeyDown}
           disabled={isReviewer || busy}
           placeholder={
             isReviewer
               ? "Read-only reviewer session"
-              : "Describe a planning, coding, vision, or document task..."
+              : "Describe a task, or paste / drag & drop an image for vision..."
           }
           className="w-full resize-none bg-transparent px-5 pt-5 pb-3 text-[15px] leading-relaxed text-[#111111] placeholder-[#9b9a97] outline-none disabled:cursor-not-allowed disabled:opacity-60"
         />
@@ -320,15 +498,20 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
 
             <button
               type="button"
-              disabled={isReviewer}
-              onClick={() => setHasAttachment((v) => !v)}
-              className={`btn-press ml-1 rounded-md border px-2.5 py-1 text-[12px] ${
-                hasAttachment
+              disabled={isReviewer || busy}
+              onClick={() => fileInputRef.current?.click()}
+              className={`btn-press ml-1 inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] ${
+                images.length > 0 || hasAttachment
                   ? "border-[#cbe6f9] bg-[#e1f3fe] text-[#1f6c9f]"
                   : "border-[#eaeaea] bg-white text-[#787774] hover:text-[#111111]"
               }`}
             >
-              {hasAttachment ? "Vision / PDF: On" : "Vision / PDF"}
+              <ImageIcon className="h-3.5 w-3.5" />
+              <span>
+                {images.length > 0
+                  ? `${images.length} image${images.length > 1 ? "s" : ""}`
+                  : "Attach image"}
+              </span>
             </button>
           </div>
 
@@ -339,7 +522,7 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
             </span>
             <button
               type="submit"
-              disabled={isReviewer || busy || !prompt.trim()}
+              disabled={isReviewer || busy || (!prompt.trim() && images.length === 0)}
               aria-label="Run task"
               className="btn-press btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-[12px] font-medium"
             >

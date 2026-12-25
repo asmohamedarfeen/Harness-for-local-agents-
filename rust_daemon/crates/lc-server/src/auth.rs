@@ -301,6 +301,58 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Extracts a string array field value for `key` from a JSON object without external crates.
+pub fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let rest = match find_json_field_value(json, key) {
+        Some(r) => r,
+        None => return Vec::new(),
+    };
+    let mut chars = rest.chars().peekable();
+    if chars.next() != Some('[') {
+        return Vec::new();
+    }
+
+    let mut items = Vec::new();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_whitespace() || *c == ',') {
+            chars.next();
+        }
+        match chars.peek() {
+            Some(']') | None => break,
+            Some('"') => {
+                chars.next();
+                let mut val = String::new();
+                let mut escaped = false;
+                while let Some(ch) = chars.next() {
+                    if escaped {
+                        match ch {
+                            '"' => val.push('"'),
+                            '\\' => val.push('\\'),
+                            '/' => val.push('/'),
+                            'n' => val.push('\n'),
+                            'r' => val.push('\r'),
+                            't' => val.push('\t'),
+                            other => val.push(other),
+                        }
+                        escaped = false;
+                        continue;
+                    }
+                    match ch {
+                        '\\' => escaped = true,
+                        '"' => break,
+                        other => val.push(other),
+                    }
+                }
+                if !val.is_empty() {
+                    items.push(val);
+                }
+            }
+            _ => break,
+        }
+    }
+    items
+}
+
 /// Extracts a boolean field value for `key` from a JSON object without external crates.
 pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     let rest = find_json_field_value(json, key)?;

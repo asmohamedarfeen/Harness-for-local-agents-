@@ -115,3 +115,13 @@ export function DownloadIcon({ className = "w-3.5 h-3.5" }: IconProps) {
     </svg>
   );
 }
+
+export function ImageIcon({ className = "w-3.5 h-3.5" }: IconProps) {
+  return (
+    <svg {...baseProps} className={className}>
+      <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+      <circle cx="8.5" cy="9.5" r="1.5" />
+      <path d="M21 15.5l-5-5-9 9" />
+    </svg>
+  );
+}
