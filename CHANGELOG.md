@@ -4,6 +4,17 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-25
+
+### Added
+- **Phase 2 â€” Stage 1 (`P2.1`): Real Token Streaming, Multi-Turn Chat & Artifact Downloads:**
+  - `POST /api/chat/stream` in `lc-server` streaming real NDJSON tokens from local Ollama `/api/chat` (`stream: true`) as SSE `data: {...}` frames (`model_selected`, `model_loading`, `token_delta`, `file_written`, `egress_snapshot`, `task_completed`).
+  - In-memory multi-turn conversation history keyed by `conversation_id` (`AppState.conversations`).
+  - Concurrent thread-per-connection handling in `serve_listener` + `POST /api/tasks/{id}/cancel` to stop active generation cleanly.
+  - `GET /api/artifacts` (SHA-256 inventory) and `GET /api/artifacts/download?path=<rel>` with strict canonical path-traversal blocking (`403`) and `X-Content-SHA256` header.
+  - React `WorkbenchPage.tsx` upgraded with multi-turn thread, live streaming Markdown rendering, **Stop** and **New chat** buttons, real backend phase status, and **Generated Artifacts** download panel.
+  - Added Rust unit test `test_artifacts_traversal_and_cancel` and plan doc `docs/plans/2026-12-25-phase-2-stage-1.md`.
+
 ## [1.0.1] - 2026-12-25
 
 ### Added

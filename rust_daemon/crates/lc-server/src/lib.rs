@@ -5,9 +5,11 @@
 pub mod auth;
 pub mod routes;
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use lc_audit::AuditChain;
 use lc_core::LcError;
@@ -19,8 +21,16 @@ pub use auth::{
     extract_json_u64, hmac_sha256, issue_jwt, role_from_str, role_to_str, verify_jwt, JwtClaims,
 };
 pub use routes::{
-    format_iso8601_utc, parse_http_request, route_request, HttpRequest, HttpResponse, TaskRecord,
+    format_iso8601_utc, handle_stream_chat, parse_http_request, route_request, HttpRequest,
+    HttpResponse, TaskRecord,
 };
+
+/// Single turn stored in an in-memory multi-turn conversation.
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
 
 /// Shared runtime state held by the sovereign HTTP daemon.
 #[derive(Debug)]
@@ -30,6 +40,8 @@ pub struct AppState {
     pub egress: EgressCounter,
     pub jwt_secret: Vec<u8>,
     pub tasks: Vec<TaskRecord>,
+    pub conversations: HashMap<String, Vec<ChatMessage>>,
+    pub cancelled_tasks: HashSet<String>,
     pub next_task_seq: u64,
 }
 
@@ -42,6 +54,8 @@ impl AppState {
             egress: EgressCounter::new(),
             jwt_secret,
             tasks: Vec::new(),
+            conversations: HashMap::new(),
+            cancelled_tasks: HashSet::new(),
             next_task_seq: 1,
         }
     }
@@ -50,7 +64,7 @@ impl AppState {
 /// Accepts and serves HTTP/1.1 connections on `listener`.
 ///
 /// When `max_connections` is `Some(n)`, stops cleanly after handling `n` connections.
-/// When `None`, runs indefinitely.
+/// When `None`, runs indefinitely (handling streaming requests concurrently so cancel works).
 pub fn serve_listener(
     listener: TcpListener,
     state: Arc<Mutex<AppState>>,
@@ -62,7 +76,40 @@ pub fn serve_listener(
         let mut stream = incoming
             .map_err(|e| LcError::Io(format!("failed accepting connection: {e}")))?;
 
+        if max_connections.is_none() {
+            let state_clone = Arc::clone(&state);
+            thread::spawn(move || {
+                match parse_http_request(&mut stream) {
+                    Ok(Some(req)) if req.method == "POST" && req.path == "/api/chat/stream" => {
+                        handle_stream_chat(&state_clone, &req, &mut stream);
+                    }
+                    Ok(Some(req)) => {
+                        let response = route_request(&state_clone, &req);
+                        let _ = stream.write_all(&response.to_http_bytes());
+                        let _ = stream.flush();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let response = HttpResponse::error_json(400, &e.to_string());
+                        let _ = stream.write_all(&response.to_http_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            continue;
+        }
+
         let response = match parse_http_request(&mut stream) {
+            Ok(Some(req)) if req.method == "POST" && req.path == "/api/chat/stream" => {
+                handle_stream_chat(&state, &req, &mut stream);
+                handled += 1;
+                if let Some(limit) = max_connections {
+                    if handled >= limit {
+                        break;
+                    }
+                }
+                continue;
+            }
             Ok(Some(req)) => route_request(&state, &req),
             Ok(None) => {
                 handled += 1;
@@ -323,12 +370,56 @@ mod tests {
         let rev_req = HttpRequest {
             method: "GET".into(),
             path: "/api/audit/events".into(),
+            query: String::new(),
             headers: vec![("Authorization".into(), format!("Bearer {rev_tok}"))],
             body: String::new(),
         };
         let rev_resp = route_request(&state, &rev_req);
         assert_eq!(rev_resp.status, 200);
         assert!(rev_resp.body.contains("\"valid\":true"));
+    }
+
+    #[test]
+    fn test_artifacts_traversal_and_cancel() {
+        let state = Arc::new(Mutex::new(AppState::new(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+        )));
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let tok = issue_jwt(
+            &JwtClaims {
+                sub: "alice".into(),
+                role: Role::Admin,
+                exp_unix_s: now_s + 3600,
+            },
+            TEST_JWT_SECRET,
+        )
+        .expect("issue jwt");
+
+        // Traversal rejected with 403.
+        let bad = HttpRequest {
+            method: "GET".into(),
+            path: "/api/artifacts/download".into(),
+            query: "path=../../etc/passwd".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {tok}"))],
+            body: String::new(),
+        };
+        assert_eq!(route_request(&state, &bad).status, 403);
+
+        // Cancel records task id.
+        let cancel = HttpRequest {
+            method: "POST".into(),
+            path: "/api/tasks/task-99/cancel".into(),
+            query: String::new(),
+            headers: vec![("Authorization".into(), format!("Bearer {tok}"))],
+            body: String::new(),
+        };
+        let resp = route_request(&state, &cancel);
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.contains("\"cancelled\":true"));
     }
 
     #[test]

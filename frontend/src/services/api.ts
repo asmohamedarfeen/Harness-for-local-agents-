@@ -1,9 +1,11 @@
 import type {
+  ArtifactItem,
   AuditResponse,
   HealthResponse,
   LoginResponse,
   ModelsStatus,
   NetworkStatus,
+  StreamEvent,
   TaskEvent,
   TaskMode,
   TaskResponse,
@@ -221,4 +223,108 @@ export function runWorker(
       args: payload.args,
     },
   });
+}
+
+export function cancelTask(
+  token: string,
+  taskId: string,
+): Promise<{ task_id: string; cancelled: boolean }> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: "POST",
+    token,
+  });
+}
+
+export function listArtifacts(
+  token: string,
+): Promise<{ artifacts: ArtifactItem[] }> {
+  return request("/api/artifacts", { method: "GET", token });
+}
+
+export async function downloadArtifact(
+  token: string,
+  artifactPath: string,
+  filename: string,
+): Promise<void> {
+  const response = await fetch(
+    `${baseUrl}/api/artifacts/download?path=${encodeURIComponent(artifactPath)}`,
+    {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`Download failed (HTTP ${response.status})`);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function streamChat(
+  token: string,
+  payload: {
+    prompt: string;
+    conversation_id: string;
+    images?: string[];
+    has_image_or_pdf?: boolean;
+  },
+  onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const images = payload.images ?? [];
+  const response = await fetch(`${baseUrl}/api/chat/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      prompt: payload.prompt,
+      conversation_id: payload.conversation_id,
+      images,
+      has_image_or_pdf: Boolean(payload.has_image_or_pdf) || images.length > 0,
+    }),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const text = await response.text();
+      if (text) detail = text.slice(0, 200);
+    } catch {
+      // keep status
+    }
+    throw new Error(detail);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const raw = trimmed.slice(5).trim();
+      if (!raw) continue;
+      try {
+        onEvent(JSON.parse(raw) as StreamEvent);
+      } catch {
+        // ignore partial lines
+      }
+    }
+  }
 }

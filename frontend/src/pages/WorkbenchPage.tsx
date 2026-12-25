@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -7,21 +8,28 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Badge, type BadgeTone } from "../components/Badge";
+import { Badge } from "../components/Badge";
 import {
   ArrowUpIcon,
   CheckIcon,
   CloseIcon,
+  DownloadIcon,
   ImageIcon,
   RefreshIcon,
 } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import {
+  cancelTask,
+  downloadArtifact,
+  listArtifacts,
+  streamChat,
+} from "../services/api";
 import type {
   AppView,
+  ArtifactItem,
+  ChatTurn,
   Session,
-  TaskEvent,
   TaskMode,
-  TaskResponse,
 } from "../types/api";
 
 interface WorkbenchPageProps {
@@ -32,13 +40,20 @@ interface WorkbenchPageProps {
   onConsumePrefill?: () => void;
 }
 
+interface AttachedImage {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  dataUrl: string;
+  base64: string;
+  isHeic: boolean;
+}
+
 const MODES: Array<{ value: TaskMode; label: string }> = [
   { value: "request_review", label: "Review Gate" },
   { value: "plan", label: "Plan Only" },
   { value: "sandbox_auto", label: "Sandbox Auto" },
 ];
-
-import { approveTask, createTask, getTaskEvents } from "../services/api";
 
 const WORKSPACE_SHORTCUTS: Array<{
   view: AppView;
@@ -71,72 +86,6 @@ const WORKSPACE_SHORTCUTS: Array<{
     tag: "OLLAMA",
   },
 ];
-
-interface RunStep {
-  id: string;
-  label: string;
-  detail: string;
-  afterSec: number;
-}
-
-function getRunSteps(promptText: string, hasAttachment: boolean): RunStep[] {
-  const lower = promptText.toLowerCase();
-  const isCoding =
-    /\b(website|html|css|code|script|app|build|create|component|api|function|react|python|rust)\b/.test(
-      lower,
-    );
-  return [
-    {
-      id: "route",
-      label: "Routing task",
-      detail: "Selecting local model & verifying zero-egress policy",
-      afterSec: 0,
-    },
-    {
-      id: "load",
-      label: hasAttachment ? "Preparing model & vision" : "Loading local model",
-      detail: "Connecting to Ollama on 127.0.0.1:11434",
-      afterSec: 0.8,
-    },
-    {
-      id: "think",
-      label: "Thinking",
-      detail: "Analyzing prompt context and planning response",
-      afterSec: 2.5,
-    },
-    {
-      id: "generate",
-      label: isCoding ? "Coding & writing output" : "Generating response",
-      detail: isCoding
-        ? "Writing code and saving any HTML artifacts to artifacts/"
-        : "Producing local model reply",
-      afterSec: 6.0,
-    },
-  ];
-}
-function eventTone(eventType: string): BadgeTone {
-  if (eventType === "egress_snapshot" || eventType === "assistant_response") return "green";
-  if (eventType === "file_written") return "green";
-  if (eventType === "model_selected") return "blue";
-  if (eventType.includes("error") || eventType.includes("denied")) return "red";
-  if (eventType.includes("pending") || eventType.includes("approval")) return "yellow";
-  return "neutral";
-}
-
-function formatTime(raw: string | number | undefined): string {
-  if (!raw) return new Date().toLocaleTimeString();
-  const dt = new Date(raw);
-  return Number.isNaN(dt.getTime()) ? String(raw) : dt.toLocaleTimeString();
-}
-
-interface AttachedImage {
-  id: string;
-  name: string;
-  sizeBytes: number;
-  dataUrl: string;
-  base64: string;
-  isHeic: boolean;
-}
 
 function isSupportedImageFile(file: File): boolean {
   if (file.type.startsWith("image/")) return true;
@@ -178,6 +127,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function newConversationId(): string {
+  return `conv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
 export function WorkbenchPage({
   session,
   onRefreshNetwork,
@@ -187,44 +140,37 @@ export function WorkbenchPage({
 }: WorkbenchPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
+  const [conversationId, setConversationId] = useState<string>(() => newConversationId());
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<TaskMode>("request_review");
-  const [hasAttachment, setHasAttachment] = useState(false);
   const [images, setImages] = useState<AttachedImage[]>([]);
   const [isDragging, setIsDragging] = useState(false);
+
   const [busy, setBusy] = useState(false);
+  const [livePhase, setLivePhase] = useState<string>("");
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [lastDurationSec, setLastDurationSec] = useState<number | null>(null);
-  const [activePromptSnapshot, setActivePromptSnapshot] = useState("");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [rawTurns, setRawTurns] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
 
+  const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
+
+  const refreshArtifacts = useCallback(async () => {
+    try {
+      const res = await listArtifacts(session.token);
+      setArtifacts(res.artifacts ?? []);
+    } catch {
+      // ignore if daemon unreachable
+    }
+  }, [session.token]);
+
   useEffect(() => {
-    if (!busy) return;
-    const startedAt = Date.now();
-    setElapsedSec(0);
-    const id = window.setInterval(() => {
-      setElapsedSec((Date.now() - startedAt) / 1000);
-    }, 200);
-    return () => window.clearInterval(id);
-  }, [busy]);
-
-  const runSteps = getRunSteps(
-    activePromptSnapshot || prompt,
-    hasAttachment || images.length > 0,
-  );
-  const activeStepIndex = busy
-    ? runSteps.reduce(
-        (acc, step, idx) => (elapsedSec >= step.afterSec ? idx : acc),
-        0,
-      )
-    : -1;
-  const activeStep = activeStepIndex >= 0 ? runSteps[activeStepIndex] : null;
-
-  const [activeTask, setActiveTask] = useState<TaskResponse | null>(null);
-  const [events, setEvents] = useState<TaskEvent[]>([]);
-  const [responseView, setResponseView] = useState<"preview" | "raw">("preview");
-  const [copiedReply, setCopiedReply] = useState(false);
+    void refreshArtifacts();
+  }, [refreshArtifacts]);
 
   useEffect(() => {
     if (prefillPrompt) {
@@ -232,6 +178,16 @@ export function WorkbenchPage({
       onConsumePrefill?.();
     }
   }, [prefillPrompt, onConsumePrefill]);
+
+  useEffect(() => {
+    if (!busy) return;
+    const startedAt = Date.now();
+    setElapsedSec(0);
+    const id = window.setInterval(() => {
+      setElapsedSec((Date.now() - startedAt) / 1000);
+    }, 150);
+    return () => window.clearInterval(id);
+  }, [busy]);
 
   async function addImageFiles(files: FileList | File[]) {
     const list = Array.from(files).filter(isSupportedImageFile);
@@ -245,7 +201,6 @@ export function WorkbenchPage({
     try {
       const converted = await Promise.all(list.map(fileToAttachedImage));
       setImages((prev) => [...prev, ...converted].slice(0, 4));
-      setHasAttachment(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to attach image.");
     }
@@ -285,11 +240,29 @@ export function WorkbenchPage({
   }
 
   function removeImage(id: string) {
-    setImages((prev) => {
-      const next = prev.filter((img) => img.id !== id);
-      if (next.length === 0) setHasAttachment(false);
-      return next;
-    });
+    setImages((prev) => prev.filter((img) => img.id !== id));
+  }
+
+  async function handleStop() {
+    abortRef.current?.abort();
+    if (activeTaskId) {
+      try {
+        await cancelTask(session.token, activeTaskId);
+      } catch {
+        // ignore cancel race
+      }
+    }
+    setLivePhase("Stopped");
+    setBusy(false);
+  }
+
+  function handleNewChat() {
+    if (busy) void handleStop();
+    setConversationId(newConversationId());
+    setTurns([]);
+    setError("");
+    setActiveTaskId(null);
+    setLivePhase("");
   }
 
   async function submitTask() {
@@ -298,30 +271,101 @@ export function WorkbenchPage({
       (images.length > 0 ? "Analyze the attached image carefully." : "");
     if (!cleanPrompt || isReviewer || busy) return;
 
+    const attached = [...images];
+    const userTurn: ChatTurn = {
+      id: `u-${Date.now()}`,
+      role: "user",
+      content: cleanPrompt,
+      images: attached.map((img) => img.name),
+    };
+    const assistantId = `a-${Date.now() + 1}`;
+    const assistantTurn: ChatTurn = {
+      id: assistantId,
+      role: "assistant",
+      content: "",
+      streaming: true,
+    };
+
     setError("");
-    setActivePromptSnapshot(cleanPrompt);
-    setLastDurationSec(null);
+    setPrompt("");
+    setImages([]);
+    setTurns((prev) => [...prev, userTurn, assistantTurn]);
     setBusy(true);
+    setLivePhase("Routing task...");
+
+    const controller = new AbortController();
+    abortRef.current = controller;
     const t0 = performance.now();
+    let streamedText = "";
+    let selectedModel = "";
+
     try {
-      const task = await createTask(session.token, {
-        prompt: cleanPrompt,
-        has_image_or_pdf: hasAttachment || images.length > 0,
-        mode,
-        images: images.map((img) => img.base64),
-      });
-      setActiveTask(task);
-      setPrompt("");
-      setImages([]);
-      setHasAttachment(false);
-      const evts = await getTaskEvents(session.token, task.task_id);
-      setEvents(evts);
-      setLastDurationSec((performance.now() - t0) / 1000);
-      onRefreshNetwork();
+      await streamChat(
+        session.token,
+        {
+          prompt: cleanPrompt,
+          conversation_id: conversationId,
+          images: attached.map((img) => img.base64),
+          has_image_or_pdf: attached.length > 0,
+        },
+        (evt) => {
+          if (evt.task_id) setActiveTaskId(evt.task_id);
+          const payload = evt.payload ?? {};
+          const evtName = evt.event || evt.event_type || "";
+
+          if (evtName === "model_selected") {
+            selectedModel = String(payload.model || "");
+            setLivePhase(`Model selected: ${selectedModel}`);
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === assistantId ? { ...t, model: selectedModel } : t,
+              ),
+            );
+          } else if (evtName === "model_loading") {
+            setLivePhase(`Loading ${String(payload.model || selectedModel)}...`);
+          } else if (evtName === "token_delta") {
+            const delta = String(payload.delta || "");
+            streamedText += delta;
+            setLivePhase(`Streaming from ${selectedModel || "local model"}...`);
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === assistantId ? { ...t, content: streamedText } : t,
+              ),
+            );
+          } else if (evtName === "file_written") {
+            setLivePhase(`Saved ${String(payload.path || "artifact")}`);
+            void refreshArtifacts();
+          } else if (evtName === "model_error") {
+            setError(String(payload.error || "Local model error"));
+          } else if (evtName === "task_completed") {
+            const dur = (performance.now() - t0) / 1000;
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === assistantId
+                  ? { ...t, streaming: false, durationSec: dur }
+                  : t,
+              ),
+            );
+            void refreshArtifacts();
+            onRefreshNetwork();
+          }
+        },
+        controller.signal,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create task.");
+      if ((err as { name?: string }).name !== "AbortError") {
+        setError(err instanceof Error ? err.message : "Streaming request failed.");
+      }
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.id === assistantId ? { ...t, streaming: false } : t,
+        ),
+      );
     } finally {
       setBusy(false);
+      setLivePhase("");
+      setActiveTaskId(null);
+      abortRef.current = null;
     }
   }
 
@@ -337,56 +381,42 @@ export function WorkbenchPage({
     }
   }
 
-  async function handleApproval(approved: boolean) {
-    if (!activeTask || busy) return;
-    setError("");
-    setBusy(true);
+  async function handleDownload(item: ArtifactItem) {
     try {
-      const updated = await approveTask(session.token, activeTask.task_id, approved);
-      setActiveTask((prev) => ({ ...(prev ?? {}), ...updated }));
-      const evts = await getTaskEvents(session.token, activeTask.task_id);
-      setEvents(evts);
-      onRefreshNetwork();
+      await downloadArtifact(session.token, item.path, item.name);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Approval action failed.");
-    } finally {
-      setBusy(false);
+      setError(err instanceof Error ? err.message : "Download failed.");
     }
   }
-
-  async function handleRefreshEvents() {
-    if (!activeTask) return;
-    try {
-      const evts = await getTaskEvents(session.token, activeTask.task_id);
-      setEvents(evts);
-      onRefreshNetwork();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to refresh events.");
-    }
-  }
-
-  const awaitingApproval =
-    Boolean(activeTask?.pending_approval) ||
-    activeTask?.state === "pending_approval" ||
-    activeTask?.status === "pending_approval";
 
   return (
-    <div className="space-y-10">
+    <div className="space-y-8">
       {/* Editorial Header */}
-      <header className="animate-enter space-y-2">
-        <h1 className="font-editorial text-[34px] text-[#111111]">
-          What would you like to run?
-        </h1>
-        <p className="text-[14px] text-[#787774]">
-          Tasks route locally through your configured Ollama models with zero
-          external egress.
-        </p>
+      <header className="animate-enter flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-2">
+          <h1 className="font-editorial text-[34px] text-[#111111]">
+            What would you like to run?
+          </h1>
+          <p className="text-[14px] text-[#787774]">
+            Live streaming, multi-turn memory, vision/HEIC, and zero external
+            egress.
+          </p>
+        </div>
+        {turns.length > 0 && (
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="btn-press btn-secondary px-3 py-1.5 text-[12px] font-medium"
+          >
+            New chat
+          </button>
+        )}
       </header>
 
       {isReviewer && (
-        <div className="animate-enter stagger-1 rounded-lg border border-[#efe2ba] bg-[#fbf3db] px-4 py-3 text-[13px] text-[#956400]">
+        <div className="rounded-lg border border-[#efe2ba] bg-[#fbf3db] px-4 py-3 text-[13px] text-[#956400]">
           Signed in as <strong className="font-medium">Reviewer</strong> —
-          read-only access is active. You can inspect audit logs and model status.
+          read-only access is active.
         </div>
       )}
 
@@ -399,7 +429,128 @@ export function WorkbenchPage({
         </div>
       )}
 
-      {/* Minimalist Task Composer — supports Paste & Drag-and-Drop images */}
+      {/* Multi-turn Conversation Thread */}
+      {turns.length > 0 && (
+        <section className="space-y-4">
+          {turns.map((turn) => {
+            if (turn.role === "user") {
+              return (
+                <div
+                  key={turn.id}
+                  className="ml-auto max-w-[85%] rounded-xl border border-[#eaeaea] bg-[#f4f3ef] px-4 py-3 text-[14px] text-[#111111]"
+                >
+                  {turn.images && turn.images.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap gap-1.5">
+                      {turn.images.map((name) => (
+                        <Badge key={name} tone="blue">
+                          {name}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                  <div className="whitespace-pre-wrap">{turn.content}</div>
+                </div>
+              );
+            }
+
+            const showRaw = Boolean(rawTurns[turn.id]);
+            return (
+              <article key={turn.id} className="surface-card overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-2.5">
+                  <div className="flex items-center gap-2">
+                    {turn.streaming && (
+                      <span className="animate-soft-pulse h-2 w-2 rounded-full bg-[#1f6c9f]" />
+                    )}
+                    <Badge tone={turn.streaming ? "blue" : "green"}>
+                      {turn.streaming
+                        ? livePhase || "Working..."
+                        : `Response · ${turn.model || "local"}`}
+                    </Badge>
+                    {turn.streaming ? (
+                      <span className="font-mono-data text-[11px] text-[#787774]">
+                        {elapsedSec.toFixed(1)}s
+                      </span>
+                    ) : turn.durationSec !== undefined ? (
+                      <span className="font-mono-data text-[11px] text-[#9b9a97]">
+                        {turn.durationSec.toFixed(1)}s
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <div className="inline-flex rounded-md border border-[#eaeaea] bg-white p-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRawTurns((p) => ({ ...p, [turn.id]: false }))
+                        }
+                        className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
+                          !showRaw
+                            ? "bg-[#111111] text-white"
+                            : "text-[#787774] hover:text-[#111111]"
+                        }`}
+                      >
+                        Preview
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRawTurns((p) => ({ ...p, [turn.id]: true }))
+                        }
+                        className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
+                          showRaw
+                            ? "bg-[#111111] text-white"
+                            : "text-[#787774] hover:text-[#111111]"
+                        }`}
+                      >
+                        Raw
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!turn.content}
+                      onClick={() => {
+                        void navigator.clipboard
+                          .writeText(turn.content)
+                          .then(() => {
+                            setCopiedId(turn.id);
+                            window.setTimeout(() => setCopiedId(null), 1500);
+                          });
+                      }}
+                      className="btn-press btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium"
+                    >
+                      {copiedId === turn.id ? (
+                        <>
+                          <CheckIcon className="h-3 w-3 text-[#346538]" />
+                          <span className="text-[#346538]">Copied</span>
+                        </>
+                      ) : (
+                        <span>Copy</span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-6">
+                  {!turn.content && turn.streaming ? (
+                    <p className="text-[13px] text-[#9b9a97]">
+                      {livePhase || "Thinking..."}
+                    </p>
+                  ) : showRaw ? (
+                    <pre className="font-mono-data overflow-x-auto whitespace-pre-wrap rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
+                      {turn.content}
+                    </pre>
+                  ) : (
+                    <MarkdownRenderer content={turn.content} />
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      )}
+
+      {/* Composer */}
       <form
         onSubmit={handleFormSubmit}
         onDragOver={handleDragOver}
@@ -438,7 +589,7 @@ export function WorkbenchPage({
                 className="flex items-center gap-2.5 rounded-lg border border-[#eaeaea] bg-white p-1.5 pr-2.5"
               >
                 {img.isHeic ? (
-                  <div className="flex h-10 w-10 items-center justify-center rounded border border-[#eaeaea] bg-[#f4f3ef] font-mono-data text-[10px] font-semibold text-[#55544f]">
+                  <div className="font-mono-data flex h-10 w-10 items-center justify-center rounded border border-[#eaeaea] bg-[#f4f3ef] text-[10px] font-semibold text-[#55544f]">
                     HEIC
                   </div>
                 ) : (
@@ -471,7 +622,7 @@ export function WorkbenchPage({
         )}
 
         <textarea
-          rows={4}
+          rows={turns.length > 0 ? 3 : 4}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           onPaste={handlePaste}
@@ -480,7 +631,9 @@ export function WorkbenchPage({
           placeholder={
             isReviewer
               ? "Read-only reviewer session"
-              : "Describe a task, or paste / drag & drop an image for vision..."
+              : turns.length > 0
+                ? "Ask a follow-up..."
+                : "Describe a task, or paste / drag & drop an image for vision..."
           }
           className="w-full resize-none bg-transparent px-5 pt-5 pb-3 text-[15px] leading-relaxed text-[#111111] placeholder-[#9b9a97] outline-none disabled:cursor-not-allowed disabled:opacity-60"
         />
@@ -508,7 +661,7 @@ export function WorkbenchPage({
               disabled={isReviewer || busy}
               onClick={() => fileInputRef.current?.click()}
               className={`btn-press ml-1 inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] ${
-                images.length > 0 || hasAttachment
+                images.length > 0
                   ? "border-[#cbe6f9] bg-[#e1f3fe] text-[#1f6c9f]"
                   : "border-[#eaeaea] bg-white text-[#787774] hover:text-[#111111]"
               }`}
@@ -522,264 +675,91 @@ export function WorkbenchPage({
             </button>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <span className="hidden items-center gap-1 text-[11px] text-[#9b9a97] sm:inline-flex">
-              <kbd className="kbd-key">⌘</kbd>
-              <kbd className="kbd-key">↵</kbd>
-            </span>
-            <button
-              type="submit"
-              disabled={isReviewer || busy || (!prompt.trim() && images.length === 0)}
-              aria-label="Run task"
-              className="btn-press btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-[12px] font-medium"
-            >
-              <span>{busy ? "Running" : "Run"}</span>
-              <ArrowUpIcon className="h-3.5 w-3.5" />
-            </button>
+          <div className="flex items-center gap-2">
+            {busy ? (
+              <button
+                type="button"
+                onClick={() => void handleStop()}
+                className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#f4d4d4] bg-[#fdebeb] px-3 text-[12px] font-medium text-[#9f2f2d]"
+              >
+                <CloseIcon className="h-3.5 w-3.5" />
+                Stop
+              </button>
+            ) : (
+              <>
+                <span className="hidden items-center gap-1 text-[11px] text-[#9b9a97] sm:inline-flex">
+                  <kbd className="kbd-key">⌘</kbd>
+                  <kbd className="kbd-key">↵</kbd>
+                </span>
+                <button
+                  type="submit"
+                  disabled={
+                    isReviewer || (!prompt.trim() && images.length === 0)
+                  }
+                  aria-label="Run task"
+                  className="btn-press btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-[12px] font-medium"
+                >
+                  <span>Run</span>
+                  <ArrowUpIcon className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
           </div>
         </div>
       </form>
 
-      {/* Live Model Working Indicator */}
-      {busy && activeStep && (
-        <section
-          aria-live="polite"
-          className="surface-card animate-enter space-y-4 p-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <span className="animate-soft-pulse h-2 w-2 rounded-full bg-[#1f6c9f]" />
-              <span className="text-[13px] font-medium text-[#111111]">
-                Model is working — {activeStep.label}...
-              </span>
-              <Badge tone="blue">In progress</Badge>
-            </div>
-            <span className="font-mono-data text-[12px] text-[#787774]">
-              {elapsedSec.toFixed(1)}s elapsed
-            </span>
+      {/* Generated Artifacts Download Panel */}
+      {artifacts.length > 0 && (
+        <section className="animate-enter stagger-2 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
+              Generated Artifacts
+            </h2>
+            <button
+              type="button"
+              onClick={() => void refreshArtifacts()}
+              className="btn-press btn-ghost inline-flex items-center gap-1 px-2 py-1 text-[11px]"
+            >
+              <RefreshIcon className="h-3 w-3" />
+              Refresh
+            </button>
           </div>
-
-          <div className="h-1 w-full overflow-hidden rounded-full bg-[#f4f3ef]">
-            <div
-              className="h-full origin-left bg-[#111111] transition-transform duration-300"
-              style={{
-                transform: `scaleX(${Math.min(
-                  0.96,
-                  (activeStepIndex + 1) / runSteps.length,
-                )})`,
-                transitionTimingFunction: "cubic-bezier(0.23, 1, 0.32, 1)",
-              }}
-            />
-          </div>
-
-          <ol className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-            {runSteps.map((step, idx) => {
-              const done = idx < activeStepIndex;
-              const current = idx === activeStepIndex;
-              return (
-                <li
-                  key={step.id}
-                  className={`rounded-md border px-3 py-2.5 ${
-                    current
-                      ? "border-[#cbe6f9] bg-[#e1f3fe]/45"
-                      : done
-                        ? "border-[#dce7da] bg-[#edf3ec]/50"
-                        : "border-[#eaeaea] bg-[#fbfbfa]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span
-                      className={`text-[12px] font-medium ${
-                        current || done ? "text-[#111111]" : "text-[#9b9a97]"
-                      }`}
-                    >
-                      {step.label}
-                    </span>
-                    {done && (
-                      <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[#346538]" />
-                    )}
-                    {current && (
-                      <span className="animate-soft-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[#1f6c9f]" />
-                    )}
-                  </div>
-                  <p className="mt-0.5 text-[11px] leading-snug text-[#787774]">
-                    {step.detail}
-                  </p>
-                </li>
-              );
-            })}
-          </ol>
-        </section>
-      )}
-
-      {/* Active Task & Approval Gate */}
-      {activeTask && !busy && (
-        <section className="animate-enter space-y-4">
-          <div className="surface-card flex flex-wrap items-center justify-between gap-4 p-5">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono-data text-[12px] font-medium text-[#111111]">
-                  {activeTask.task_id}
-                </span>
-                <Badge tone={awaitingApproval ? "yellow" : "blue"}>
-                  {String(activeTask.state || activeTask.status || "active")}
-                </Badge>
-                {activeTask.model_id && (
-                  <Badge tone="neutral">{String(activeTask.model_id)}</Badge>
-                )}
-                {lastDurationSec !== null && (
-                  <Badge tone="green">Done in {lastDurationSec.toFixed(1)}s</Badge>
-                )}
-              </div>
-              <p className="text-[12px] text-[#787774]">
-                Role routed: <span className="font-mono-data text-[#2f3437]">{String(activeTask.role || "auto")}</span>
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2">
-              {awaitingApproval && !isReviewer && (
-                <>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleApproval(false)}
-                    className="btn-press inline-flex items-center gap-1.5 rounded-md border border-[#f4d4d4] bg-[#fdebeb] px-3 py-1.5 text-[12px] font-medium text-[#9f2f2d]"
-                  >
-                    <CloseIcon className="h-3.5 w-3.5" />
-                    Reject
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleApproval(true)}
-                    className="btn-press inline-flex items-center gap-1.5 rounded-md border border-[#dce7da] bg-[#edf3ec] px-3 py-1.5 text-[12px] font-medium text-[#346538]"
-                  >
-                    <CheckIcon className="h-3.5 w-3.5" />
-                    Approve
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => void handleRefreshEvents()}
-                className="btn-press btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px]"
+          <div className="surface-card divide-y divide-[#eaeaea] overflow-hidden">
+            {artifacts.map((item) => (
+              <div
+                key={item.path}
+                className="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
               >
-                <RefreshIcon className="h-3.5 w-3.5" />
-                Refresh
-              </button>
-            </div>
+                <div className="min-w-0">
+                  <div className="truncate font-mono-data text-[12px] font-medium text-[#111111]">
+                    {item.path}
+                  </div>
+                  <div className="font-mono-data text-[11px] text-[#9b9a97]">
+                    {formatBytes(item.size_bytes)} · sha256{" "}
+                    {item.sha256.slice(0, 12)}...
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleDownload(item)}
+                  className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium"
+                >
+                  <DownloadIcon className="h-3.5 w-3.5" />
+                  Download
+                </button>
+              </div>
+            ))}
           </div>
-
-          {/* Live Assistant Response Card */}
-          {typeof activeTask.response === "string" && activeTask.response.trim() && (
-            <div className="surface-card overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-3">
-                <div className="flex items-center gap-2">
-                  <Badge tone="green">
-                    Response · {String(activeTask.model_id || "local")}
-                  </Badge>
-                  <span className="hidden text-[11px] text-[#9b9a97] sm:inline">
-                    Local loopback inference
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <div className="inline-flex rounded-md border border-[#eaeaea] bg-white p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setResponseView("preview")}
-                      className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
-                        responseView === "preview"
-                          ? "bg-[#111111] text-white"
-                          : "text-[#787774] hover:text-[#111111]"
-                      }`}
-                    >
-                      Preview
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setResponseView("raw")}
-                      className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
-                        responseView === "raw"
-                          ? "bg-[#111111] text-white"
-                          : "text-[#787774] hover:text-[#111111]"
-                      }`}
-                    >
-                      Raw
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard
-                        .writeText(String(activeTask.response))
-                        .then(() => {
-                          setCopiedReply(true);
-                          window.setTimeout(() => setCopiedReply(false), 1500);
-                        });
-                    }}
-                    className="btn-press btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium"
-                  >
-                    {copiedReply ? (
-                      <>
-                        <CheckIcon className="h-3 w-3 text-[#346538]" />
-                        <span className="text-[#346538]">Copied</span>
-                      </>
-                    ) : (
-                      <span>Copy</span>
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div className="p-6">
-                {responseView === "preview" ? (
-                  <MarkdownRenderer content={activeTask.response} />
-                ) : (
-                  <pre className="font-mono-data overflow-x-auto whitespace-pre-wrap rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
-                    {activeTask.response}
-                  </pre>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Event Stream */}
-          {events.length > 0 && (
-            <div className="surface-card divide-y divide-[#eaeaea] overflow-hidden">
-              {events.map((evt, idx) => {
-                const evtType = String(evt.type || evt.event_type || evt.event || "event");
-                return (
-                  <div key={`${evtType}-${idx}`} className="p-4">
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <Badge tone={eventTone(evtType)}>{evtType}</Badge>
-                      <span className="font-mono-data text-[11px] text-[#9b9a97]">
-                        {formatTime(evt.timestamp || evt.ts)}
-                      </span>
-                    </div>
-                    <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-3 text-[11px] leading-relaxed text-[#2f3437]">
-                      {JSON.stringify(
-                        evt.payload !== undefined ? evt.payload : evt,
-                        null,
-                        2,
-                      )}
-                    </pre>
-                  </div>
-                );
-              })}
-            </div>
-          )}
         </section>
       )}
 
-      {/* Workspace Tools — Direct Navigation */}
+      {/* Workspace Spaces */}
       <section className="animate-enter stagger-2 space-y-4">
         <div className="flex items-baseline justify-between">
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
             Workspace Spaces
           </h2>
-          <span className="text-[12px] text-[#9b9a97]">
-            Full local suite
-          </span>
+          <span className="text-[12px] text-[#9b9a97]">Full local suite</span>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">

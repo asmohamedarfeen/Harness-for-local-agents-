@@ -1,6 +1,6 @@
 //! Minimal HTTP/1.1 parser, response builder, SSE formatter, and route dispatcher.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -11,18 +11,21 @@ use lc_core::{escape_json, LcError, TraceContext};
 use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, ModelRole, TaskHints};
 
+use lc_sovereignty::sha256_hex;
+
 use crate::auth::{
     base64_decode_standard, base64_encode_standard, extract_json_bool, extract_json_string,
     extract_json_string_array, extract_json_u64, issue_jwt, role_from_str, role_to_str,
     verify_jwt, JwtClaims,
 };
-use crate::AppState;
+use crate::{AppState, ChatMessage};
 
 /// Parsed HTTP/1.1 request.
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
 }
@@ -57,6 +60,8 @@ pub struct HttpResponse {
     pub reason: &'static str,
     pub content_type: &'static str,
     pub body: String,
+    pub raw_bytes: Option<Vec<u8>>,
+    pub extra_headers: Vec<(String, String)>,
     pub cors_origin: Option<String>,
 }
 
@@ -68,6 +73,33 @@ impl HttpResponse {
             reason: status_reason(status),
             content_type: "application/json",
             body: body.into(),
+            raw_bytes: None,
+            extra_headers: Vec::new(),
+            cors_origin: None,
+        }
+    }
+
+    /// Builds a raw binary download response.
+    pub fn binary(
+        status: u16,
+        content_type: &'static str,
+        bytes: Vec<u8>,
+        filename: &str,
+        sha256: &str,
+    ) -> Self {
+        Self {
+            status,
+            reason: status_reason(status),
+            content_type,
+            body: String::new(),
+            raw_bytes: Some(bytes),
+            extra_headers: vec![
+                (
+                    "Content-Disposition".into(),
+                    format!("attachment; filename=\"{}\"", filename.replace('"', "")),
+                ),
+                ("X-Content-SHA256".into(), sha256.to_string()),
+            ],
             cors_origin: None,
         }
     }
@@ -79,6 +111,8 @@ impl HttpResponse {
             reason: status_reason(204),
             content_type: "text/plain",
             body: String::new(),
+            raw_bytes: None,
+            extra_headers: Vec::new(),
             cors_origin: None,
         }
     }
@@ -90,6 +124,8 @@ impl HttpResponse {
             reason: "OK",
             content_type: "text/event-stream",
             body: body.into(),
+            raw_bytes: None,
+            extra_headers: Vec::new(),
             cors_origin: None,
         }
     }
@@ -109,21 +145,30 @@ impl HttpResponse {
     pub fn to_http_bytes(&self) -> Vec<u8> {
         let cors_headers = match &self.cors_origin {
             Some(origin) => format!(
-                "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"
+                "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Expose-Headers: X-Content-SHA256, Content-Disposition\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"
             ),
             None => String::new(),
         };
+        let mut extra = String::new();
+        for (k, v) in &self.extra_headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let payload = self
+            .raw_bytes
+            .as_deref()
+            .unwrap_or_else(|| self.body.as_bytes());
         let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{}{}\r\n",
             self.status,
             self.reason,
             self.content_type,
-            self.body.len(),
-            cors_headers
+            payload.len(),
+            cors_headers,
+            extra
         );
-        let mut bytes = Vec::with_capacity(header.len() + self.body.len());
+        let mut bytes = Vec::with_capacity(header.len() + payload.len());
         bytes.extend_from_slice(header.as_bytes());
-        bytes.extend_from_slice(self.body.as_bytes());
+        bytes.extend_from_slice(payload);
         bytes
     }
 }
@@ -199,11 +244,10 @@ pub fn parse_http_request(stream: &mut impl Read) -> Result<Option<HttpRequest>,
     let full_target = req_parts
         .next()
         .ok_or_else(|| LcError::InvalidInput("missing HTTP target".into()))?;
-    let path = full_target
+    let (path, query) = full_target
         .split_once('?')
-        .map(|(p, _)| p)
-        .unwrap_or(full_target)
-        .to_string();
+        .map(|(p, q)| (p.to_string(), q.to_string()))
+        .unwrap_or_else(|| (full_target.to_string(), String::new()));
 
     let mut headers = Vec::new();
     let mut content_length: usize = 0;
@@ -247,6 +291,7 @@ pub fn parse_http_request(stream: &mut impl Read) -> Result<Option<HttpRequest>,
     Ok(Some(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     }))
@@ -298,6 +343,8 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         }
         ("POST", "/api/auth/login") => handle_login(&guard, req, now_s),
         ("GET", "/api/models") => HttpResponse::json(200, guard.router.status_json()),
+        ("GET", "/api/artifacts") => handle_list_artifacts(&guard, req, now_s),
+        ("GET", "/api/artifacts/download") => handle_download_artifact(&guard, req, now_s),
         ("POST", "/api/tasks") => handle_create_task(&mut guard, req, now_s, now_ms),
         ("POST", "/api/workers/run") => handle_run_worker(&mut guard, req, now_s, now_ms),
         ("GET", "/api/audit/events") => handle_get_audit_events(&guard, req, now_s),
@@ -314,6 +361,10 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("POST", path) if path.starts_with("/api/tasks/") && path.ends_with("/approve") => {
             let task_id = &path["/api/tasks/".len()..path.len() - "/approve".len()];
             handle_approve_task(&mut guard, req, task_id, now_s, now_ms)
+        }
+        ("POST", path) if path.starts_with("/api/tasks/") && path.ends_with("/cancel") => {
+            let task_id = &path["/api/tasks/".len()..path.len() - "/cancel".len()];
+            handle_cancel_task(&mut guard, req, task_id, now_s)
         }
         ("GET", path) if path.starts_with("/api/tasks/") && path.ends_with("/events") => {
             let task_id = &path["/api/tasks/".len()..path.len() - "/events".len()];
@@ -1121,4 +1172,561 @@ pub fn format_iso8601_utc(unix_s: u64) -> String {
     let year = y + if month <= 2 { 1 } else { 0 };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn artifacts_root_dir() -> PathBuf {
+    if std::path::Path::new("config/profiles").exists() {
+        PathBuf::from("artifacts")
+    } else {
+        PathBuf::from("../artifacts")
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            return Some(url_decode(v));
+        }
+    }
+    None
+}
+
+fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn collect_artifacts(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_artifacts(&path, root, out);
+        } else if path.is_file() {
+            let rel = match path.strip_prefix(root) {
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| rel.clone());
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let sha = sha256_hex(&bytes);
+            out.push(format!(
+                "{{\"path\":\"{}\",\"name\":\"{}\",\"size_bytes\":{},\"sha256\":\"{}\"}}",
+                escape_json(&rel),
+                escape_json(&name),
+                bytes.len(),
+                sha
+            ));
+        }
+    }
+}
+
+fn artifact_content_type(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".docx") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else if lower.ends_with(".xlsx") {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    } else if lower.ends_with(".pptx") {
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    } else if lower.ends_with(".json") || lower.ends_with(".jsonl") {
+        "application/json"
+    } else if lower.ends_with(".md") || lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn handle_list_artifacts(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    let root = artifacts_root_dir();
+    let mut items = Vec::new();
+    if root.exists() {
+        collect_artifacts(&root, &root, &mut items);
+    }
+    items.sort();
+    HttpResponse::json(200, format!("{{\"artifacts\":[{}]}}", items.join(",")))
+}
+
+fn handle_download_artifact(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    let rel_raw = match query_param(&req.query, "path") {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return HttpResponse::error_json(400, "missing 'path' query parameter"),
+    };
+    if rel_raw.contains("..") || rel_raw.starts_with('/') || rel_raw.starts_with('\\') {
+        return HttpResponse::error_json(403, "path traversal rejected");
+    }
+    let root = artifacts_root_dir();
+    let canon_root = match std::fs::canonicalize(&root) {
+        Ok(p) => p,
+        Err(_) => return HttpResponse::error_json(404, "artifacts directory not found"),
+    };
+    let target = root.join(&rel_raw);
+    let canon_target = match std::fs::canonicalize(&target) {
+        Ok(p) => p,
+        Err(_) => return HttpResponse::error_json(404, "artifact not found"),
+    };
+    if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+        return HttpResponse::error_json(403, "artifact path outside allowed root");
+    }
+    let bytes = match std::fs::read(&canon_target) {
+        Ok(b) => b,
+        Err(e) => return HttpResponse::error_json(500, &format!("failed reading artifact: {e}")),
+    };
+    let name = canon_target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "artifact".into());
+    let sha = sha256_hex(&bytes);
+    HttpResponse::binary(200, artifact_content_type(&name), bytes, &name, &sha)
+}
+
+fn handle_cancel_task(
+    state: &mut AppState,
+    req: &HttpRequest,
+    task_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    state.cancelled_tasks.insert(task_id.to_string());
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"task_id\":\"{}\",\"cancelled\":true}}",
+            escape_json(task_id)
+        ),
+    )
+}
+
+fn write_sse_chunk(
+    out: &mut impl Write,
+    trace_id: &str,
+    task_id: &str,
+    timestamp: &str,
+    event_type: &str,
+    payload_json: &str,
+) -> bool {
+    let line = format_stream_event(trace_id, task_id, timestamp, event_type, payload_json);
+    let framed = format!("data: {line}\n\n");
+    out.write_all(framed.as_bytes()).is_ok() && out.flush().is_ok()
+}
+
+/// Streams live tokens from local Ollama `/api/chat` over HTTP SSE (`POST /api/chat/stream`).
+pub fn handle_stream_chat(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    out: &mut impl Write,
+) {
+    let cors_origin = allowed_loopback_origin(req);
+    let now_s = current_unix_s();
+    let now_ms = current_unix_ms();
+
+    let (task_id, trace_id, model_id, role_str, vram_gb, prompt, images, conversation_id, history, claims) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let resp = HttpResponse::error_json(500, "internal state lock error")
+                    .with_cors_origin(cors_origin);
+                let _ = out.write_all(&resp.to_http_bytes());
+                let _ = out.flush();
+                return;
+            }
+        };
+        let claims = match require_auth(&guard, req, now_s) {
+            Ok(c) => c,
+            Err(resp) => {
+                let _ = out.write_all(&resp.with_cors_origin(cors_origin).to_http_bytes());
+                let _ = out.flush();
+                return;
+            }
+        };
+        if claims.role == Role::Reviewer {
+            let resp = HttpResponse::error_json(403, "reviewer role cannot create tasks")
+                .with_cors_origin(cors_origin);
+            let _ = out.write_all(&resp.to_http_bytes());
+            let _ = out.flush();
+            return;
+        }
+        let prompt = match extract_json_string(&req.body, "prompt") {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => {
+                let resp = HttpResponse::error_json(400, "missing or empty 'prompt'")
+                    .with_cors_origin(cors_origin);
+                let _ = out.write_all(&resp.to_http_bytes());
+                let _ = out.flush();
+                return;
+            }
+        };
+        let images = extract_json_string_array(&req.body, "images");
+        let has_image_or_pdf =
+            extract_json_bool(&req.body, "has_image_or_pdf").unwrap_or(false) || !images.is_empty();
+        let conversation_id = extract_json_string(&req.body, "conversation_id")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("conv-{}", guard.next_task_seq));
+
+        let hints = TaskHints {
+            prompt: prompt.clone(),
+            has_image_or_pdf,
+            is_compaction_or_summary: false,
+            is_indexing: false,
+        };
+        let role = classify_role(&hints);
+        let plan = match guard.router.select(role) {
+            Ok(p) => p,
+            Err(e) => {
+                let resp = HttpResponse::error_json(500, &e.to_string())
+                    .with_cors_origin(cors_origin);
+                let _ = out.write_all(&resp.to_http_bytes());
+                let _ = out.flush();
+                return;
+            }
+        };
+        let seq = guard.next_task_seq;
+        guard.next_task_seq += 1;
+        let task_id = format!("task-{seq}");
+        let trace_id = format!("tr-{seq}");
+        let vram_gb = guard
+            .router
+            .profile()
+            .model_for(role)
+            .and_then(|s| s.vram_gb)
+            .unwrap_or(0.0);
+
+        let history = guard
+            .conversations
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let ctx = TraceContext::new(&trace_id, &task_id);
+        let audit_payload = format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"model_role\":\"{}\",\"model_id\":\"{}\",\"conversation_id\":\"{}\",\"stream\":true}}",
+            escape_json(&claims.sub),
+            role_to_str(claims.role),
+            escape_json(role.as_str()),
+            escape_json(&plan.model_id),
+            escape_json(&conversation_id)
+        );
+        guard.audit.append(&ctx, now_ms, "task_created", audit_payload);
+
+        (
+            task_id,
+            trace_id,
+            plan.model_id,
+            role.as_str().to_string(),
+            vram_gb,
+            prompt,
+            images,
+            conversation_id,
+            history,
+            claims,
+        )
+    };
+
+    let _ = claims;
+    let cors_headers = match &cors_origin {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n"
+        ),
+        None => String::new(),
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n{cors_headers}\r\n"
+    );
+    if out.write_all(head.as_bytes()).is_err() || out.flush().is_err() {
+        return;
+    }
+
+    let ts = format_iso8601_utc(now_s);
+    if !write_sse_chunk(
+        out,
+        &trace_id,
+        &task_id,
+        &ts,
+        "model_selected",
+        &format!(
+            "{{\"role\":\"{}\",\"model\":\"{}\",\"vram_gb\":{vram_gb},\"conversation_id\":\"{}\"}}",
+            escape_json(&role_str),
+            escape_json(&model_id),
+            escape_json(&conversation_id)
+        ),
+    ) {
+        return;
+    }
+
+    let mut full_reply = String::new();
+    let mut cancelled = false;
+    let mut tokens_out: u64 = 0;
+
+    if is_live_llm_enabled() {
+        if let Ok(mut guard) = state.lock() {
+            guard.egress.record_local_allowed();
+        }
+        let _ = write_sse_chunk(
+            out,
+            &trace_id,
+            &task_id,
+            &ts,
+            "model_loading",
+            &format!("{{\"model\":\"{}\"}}", escape_json(&model_id)),
+        );
+
+        let mut normalized_images = Vec::with_capacity(images.len());
+        let mut img_err: Option<String> = None;
+        for img in &images {
+            match normalize_image_for_ollama(img) {
+                Ok(n) => normalized_images.push(n),
+                Err(e) => {
+                    img_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = img_err {
+            let _ = write_sse_chunk(
+                out,
+                &trace_id,
+                &task_id,
+                &ts,
+                "model_error",
+                &format!("{{\"error\":\"{}\"}}", escape_json(&e)),
+            );
+        } else {
+            let mut msg_items: Vec<String> = history
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                        escape_json(&m.role),
+                        escape_json(&m.content)
+                    )
+                })
+                .collect();
+            let user_images = if normalized_images.is_empty() {
+                String::new()
+            } else {
+                let joined = normalized_images
+                    .iter()
+                    .map(|b64| format!("\"{}\"", escape_json(b64)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(",\"images\":[{joined}]")
+            };
+            msg_items.push(format!(
+                "{{\"role\":\"user\",\"content\":\"{}\"{user_images}}}",
+                escape_json(&prompt)
+            ));
+
+            let base_url = std::env::var("LC_OLLAMA_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+            let host_port = base_url
+                .strip_prefix("http://")
+                .unwrap_or("127.0.0.1:11434")
+                .split('/')
+                .next()
+                .unwrap_or("127.0.0.1:11434");
+            let host = host_port.split(':').next().unwrap_or("");
+
+            if !matches!(host, "127.0.0.1" | "localhost") {
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "model_error",
+                    "{\"error\":\"Blocked non-loopback Ollama host\"}",
+                );
+            } else {
+                let payload = format!(
+                    "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":true,\"think\":false,\"options\":{{\"num_predict\":8192,\"num_ctx\":16384,\"temperature\":0.25}}}}",
+                    escape_json(&model_id),
+                    msg_items.join(",")
+                );
+                let http_req = format!(
+                    "POST /api/chat HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+
+                match std::net::TcpStream::connect(host_port) {
+                    Ok(mut ollama_stream) => {
+                        let _ = ollama_stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(300)));
+                        let _ = ollama_stream.write_all(http_req.as_bytes());
+                        let _ = ollama_stream.flush();
+
+                        let mut reader = BufReader::new(ollama_stream);
+                        let mut line = String::new();
+                        // Skip HTTP response headers
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) if line == "\r\n" || line == "\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+
+                        // Read NDJSON lines (handles optional HTTP chunked encoding lines too)
+                        loop {
+                            if let Ok(guard) = state.lock() {
+                                if guard.cancelled_tasks.contains(&task_id) {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim();
+                                    if !trimmed.starts_with('{') {
+                                        continue;
+                                    }
+                                    if let Some(delta) = extract_json_string(trimmed, "content") {
+                                        if !delta.is_empty() {
+                                            full_reply.push_str(&delta);
+                                            if !write_sse_chunk(
+                                                out,
+                                                &trace_id,
+                                                &task_id,
+                                                &ts,
+                                                "token_delta",
+                                                &format!(
+                                                    "{{\"delta\":\"{}\"}}",
+                                                    escape_json(&delta)
+                                                ),
+                                            ) {
+                                                cancelled = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(ev) = extract_json_u64(trimmed, "eval_count") {
+                                        tokens_out = ev;
+                                    }
+                                    if extract_json_bool(trimmed, "done") == Some(true) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = write_sse_chunk(
+                            out,
+                            &trace_id,
+                            &task_id,
+                            &ts,
+                            "model_error",
+                            &format!(
+                                "{{\"error\":\"failed connecting to Ollama: {}\"}}",
+                                escape_json(&e.to_string())
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    } else {
+        full_reply = format!("[dry-run model={model_id}] {prompt}");
+        let _ = write_sse_chunk(
+            out,
+            &trace_id,
+            &task_id,
+            &ts,
+            "token_delta",
+            &format!("{{\"delta\":\"{}\"}}", escape_json(&full_reply)),
+        );
+    }
+
+    if let Some(html) = extract_html_document(&full_reply) {
+        if let Ok((saved_path, bytes)) = save_generated_website(&task_id, &html) {
+            let _ = write_sse_chunk(
+                out,
+                &trace_id,
+                &task_id,
+                &ts,
+                "file_written",
+                &format!("{{\"path\":\"{}\",\"bytes\":{bytes}}}", escape_json(&saved_path)),
+            );
+        }
+    }
+
+    if let Ok(mut guard) = state.lock() {
+        guard.cancelled_tasks.remove(&task_id);
+        if !full_reply.is_empty() && !cancelled {
+            let entry = guard.conversations.entry(conversation_id.clone()).or_default();
+            entry.push(ChatMessage {
+                role: "user".into(),
+                content: prompt,
+            });
+            entry.push(ChatMessage {
+                role: "assistant".into(),
+                content: full_reply.clone(),
+            });
+        }
+        let ext = guard.egress.external_calls();
+        let allowed = guard.egress.allowed_local_calls();
+        let blocked = guard.egress.blocked_attempts();
+        let _ = write_sse_chunk(
+            out,
+            &trace_id,
+            &task_id,
+            &ts,
+            "egress_snapshot",
+            &format!(
+                "{{\"external_calls\":{ext},\"allowed_local_calls\":{allowed},\"blocked_attempts\":{blocked}}}"
+            ),
+        );
+    }
+
+    let _ = write_sse_chunk(
+        out,
+        &trace_id,
+        &task_id,
+        &ts,
+        "task_completed",
+        &format!(
+            "{{\"model\":\"{}\",\"tokens_out\":{tokens_out},\"cancelled\":{cancelled},\"conversation_id\":\"{}\"}}",
+            escape_json(&model_id),
+            escape_json(&conversation_id)
+        ),
+    );
 }

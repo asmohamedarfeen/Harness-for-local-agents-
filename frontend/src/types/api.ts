@@ -109,6 +109,32 @@ export interface KnowledgeDoc {
   chunks: RagChunk[];
 }
 
+export interface ChatTurn {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  model?: string;
+  durationSec?: number;
+  images?: string[];
+  streaming?: boolean;
+}
+
+export interface ArtifactItem {
+  path: string;
+  name: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface StreamEvent {
+  trace_id?: string;
+  task_id?: string;
+  timestamp?: string;
+  event?: string;
+  event_type?: string;
+  payload?: Record<string, unknown>;
+}
+
 export interface WorkerResponse {
   ok?: boolean;
   status?: string;
