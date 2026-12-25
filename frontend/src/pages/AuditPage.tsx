@@ -25,6 +25,10 @@ function downloadJsonl(events: AuditEvent[]): void {
 
 export function AuditPage({ session }: AuditPageProps) {
   const [data, setData] = useState<AuditResponse | null>(null);
+  const [report, setReport] = useState<{
+    report: Record<string, unknown>;
+    report_sha256: string;
+  } | null>(null);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -82,25 +86,16 @@ export function AuditPage({ session }: AuditPageProps) {
           <button
             type="button"
             onClick={() => {
+              setError("");
               void getComplianceReport(session.token)
-                .then((report) => {
-                  const blob = new Blob([JSON.stringify(report, null, 2)], {
-                    type: "application/json;charset=utf-8",
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement("a");
-                  a.href = url;
-                  a.download = `localcodex-sovereignty-report-${Date.now()}.json`;
-                  document.body.appendChild(a);
-                  a.click();
-                  a.remove();
-                  URL.revokeObjectURL(url);
+                .then((res) => {
+                  setReport(res);
                 })
                 .catch((err) =>
                   setError(
                     err instanceof Error
                       ? err.message
-                      : "Failed to export compliance report.",
+                      : "Failed to generate compliance report.",
                   ),
                 );
             }}
@@ -127,6 +122,51 @@ export function AuditPage({ session }: AuditPageProps) {
         >
           {error}
         </div>
+      )}
+
+      {report && (
+        <section className="surface-card space-y-4 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="green">Sovereignty Verified</Badge>
+              <span className="font-mono-data text-[12px] text-[#111111]">
+                sha256 {report.report_sha256.slice(0, 16)}...
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const blob = new Blob([JSON.stringify(report, null, 2)], {
+                    type: "application/json;charset=utf-8",
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = `localcodex-sovereignty-report-${Date.now()}.json`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  URL.revokeObjectURL(url);
+                }}
+                className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium"
+              >
+                <DownloadIcon className="h-3.5 w-3.5" />
+                Download JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => setReport(null)}
+                className="btn-press btn-ghost px-2 py-1 text-[11px]"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+          <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
+            {JSON.stringify(report.report, null, 2)}
+          </pre>
+        </section>
       )}
 
       {/* Integrity Banner */}

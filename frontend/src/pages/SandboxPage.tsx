@@ -34,6 +34,7 @@ export function SandboxPage({ session }: SandboxPageProps) {
   // Sandbox
   const [code, setCode] = useState(DEFAULT_CODE);
   const [sandboxResult, setSandboxResult] = useState<WorkerResponse | null>(null);
+  const [workbookCheck, setWorkbookCheck] = useState<Record<string, unknown> | null>(null);
 
   // DOCX
   const [docTitle, setDocTitle] = useState("Inspection Approval Note");
@@ -63,19 +64,40 @@ export function SandboxPage({ session }: SandboxPageProps) {
   const [deliverableResult, setDeliverableResult] =
     useState<WorkerResponse | null>(null);
 
-  async function handleSandboxAction(action: "check_safety" | "run_calc") {
-    if (isReviewer || busy || !code.trim()) return;
+  async function handleSandboxAction(action: "check_safety" | "run_calc" | "docker_cmd") {
+    if (isReviewer || busy || (action !== "docker_cmd" && !code.trim())) return;
     setError("");
     setBusy(true);
     try {
       const res = await runWorker(session.token, {
         worker: "sandbox",
         action,
-        args: { code, timeout_s: 10 },
+        args:
+          action === "docker_cmd"
+            ? { script_path: "script.py", memory_mb: 2048, cpus: 2.0, pids_limit: 128 }
+            : { code, timeout_s: 10 },
       });
       setSandboxResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sandbox execution failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleVerifyWorkbook(path: string) {
+    if (isReviewer || busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      const res = await runWorker(session.token, {
+        worker: "deliverables",
+        action: "verify_workbook",
+        args: { path },
+      });
+      setWorkbookCheck((res.result ?? res) as Record<string, unknown>);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Workbook verification failed.");
     } finally {
       setBusy(false);
     }
@@ -258,6 +280,14 @@ export function SandboxPage({ session }: SandboxPageProps) {
                 <button
                   type="button"
                   disabled={isReviewer || busy}
+                  onClick={() => void handleSandboxAction("docker_cmd")}
+                  className="btn-press btn-secondary px-3 py-1 text-[12px] font-medium"
+                >
+                  Docker cmd
+                </button>
+                <button
+                  type="button"
+                  disabled={isReviewer || busy}
                   onClick={() => void handleSandboxAction("check_safety")}
                   className="btn-press btn-secondary px-3 py-1 text-[12px] font-medium"
                 >
@@ -284,16 +314,83 @@ export function SandboxPage({ session }: SandboxPageProps) {
             />
           </div>
 
-          {sandboxResult && (
-            <div className="surface-card space-y-2.5 p-5">
-              <Badge tone={sandboxResult.status === "ok" ? "green" : "red"}>
-                {sandboxResult.status || "done"}
-              </Badge>
-              <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
-                {JSON.stringify(sandboxResult.result ?? sandboxResult, null, 2)}
-              </pre>
-            </div>
-          )}
+          {sandboxResult && (() => {
+            const payload = (sandboxResult.result ?? sandboxResult) as {
+              ok?: boolean;
+              safe?: boolean;
+              stdout?: string;
+              stderr?: string;
+              exit_code?: number;
+              duration_ms?: number;
+              violations?: string[];
+              command?: string[];
+            };
+            const isOk =
+              payload.ok === true ||
+              payload.safe === true ||
+              Array.isArray(payload.command);
+            return (
+              <div className="surface-card space-y-3 p-5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={isOk ? "green" : "red"}>
+                    {Array.isArray(payload.command)
+                      ? "Docker Isolation Command"
+                      : payload.safe !== undefined
+                        ? payload.safe
+                          ? "Safe"
+                          : "Unsafe"
+                        : payload.ok
+                          ? "Executed"
+                          : "Failed"}
+                  </Badge>
+                  {typeof payload.exit_code === "number" && (
+                    <Badge tone="neutral">exit {payload.exit_code}</Badge>
+                  )}
+                  {typeof payload.duration_ms === "number" && (
+                    <span className="font-mono-data text-[11px] text-[#9b9a97]">
+                      {payload.duration_ms.toFixed(1)} ms
+                    </span>
+                  )}
+                </div>
+
+                {Array.isArray(payload.command) && (
+                  <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#111111]">
+                    {payload.command.join(" ")}
+                  </pre>
+                )}
+
+                {typeof payload.stdout === "string" && payload.stdout.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#9b9a97]">
+                      Output
+                    </div>
+                    <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[13px] leading-relaxed text-[#111111]">
+                      {payload.stdout}
+                    </pre>
+                  </div>
+                )}
+
+                {typeof payload.stderr === "string" && payload.stderr.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#9f2f2d]">
+                      Stderr
+                    </div>
+                    <pre className="font-mono-data overflow-x-auto rounded-md bg-[#fdebeb] p-4 text-[12px] leading-relaxed text-[#9f2f2d]">
+                      {payload.stderr}
+                    </pre>
+                  </div>
+                )}
+
+                {Array.isArray(payload.violations) && payload.violations.length > 0 && (
+                  <ul className="space-y-1 rounded-md bg-[#fdebeb] p-3 text-[12px] text-[#9f2f2d]">
+                    {payload.violations.map((v, i) => (
+                      <li key={i}>• {v}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })()}
         </section>
       )}
 
@@ -429,25 +526,42 @@ export function SandboxPage({ session }: SandboxPageProps) {
               )}
             </div>
             {artifactPath && (
-              <button
-                type="button"
-                onClick={() => {
-                  const rel = relArtifactPath(artifactPath);
-                  const fname = rel.split("/").pop() || "artifact";
-                  void downloadArtifact(session.token, rel, fname).catch(
-                    (err) =>
-                      setError(
-                        err instanceof Error ? err.message : "Download failed.",
-                      ),
-                  );
-                }}
-                className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium"
-              >
-                <DownloadIcon className="h-3.5 w-3.5" />
-                Download
-              </button>
+              <div className="flex items-center gap-2">
+                {artifactPath.endsWith(".xlsx") && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleVerifyWorkbook(artifactPath)}
+                    className="btn-press btn-secondary px-3 py-1.5 text-[11px] font-medium"
+                  >
+                    Verify formulas
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rel = relArtifactPath(artifactPath);
+                    const fname = rel.split("/").pop() || "artifact";
+                    void downloadArtifact(session.token, rel, fname).catch(
+                      (err) =>
+                        setError(
+                          err instanceof Error ? err.message : "Download failed.",
+                        ),
+                    );
+                  }}
+                  className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium"
+                >
+                  <DownloadIcon className="h-3.5 w-3.5" />
+                  Download
+                </button>
+              </div>
             )}
           </div>
+          {workbookCheck && (
+            <pre className="font-mono-data overflow-x-auto rounded-md border border-[#dce7da] bg-[#edf3ec]/60 p-3 text-[12px] text-[#346538]">
+              {JSON.stringify(workbookCheck, null, 2)}
+            </pre>
+          )}
           <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
             {JSON.stringify(deliverableResult, null, 2)}
           </pre>

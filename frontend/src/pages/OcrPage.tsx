@@ -19,6 +19,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const [tab, setTab] = useState<"extract" | "tiler">("extract");
   const [task, setTask] = useState(OCR_TASKS[0].id);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -27,6 +28,23 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const [tags, setTags] = useState<string[]>([]);
   const [indexed, setIndexed] = useState(false);
   const [error, setError] = useState("");
+
+  // P&ID Tiler & Router state
+  const [imgWidth, setImgWidth] = useState("4096");
+  const [imgHeight, setImgHeight] = useState("2896");
+  const [tileSize, setTileSize] = useState("1024");
+  const [overlap, setOverlap] = useState("0.15");
+  const [tilePlan, setTilePlan] = useState<{
+    count?: number;
+    tiles?: Array<{ tile_id?: string; x?: number; y?: number; width?: number; height?: number }>;
+  } | null>(null);
+  const [routeConf, setRouteConf] = useState("0.72");
+  const [routeSelectable, setRouteSelectable] = useState(true);
+  const [routeTable, setRouteTable] = useState(false);
+  const [routeDecision, setRouteDecision] = useState<{
+    engine?: string;
+    escalate_vlm?: boolean;
+  } | null>(null);
 
   async function processFile(file: File) {
     if (isReviewer || busy) return;
@@ -85,16 +103,89 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     }
   }
 
+  async function handlePlanTiles() {
+    if (isReviewer || busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      const res = await runWorker(session.token, {
+        worker: "ocr",
+        action: "plan_pid_tiles",
+        args: {
+          image_width: Number(imgWidth) || 4096,
+          image_height: Number(imgHeight) || 2896,
+          tile_size: Number(tileSize) || 1024,
+          overlap_ratio: Number(overlap) || 0.15,
+        },
+      });
+      setTilePlan((res.result ?? res) as typeof tilePlan);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Tile planning failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRoutePage() {
+    if (isReviewer || busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      const res = await runWorker(session.token, {
+        worker: "ocr",
+        action: "route_page",
+        args: {
+          has_selectable_text: routeSelectable,
+          avg_confidence: Number(routeConf) || 0.72,
+          has_complex_table: routeTable,
+          threshold: 0.8,
+        },
+      });
+      setRouteDecision((res.result ?? res) as typeof routeDecision);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Page routing failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-10">
-      <header className="animate-enter space-y-2">
-        <h1 className="font-editorial text-[34px] text-[#111111]">
-          OCR &amp; P&amp;ID Studio
-        </h1>
-        <p className="text-[14px] text-[#787774]">
-          Extract structured Markdown, tables, LaTeX formulas, and equipment
-          tags locally using <span className="font-mono-data">glm-ocr:q8_0</span>.
-        </p>
+      <header className="animate-enter flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-2">
+          <h1 className="font-editorial text-[34px] text-[#111111]">
+            OCR &amp; P&amp;ID Studio
+          </h1>
+          <p className="text-[14px] text-[#787774]">
+            Extract structured Markdown, tables, LaTeX formulas, and equipment
+            tags locally using <span className="font-mono-data">glm-ocr:q8_0</span>.
+          </p>
+        </div>
+
+        <div className="inline-flex rounded-md border border-[#eaeaea] bg-white p-0.5">
+          <button
+            type="button"
+            onClick={() => setTab("extract")}
+            className={`btn-press rounded px-3 py-1.5 text-[12px] font-medium ${
+              tab === "extract"
+                ? "bg-[#111111] text-white"
+                : "text-[#787774] hover:text-[#111111]"
+            }`}
+          >
+            Extract Document
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("tiler")}
+            className={`btn-press rounded px-3 py-1.5 text-[12px] font-medium ${
+              tab === "tiler"
+                ? "bg-[#111111] text-white"
+                : "text-[#787774] hover:text-[#111111]"
+            }`}
+          >
+            P&amp;ID Tiler &amp; Router
+          </button>
+        </div>
       </header>
 
       {error && (
@@ -105,6 +196,125 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
           {error}
         </div>
       )}
+
+      {tab === "tiler" && (
+        <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="surface-card space-y-4 p-6">
+            <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
+              Overlapping P&amp;ID Tile Planner
+            </h2>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1 text-[12px] text-[#787774]">
+                <span>Width (px)</span>
+                <input
+                  value={imgWidth}
+                  onChange={(e) => setImgWidth(e.target.value)}
+                  className="font-mono-data w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-1.5 text-[13px] text-[#111111]"
+                />
+              </label>
+              <label className="space-y-1 text-[12px] text-[#787774]">
+                <span>Height (px)</span>
+                <input
+                  value={imgHeight}
+                  onChange={(e) => setImgHeight(e.target.value)}
+                  className="font-mono-data w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-1.5 text-[13px] text-[#111111]"
+                />
+              </label>
+              <label className="space-y-1 text-[12px] text-[#787774]">
+                <span>Tile size (px)</span>
+                <input
+                  value={tileSize}
+                  onChange={(e) => setTileSize(e.target.value)}
+                  className="font-mono-data w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-1.5 text-[13px] text-[#111111]"
+                />
+              </label>
+              <label className="space-y-1 text-[12px] text-[#787774]">
+                <span>Overlap ratio</span>
+                <input
+                  value={overlap}
+                  onChange={(e) => setOverlap(e.target.value)}
+                  className="font-mono-data w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-1.5 text-[13px] text-[#111111]"
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              disabled={isReviewer || busy}
+              onClick={() => void handlePlanTiles()}
+              className="btn-press btn-primary px-4 py-2 text-[12px] font-medium"
+            >
+              Compute Tile Grid
+            </button>
+            {tilePlan && (
+              <div className="space-y-2 rounded-md bg-[#f4f3ef] p-4">
+                <Badge tone="green">{tilePlan.count ?? 0} overlapping tiles</Badge>
+                <div className="font-mono-data max-h-40 overflow-y-auto text-[11px] text-[#2f3437]">
+                  {(tilePlan.tiles ?? []).slice(0, 16).map((t, i) => (
+                    <div key={i}>
+                      {t.tile_id || `tile-${i}`}: ({t.x}, {t.y}) · {t.width}×{t.height}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="surface-card space-y-4 p-6">
+            <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
+              Page Engine Router (Digital / OCR / VLM)
+            </h2>
+            <label className="block space-y-1 text-[12px] text-[#787774]">
+              <span>Average OCR confidence (0.0 – 1.0)</span>
+              <input
+                value={routeConf}
+                onChange={(e) => setRouteConf(e.target.value)}
+                className="font-mono-data w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-1.5 text-[13px] text-[#111111]"
+              />
+            </label>
+            <div className="flex flex-wrap gap-4 text-[13px] text-[#2f3437]">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={routeSelectable}
+                  onChange={(e) => setRouteSelectable(e.target.checked)}
+                />
+                Has selectable text
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={routeTable}
+                  onChange={(e) => setRouteTable(e.target.checked)}
+                />
+                Complex table / drawing
+              </label>
+            </div>
+            <button
+              type="button"
+              disabled={isReviewer || busy}
+              onClick={() => void handleRoutePage()}
+              className="btn-press btn-primary px-4 py-2 text-[12px] font-medium"
+            >
+              Evaluate Route
+            </button>
+            {routeDecision && (
+              <div className="flex flex-wrap items-center gap-2 rounded-md bg-[#f4f3ef] p-4">
+                <Badge tone={routeDecision.escalate_vlm ? "blue" : "green"}>
+                  Engine: {routeDecision.engine || "ocr"}
+                </Badge>
+                <span className="text-[12px] text-[#55544f]">
+                  {routeDecision.escalate_vlm
+                    ? "Escalates to Vision model (qwen3.5:9b / gemma4:26b)"
+                    : "Handled locally without heavy VLM escalation"}
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {tab === "extract" && (
+        <>
 
       {/* Mode pills */}
       <div className="flex flex-wrap gap-2">
@@ -206,6 +416,8 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
             <MarkdownRenderer content={extracted} />
           </div>
         </section>
+      )}
+        </>
       )}
     </div>
   );

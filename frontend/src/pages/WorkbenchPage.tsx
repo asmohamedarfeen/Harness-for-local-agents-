@@ -71,16 +71,22 @@ const WORKSPACE_SHORTCUTS: Array<{
     tag: "RAG",
   },
   {
-    view: "sandbox",
-    title: "Code Sandbox",
-    subtitle: "Run isolated Python (--network none)",
-    tag: "PYTHON",
+    view: "ocr",
+    title: "OCR & P&ID Studio",
+    subtitle: "Extract scans, tile P&IDs & route pages",
+    tag: "GLM-OCR",
   },
   {
     view: "sandbox",
-    title: "Deliverables",
-    subtitle: "Generate sealed .docx notes",
-    tag: "DOCX",
+    title: "Sandbox & Deliverables",
+    subtitle: "Python sandbox · .docx / .xlsx / .pptx",
+    tag: "OFFICE",
+  },
+  {
+    view: "audit",
+    title: "Audit & Compliance",
+    subtitle: "Hash chain & zero-egress proof",
+    tag: "SHA-256",
   },
   {
     view: "models",
@@ -773,6 +779,12 @@ export function WorkbenchPage({
           className="w-full resize-none bg-transparent px-5 pt-5 pb-3 text-[15px] leading-relaxed text-[#111111] placeholder-[#9b9a97] outline-none disabled:cursor-not-allowed disabled:opacity-60"
         />
 
+        {agentMode && images.length > 0 && (
+          <div className="border-t border-[#efe2ba] bg-[#fbf3db]/60 px-5 py-1.5 text-[11px] text-[#956400]">
+            Image attached — running through Vision streaming mode instead of text-only tool loop.
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#eaeaea] bg-[#fbfbfa] px-4 py-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {MODES.map((m) => (
@@ -910,7 +922,7 @@ export function WorkbenchPage({
           <span className="text-[12px] text-[#9b9a97]">Full local suite</span>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {WORKSPACE_SHORTCUTS.map((card) => (
             <button
               key={card.title}
