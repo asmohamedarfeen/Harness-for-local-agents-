@@ -2,10 +2,13 @@
 //!
 //! Uses only Rust `std` and local workspace crates (`lc-core`, `lc-sovereignty`).
 
+pub mod balancer;
 pub mod classifier;
 pub mod client;
 pub mod profile;
 pub mod scheduler;
+
+pub use balancer::*;
 
 pub use classifier::{classify_role, TaskHints};
 pub use client::{
@@ -316,5 +319,156 @@ models:
         assert_eq!(egress.blocked_attempts(), 0);
         assert!(egress.assert_zero_egress().is_ok());
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_balancer_rejects_external_replica_url() {
+        let mut pool = ReplicaPool::new(2);
+        let err = pool
+            .register("ext-1", "https://api.openai.com/v1", ModelRole::Coder)
+            .unwrap_err();
+        assert!(matches!(err, LcError::SovereigntyViolation(_)));
+        assert_eq!(pool.healthy_count(ModelRole::Coder), 0);
+    }
+
+    #[test]
+    fn test_balancer_sticky_routing_consistency() {
+        let mut pool = ReplicaPool::new(2);
+        pool.register("r1", "http://127.0.0.1:8001", ModelRole::Coder)
+            .unwrap();
+        pool.register("r2", "http://127.0.0.1:8002", ModelRole::Coder)
+            .unwrap();
+        pool.register("r3", "http://127.0.0.1:8003", ModelRole::Coder)
+            .unwrap();
+
+        let h1 = fnv1a_hash("session-alpha");
+        let h2 = fnv1a_hash("session-alpha");
+        assert_eq!(h1, h2);
+
+        let first_id = pool
+            .select_sticky(ModelRole::Coder, "session-alpha")
+            .unwrap()
+            .id
+            .clone();
+        for _ in 0..5 {
+            let next_id = pool
+                .select_sticky(ModelRole::Coder, "session-alpha")
+                .unwrap()
+                .id
+                .clone();
+            assert_eq!(next_id, first_id);
+        }
+        let ep = pool
+            .select_sticky(ModelRole::Coder, "session-alpha")
+            .unwrap();
+        assert_eq!(ep.total_requests, 7);
+    }
+
+    #[test]
+    fn test_balancer_failover_and_recovery() {
+        let mut pool = ReplicaPool::new(2);
+        pool.register("r1", "http://127.0.0.1:8001", ModelRole::Planner)
+            .unwrap();
+        pool.register("r2", "http://127.0.0.1:8002", ModelRole::Planner)
+            .unwrap();
+        assert_eq!(pool.healthy_count(ModelRole::Planner), 2);
+
+        let preferred_id = pool
+            .select_sticky(ModelRole::Planner, "sticky-sess-1")
+            .unwrap()
+            .id
+            .clone();
+        let fallback_id = if preferred_id == "r1" { "r2" } else { "r1" };
+
+        // First failure is below threshold (2) — still healthy
+        pool.record_failure(&preferred_id);
+        assert_eq!(pool.healthy_count(ModelRole::Planner), 2);
+        assert_eq!(
+            pool.select_sticky(ModelRole::Planner, "sticky-sess-1")
+                .unwrap()
+                .id,
+            preferred_id
+        );
+
+        // Second failure reaches threshold — marked unhealthy, fails over automatically
+        pool.record_failure(&preferred_id);
+        assert_eq!(pool.healthy_count(ModelRole::Planner), 1);
+        assert_eq!(
+            pool.select_sticky(ModelRole::Planner, "sticky-sess-1")
+                .unwrap()
+                .id,
+            fallback_id
+        );
+
+        // Recovery restores preferred replica and sticky mapping
+        pool.record_success(&preferred_id);
+        assert_eq!(pool.healthy_count(ModelRole::Planner), 2);
+        assert_eq!(
+            pool.select_sticky(ModelRole::Planner, "sticky-sess-1")
+                .unwrap()
+                .id,
+            preferred_id
+        );
+    }
+
+    #[test]
+    fn test_balancer_error_when_no_healthy_replicas() {
+        let mut pool = ReplicaPool::new(1);
+        assert!(matches!(
+            pool.select_sticky(ModelRole::Vision, "s1"),
+            Err(LcError::Config(_))
+        ));
+
+        pool.register("v1", "http://vllm-vl:8000", ModelRole::Vision)
+            .unwrap();
+        pool.record_failure("v1");
+        assert_eq!(pool.healthy_count(ModelRole::Vision), 0);
+        assert!(matches!(
+            pool.select_sticky(ModelRole::Vision, "s1"),
+            Err(LcError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn test_priority_queue_drains_interactive_before_batch_fifo() {
+        let mut queue = PriorityQueue::new();
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+        assert!(queue.pop_next().is_none());
+
+        queue.push(QueuedRequest {
+            request_id: "b1".into(),
+            session_key: "sb1".into(),
+            role: ModelRole::Embedder,
+            priority: RequestPriority::Batch,
+        });
+        queue.push(QueuedRequest {
+            request_id: "i1".into(),
+            session_key: "si1".into(),
+            role: ModelRole::Planner,
+            priority: RequestPriority::Interactive,
+        });
+        queue.push(QueuedRequest {
+            request_id: "b2".into(),
+            session_key: "sb2".into(),
+            role: ModelRole::Fast,
+            priority: RequestPriority::Batch,
+        });
+        queue.push(QueuedRequest {
+            request_id: "i2".into(),
+            session_key: "si2".into(),
+            role: ModelRole::Coder,
+            priority: RequestPriority::Interactive,
+        });
+
+        assert_eq!(queue.len(), 4);
+        assert!(!queue.is_empty());
+
+        let order: Vec<String> = std::iter::from_fn(|| queue.pop_next())
+            .map(|r| r.request_id)
+            .collect();
+        assert_eq!(order, vec!["i1", "i2", "b1", "b2"]);
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
     }
 }
