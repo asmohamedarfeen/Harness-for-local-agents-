@@ -262,7 +262,7 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
 
     let mut out = String::new();
     let mut escaped = false;
-    for ch in chars {
+    while let Some(ch) = chars.next() {
         if escaped {
             match ch {
                 '"' => out.push('"'),
@@ -271,6 +271,21 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = chars.next() {
+                            hex.push(h);
+                        }
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(decoded) = char::from_u32(code) {
+                            out.push(decoded);
+                        }
+                    }
+                }
                 other => out.push(other),
             }
             escaped = false;

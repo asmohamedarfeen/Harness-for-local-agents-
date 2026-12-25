@@ -401,7 +401,7 @@ fn call_local_ollama(model_id: &str, prompt: &str) -> Result<(String, u64), Stri
     }
 
     let payload = format!(
-        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false,\"options\":{{\"num_predict\":512}}}}",
+        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false,\"options\":{{\"num_predict\":8192,\"num_ctx\":16384,\"temperature\":0.25}}}}",
         escape_json(model_id),
         escape_json(prompt)
     );
@@ -412,7 +412,7 @@ fn call_local_ollama(model_id: &str, prompt: &str) -> Result<(String, u64), Stri
 
     let mut stream = TcpStream::connect(host_port)
         .map_err(|e| format!("failed connecting to Ollama at {host_port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     stream
         .write_all(request.as_bytes())
@@ -432,6 +432,38 @@ fn call_local_ollama(model_id: &str, prompt: &str) -> Result<(String, u64), Stri
         .ok_or_else(|| format!("missing 'response' field in Ollama reply: {}", &resp_body[..resp_body.len().min(200)]))?;
     let tokens_out = extract_json_u64(resp_body, "eval_count").unwrap_or(0);
     Ok((text, tokens_out))
+}
+
+fn extract_html_document(text: &str) -> Option<String> {
+    if let Some(start_marker) = text.find("```html") {
+        let after = &text[start_marker + "```html".len()..];
+        let body = after.split("```").next().unwrap_or(after).trim();
+        if body.contains("<html") || body.contains("<!doctype") || body.contains("<!DOCTYPE") {
+            return Some(body.to_string());
+        }
+    }
+    let lower = text.to_lowercase();
+    if let Some(start) = lower.find("<!doctype html").or_else(|| lower.find("<html")) {
+        if let Some(end_rel) = lower[start..].rfind("</html>") {
+            return Some(text[start..start + end_rel + "</html>".len()].to_string());
+        }
+    }
+    None
+}
+
+fn save_generated_website(task_id: &str, html: &str) -> Result<(String, usize), String> {
+    let base_dir = if std::path::Path::new("config/profiles").exists() {
+        PathBuf::from("artifacts").join(task_id)
+    } else {
+        PathBuf::from("../artifacts").join(task_id)
+    };
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("failed creating output folder '{}': {e}", base_dir.display()))?;
+    let file_path = base_dir.join("index.html");
+    std::fs::write(&file_path, html.as_bytes())
+        .map_err(|e| format!("failed writing '{}': {e}", file_path.display()))?;
+    let display_path = format!("artifacts/{task_id}/index.html");
+    Ok((display_path, html.len()))
 }
 
 fn handle_create_task(
@@ -518,6 +550,20 @@ fn handle_create_task(
                         escape_json(&text)
                     ),
                 ));
+                if let Some(html) = extract_html_document(&text) {
+                    if let Ok((saved_path, bytes)) = save_generated_website(&task_id, &html) {
+                        events.push(format_stream_event(
+                            &trace_id,
+                            &task_id,
+                            &timestamp,
+                            "file_written",
+                            &format!(
+                                "{{\"path\":\"{}\",\"bytes\":{bytes}}}",
+                                escape_json(&saved_path)
+                            ),
+                        ));
+                    }
+                }
                 reply_text = Some(text);
             }
             Err(err_msg) => {
