@@ -330,4 +330,99 @@ mod tests {
         assert_eq!(rev_resp.status, 200);
         assert!(rev_resp.body.contains("\"valid\":true"));
     }
+
+    #[test]
+    fn test_worker_rpc_bridge_and_rbac() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let state = Arc::new(Mutex::new(AppState::new(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+        )));
+        let server_state = Arc::clone(&state);
+
+        // Total requests in this test: 6
+        let handle = thread::spawn(move || {
+            serve_listener(listener, server_state, Some(6)).expect("serve loop");
+        });
+
+        // 1. Login engineer
+        let (st, eng_body) = send_http(
+            addr,
+            "POST",
+            "/api/auth/login",
+            None,
+            "{\"username\":\"eng\",\"role\":\"engineer\"}",
+        );
+        assert_eq!(st, 200);
+        let eng_tok = extract_json_string(&eng_body, "token").expect("eng token");
+
+        // 2. Login reviewer
+        let (st, rev_body) = send_http(
+            addr,
+            "POST",
+            "/api/auth/login",
+            None,
+            "{\"username\":\"rev\",\"role\":\"reviewer\"}",
+        );
+        assert_eq!(st, 200);
+        let rev_tok = extract_json_string(&rev_body, "token").expect("rev token");
+
+        // 3. Unauthenticated -> 401
+        let (st, _) = send_http(
+            addr,
+            "POST",
+            "/api/workers/run",
+            None,
+            "{\"trace_id\":\"t1\",\"task_id\":\"k1\",\"worker\":\"ocr\",\"action\":\"plan_pid_tiles\",\"args\":{\"image_width\":2048,\"image_height\":1024}}",
+        );
+        assert_eq!(st, 401);
+
+        // 4. Reviewer -> 403
+        let (st, _) = send_http(
+            addr,
+            "POST",
+            "/api/workers/run",
+            Some(&rev_tok),
+            "{\"trace_id\":\"t2\",\"task_id\":\"k2\",\"worker\":\"ocr\",\"action\":\"plan_pid_tiles\",\"args\":{\"image_width\":2048,\"image_height\":1024}}",
+        );
+        assert_eq!(st, 403);
+
+        // 5. Invalid worker -> 400
+        let (st, _) = send_http(
+            addr,
+            "POST",
+            "/api/workers/run",
+            Some(&eng_tok),
+            "{\"trace_id\":\"t3\",\"task_id\":\"k3\",\"worker\":\"bogus\",\"action\":\"noop\",\"args\":{}}",
+        );
+        assert_eq!(st, 400);
+
+        // 6. Engineer OCR plan_pid_tiles -> 200 ok
+        let (st, resp_body) = send_http(
+            addr,
+            "POST",
+            "/api/workers/run",
+            Some(&eng_tok),
+            "{\"trace_id\":\"tr-bridge-1\",\"task_id\":\"task-bridge-1\",\"worker\":\"ocr\",\"action\":\"plan_pid_tiles\",\"args\":{\"image_width\":2048,\"image_height\":1536,\"tile_size\":1024,\"overlap_ratio\":0.15}}",
+        );
+        assert_eq!(st, 200, "unexpected worker response: {resp_body}");
+        assert_eq!(
+            extract_json_string(&resp_body, "status").as_deref(),
+            Some("ok")
+        );
+        assert!(resp_body.contains("\"qa_verified\":true"));
+        assert!(resp_body.contains("\"tiles\""));
+
+        handle.join().expect("server thread join");
+
+        // Confirm audit event recorded and chain valid.
+        let guard = state.lock().expect("lock state");
+        assert!(guard.audit.verify_all().is_ok());
+        assert!(guard
+            .audit
+            .records()
+            .iter()
+            .any(|rec| rec.event_type == "worker_dispatched"));
+    }
 }

@@ -1,12 +1,14 @@
 //! Minimal HTTP/1.1 parser, response builder, SSE formatter, and route dispatcher.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lc_agent::{TaskState, TaskStateMachine};
 use lc_core::{escape_json, LcError, TraceContext};
-use lc_policy::Role;
+use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, ModelRole, TaskHints};
 
 use crate::auth::{
@@ -108,6 +110,7 @@ fn status_reason(status: u16) -> &'static str {
         404 => "Not Found",
         409 => "Conflict",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         _ => "OK",
     }
 }
@@ -246,6 +249,7 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("POST", "/api/auth/login") => handle_login(&guard, req, now_s),
         ("GET", "/api/models") => HttpResponse::json(200, guard.router.status_json()),
         ("POST", "/api/tasks") => handle_create_task(&mut guard, req, now_s, now_ms),
+        ("POST", "/api/workers/run") => handle_run_worker(&mut guard, req, now_s, now_ms),
         ("GET", "/api/audit/events") => handle_get_audit_events(&guard, req, now_s),
         ("GET", "/api/network/status") => {
             let ext = guard.egress.external_calls();
@@ -559,6 +563,212 @@ fn handle_get_audit_events(state: &AppState, req: &HttpRequest, now_s: u64) -> H
     );
     let status = if valid { 200 } else { 500 };
     HttpResponse::json(status, body)
+}
+
+fn is_valid_worker_name(worker: &str) -> bool {
+    matches!(worker, "ocr" | "rag" | "deliverables" | "sandbox")
+}
+
+fn policy_tool_for_worker(worker: &str, action: &str) -> &'static str {
+    match worker {
+        "ocr" => {
+            if action == "plan_pid_tiles" || action == "deduplicate_tags" {
+                "pid.tile_image"
+            } else {
+                "pdf.ocr_page"
+            }
+        }
+        "rag" => "kb.search",
+        "sandbox" => "python.exec",
+        "deliverables" => {
+            if action.contains("docx") || action.contains("approval") {
+                "docx.create_from_template"
+            } else {
+                "xlsx.build_workbook"
+            }
+        }
+        _ => "unknown.worker",
+    }
+}
+
+/// Extracts the raw JSON object slice for `key` (e.g. `"args": { ... }`).
+fn extract_json_object_raw(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", escape_json(key));
+    let mut search_from = 0;
+
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let key_start = search_from + rel;
+        let after_key = key_start + needle.len();
+        let rest = json[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if !val.starts_with('{') {
+                return None;
+            }
+            let mut depth: usize = 0;
+            let mut in_string = false;
+            let mut escaped = false;
+            for (idx, ch) in val.char_indices() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_string = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(val[..=idx].to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        search_from = after_key;
+    }
+
+    None
+}
+
+fn resolve_repo_root() -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("backend/worker_runner.py").is_file() {
+            return Some(cwd);
+        }
+    }
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    if manifest_root.join("backend/worker_runner.py").is_file() {
+        return Some(manifest_root);
+    }
+    None
+}
+
+fn handle_run_worker(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot dispatch workers");
+    }
+
+    let worker = match extract_json_string(&req.body, "worker") {
+        Some(w) if is_valid_worker_name(w.trim()) => w.trim().to_string(),
+        _ => {
+            return HttpResponse::error_json(
+                400,
+                "invalid or missing 'worker'; expected ocr, rag, deliverables, or sandbox",
+            )
+        }
+    };
+
+    let action = match extract_json_string(&req.body, "action") {
+        Some(a) if !a.trim().is_empty() => a.trim().to_string(),
+        _ => return HttpResponse::error_json(400, "missing or empty 'action'"),
+    };
+
+    let seq = state.next_task_seq;
+    state.next_task_seq += 1;
+    let trace_id = extract_json_string(&req.body, "trace_id")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("tr-worker-{seq}"));
+    let task_id = extract_json_string(&req.body, "task_id")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("task-worker-{seq}"));
+    let args_json = extract_json_object_raw(&req.body, "args").unwrap_or_else(|| "{}".to_string());
+
+    let tool_name = policy_tool_for_worker(&worker, &action);
+    let mode = if worker == "sandbox" {
+        PermissionMode::SandboxAuto
+    } else {
+        PermissionMode::RequestReview
+    };
+    let tool_req = ToolRequest::new(tool_name, &action);
+    let outcome = lc_policy::evaluate(claims.role, mode, &tool_req);
+    if outcome.decision == Decision::Deny {
+        return HttpResponse::error_json(403, outcome.reason);
+    }
+
+    let rpc_request = format!(
+        "{{\"trace_id\":\"{}\",\"task_id\":\"{}\",\"worker\":\"{}\",\"action\":\"{}\",\"args\":{args_json}}}",
+        escape_json(&trace_id),
+        escape_json(&task_id),
+        escape_json(&worker),
+        escape_json(&action)
+    );
+
+    let mut cmd = Command::new("python3");
+    cmd.args(["-m", "backend.worker_runner"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(root) = resolve_repo_root() {
+        cmd.current_dir(root);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return HttpResponse::error_json(502, &format!("failed to spawn python worker: {e}"));
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(rpc_request.as_bytes()) {
+            return HttpResponse::error_json(502, &format!("failed writing to worker stdin: {e}"));
+        }
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            return HttpResponse::error_json(502, &format!("failed waiting on python worker: {e}"));
+        }
+    };
+
+    let stdout_trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let is_json_obj = stdout_trimmed.starts_with('{') && stdout_trimmed.ends_with('}');
+    let worker_status = if is_json_obj {
+        extract_json_string(&stdout_trimmed, "status")
+    } else {
+        None
+    };
+
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = worker_status.as_deref().unwrap_or("invalid_response");
+    let audit_payload = format!(
+        "{{\"actor\":\"{}\",\"role\":\"{}\",\"worker\":\"{}\",\"action\":\"{}\",\"status\":\"{}\",\"policy_rule\":\"{}\"}}",
+        escape_json(&claims.sub),
+        role_to_str(claims.role),
+        escape_json(&worker),
+        escape_json(&action),
+        escape_json(audit_status),
+        escape_json(outcome.rule_id)
+    );
+    state
+        .audit
+        .append(&ctx, now_ms, "worker_dispatched", audit_payload);
+
+    match worker_status.as_deref() {
+        Some("ok") if output.status.success() => HttpResponse::json(200, stdout_trimmed),
+        Some("error") => HttpResponse::json(400, stdout_trimmed),
+        _ => HttpResponse::error_json(502, "python worker returned invalid RPC response"),
+    }
 }
 
 fn format_stream_event(
