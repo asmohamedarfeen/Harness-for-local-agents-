@@ -4,6 +4,14 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-25
+
+### Added
+- **Live Right-Side Execution Trace Panel (`v2.3.0`):**
+  - Added `frontend/src/types/trace.ts` with typed `RunTrace`, `RunStage`, `TraceEventEntry`, `RunEgressSnapshot`, `deriveStageLabel`, and streaming-safe `<think>...</think>` parser `splitThinkingContent` (handles multi-block, unclosed streaming, and partial trailing tag prefixes).
+  - Added `frontend/src/components/RunTracePanel.tsx` displaying 100% real SSE telemetry: 5-stage live pipeline rail (`Route → Plan → Think → Tools → Stream`), live model/role/VRAM/elapsed meta, 3-cell counters (`Tools`, `Stage Step`, `Tokens`), collapsible Dark Carbon `#0f1115` `THINKING` stream, live `Tools` query timeline with proportional duration bars and expandable JSON args/result, chronological Dark Carbon `PROCESS LOG`, files written, and `egress_snapshot` proof (`0 ext`, local calls, blocked attempts).
+  - Integrated right-side split-pane layout (`lg:grid-cols-[minmax(0,1fr)_350px]`) into `frontend/src/pages/WorkbenchPage.tsx`: stays calm and centered on empty state, auto-opens on desktop submit (stays manual toggle via header `Trace` button on `< 1024px` viewports so mobile/tablet threads are never occluded), and lets operators click any assistant turn's `Trace` button to inspect that turn's exact run trace.
+
 ## [2.2.0] - 2026-12-25
 
 ### Changed

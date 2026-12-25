@@ -21,6 +21,7 @@ import {
   ImageIcon,
   LockIcon,
   MarkIcon,
+  PanelRightIcon,
   PlusIcon,
   PresentationIcon,
   RefreshIcon,
@@ -32,6 +33,7 @@ import {
   UndoIcon,
 } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { RunTracePanel } from "../components/RunTracePanel";
 import {
   cancelTask,
   downloadArtifact,
@@ -48,6 +50,13 @@ import type {
   TaskMode,
   ToolCallTrace,
 } from "../types/api";
+import {
+  deriveStageLabel,
+  splitThinkingContent,
+  type RunStage,
+  type RunTrace,
+  type TraceEventEntry,
+} from "../types/trace";
 
 export interface WorkbenchPageProps {
   session: Session;
@@ -118,6 +127,23 @@ const estTokPerSec = (text: string, sec?: number) =>
     ? null
     : Math.max(1, Math.round(Math.max(1, text.length / 4) / sec));
 
+let traceEventCounter = 0;
+function makeTraceEvent(
+  atSec: number,
+  event: string,
+  summary: string,
+  tone: TraceEventEntry["tone"] = "neutral",
+): TraceEventEntry {
+  traceEventCounter += 1;
+  return {
+    id: `te-${Date.now()}-${traceEventCounter}`,
+    atSec: Math.max(0, Number(atSec.toFixed(2))),
+    event,
+    summary,
+    tone,
+  };
+}
+
 function getArtifactIcon(name: string) {
   const lower = name.toLowerCase();
   if (lower.endsWith(".xlsx") || lower.endsWith(".csv")) return TableIcon;
@@ -160,6 +186,8 @@ export function WorkbenchPage({
   const threadEndRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const stickRef = useRef(true);
+  const activeTurnIdRef = useRef<string | null>(null);
+  const runStartRef = useRef<number>(0);
 
   const [conversationId, setConversationId] = useState(newConversationId);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
@@ -172,8 +200,13 @@ export function WorkbenchPage({
   const [busy, setBusy] = useState(false);
   const [livePhase, setLivePhase] = useState("");
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [activeModel, setActiveModel] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
+
+  const [tracesByTurn, setTracesByTurn] = useState<Record<string, RunTrace>>({});
+  const [selectedTraceTurnId, setSelectedTraceTurnId] = useState<string | null>(null);
+  const [traceOpen, setTraceOpen] = useState(false);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rawTurns, setRawTurns] = useState<Record<string, boolean>>({});
@@ -276,8 +309,34 @@ export function WorkbenchPage({
     }
   }
 
+  function patchTrace(turnId: string, updater: (prev: RunTrace) => RunTrace) {
+    setTracesByTurn((prev) => {
+      const current = prev[turnId];
+      if (!current) return prev;
+      return { ...prev, [turnId]: updater(current) };
+    });
+  }
+
   async function handleStop() {
     abortRef.current?.abort();
+    const stoppedTurnId = activeTurnIdRef.current;
+    if (stoppedTurnId) {
+      const dur = runStartRef.current
+        ? (performance.now() - runStartRef.current) / 1000
+        : elapsedSec;
+      patchTrace(stoppedTurnId, (prev) => {
+        if (prev.stage === "stopped" || prev.stage === "done" || prev.stage === "error") {
+          return prev;
+        }
+        return {
+          ...prev,
+          stage: "stopped",
+          durationSec: dur,
+          isThinkingOpen: false,
+          events: [...prev.events, makeTraceEvent(dur, "cancelled", "stopped by user", "yellow")],
+        };
+      });
+    }
     if (activeTaskId) {
       try {
         await cancelTask(session.token, activeTaskId);
@@ -293,8 +352,13 @@ export function WorkbenchPage({
     if (busy) void handleStop();
     setConversationId(newConversationId());
     setTurns([]);
+    setTracesByTurn({});
+    setSelectedTraceTurnId(null);
+    setTraceOpen(false);
     setError("");
     setActiveTaskId(null);
+    setActiveTurnId(null);
+    activeTurnIdRef.current = null;
     setActiveModel("");
     setLivePhase("");
     setConfirmUndoTaskId(null);
@@ -322,12 +386,46 @@ export function WorkbenchPage({
       prompt.trim() || (images.length > 0 ? "Analyze the attached image carefully." : "");
     if (!cleanPrompt || isReviewer || busy) return;
     const attached = [...images];
+    const runAgentMode = agentMode && attached.length === 0;
     const assistantId = `a-${Date.now() + 1}`;
+    const promptPreview =
+      cleanPrompt.length > 140 ? `${cleanPrompt.slice(0, 140)}…` : cleanPrompt;
+    const initialTrace: RunTrace = {
+      turnId: assistantId,
+      promptPreview,
+      agentMode: runAgentMode,
+      mode,
+      stage: "routing",
+      currentStep: runAgentMode ? 0 : 1,
+      maxSteps: runAgentMode ? 6 : 1,
+      startedAtMs: Date.now(),
+      thinkingText: "",
+      isThinkingOpen: false,
+      toolCalls: [],
+      filesWritten: [],
+      events: [
+        makeTraceEvent(
+          0,
+          "submit",
+          runAgentMode ? "agent run started" : "chat stream started",
+          "blue",
+        ),
+      ],
+    };
+
     stickRef.current = true;
     setError("");
     setPrompt("");
     setImages([]);
     setConfirmUndoTaskId(null);
+    setActiveModel("");
+    setActiveTurnId(assistantId);
+    activeTurnIdRef.current = assistantId;
+    setTracesByTurn((prev) => ({ ...prev, [assistantId]: initialTrace }));
+    setSelectedTraceTurnId(assistantId);
+    if (window.matchMedia("(min-width: 1024px)").matches) {
+      setTraceOpen(true);
+    }
     setTurns((prev) => [
       ...prev,
       {
@@ -344,10 +442,18 @@ export function WorkbenchPage({
     const controller = new AbortController();
     abortRef.current = controller;
     const t0 = performance.now();
+    runStartRef.current = t0;
+    const elapsedNow = () => (performance.now() - t0) / 1000;
+
     let streamedText = "";
     let selectedModel = "";
     let wroteArtifact = false;
     let toolCalls: ToolCallTrace[] = [];
+    let loggedThinkingStart = false;
+    let loggedFirstToken = false;
+    let sawAnswer = false;
+    let traceError = "";
+    let traceFinalized = false;
 
     const onEvent = (evt: {
       task_id?: string;
@@ -355,11 +461,22 @@ export function WorkbenchPage({
       event_type?: string;
       payload?: Record<string, unknown>;
     }) => {
-      if (evt.task_id) setActiveTaskId(evt.task_id);
+      if (evt.task_id) {
+        setActiveTaskId(evt.task_id);
+        patchTrace(assistantId, (prev) =>
+          prev.taskId === evt.task_id ? prev : { ...prev, taskId: evt.task_id },
+        );
+      }
       const payload = evt.payload ?? {};
       const name = evt.event || evt.event_type || "";
+      const atSec = elapsedNow();
+
       if (name === "model_selected") {
         selectedModel = String(payload.model || "");
+        const role = typeof payload.role === "string" ? payload.role : undefined;
+        const rawVram = payload.vram_gb ?? payload.vramGb;
+        const vramGb =
+          typeof rawVram === "number" && Number.isFinite(rawVram) ? rawVram : undefined;
         setActiveModel(selectedModel);
         setLivePhase(selectedModel || "Loading…");
         setTurns((prev) =>
@@ -367,10 +484,44 @@ export function WorkbenchPage({
             t.id === assistantId ? { ...t, model: selectedModel, taskId: evt.task_id } : t,
           ),
         );
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          model: selectedModel || prev.model,
+          role: role ?? prev.role,
+          vramGb: vramGb ?? prev.vramGb,
+          stage: "planning",
+          events: [
+            ...prev.events,
+            makeTraceEvent(
+              atSec,
+              "model_selected",
+              `${selectedModel || "model"}${role ? ` (${role})` : ""}`,
+              "blue",
+            ),
+          ],
+        }));
       } else if (name === "model_loading") {
-        setLivePhase(`Loading ${String(payload.model || selectedModel)}…`);
+        const target = String(payload.model || selectedModel || "model");
+        setLivePhase(`Loading ${target}…`);
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: "loading",
+          events: [...prev.events, makeTraceEvent(atSec, "model_loading", `loading ${target}`, "yellow")],
+        }));
       } else if (name === "agent_step") {
-        setLivePhase(`Step ${String(payload.turn || 1)}/${String(payload.max_turns || 6)}`);
+        const stepNum = Number(payload.turn || 1);
+        const maxTurns = Number(payload.max_turns || 6);
+        setLivePhase(`Step ${stepNum}/${maxTurns}`);
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          currentStep: stepNum,
+          maxSteps: maxTurns,
+          stage: "planning",
+          events: [
+            ...prev.events,
+            makeTraceEvent(atSec, "agent_step", `step ${stepNum}/${maxTurns}`, "blue"),
+          ],
+        }));
       } else if (name === "tool_call") {
         const tool = String(payload.tool || "tool");
         setLivePhase(`Tool: ${tool}`);
@@ -382,11 +533,20 @@ export function WorkbenchPage({
             args: (payload.args as Record<string, unknown>) ?? {},
           },
         ];
+        const nextTools = [...toolCalls];
         setTurns((prev) =>
-          prev.map((t) => (t.id === assistantId ? { ...t, toolCalls: [...toolCalls] } : t)),
+          prev.map((t) => (t.id === assistantId ? { ...t, toolCalls: nextTools } : t)),
         );
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: "tools",
+          toolCalls: nextTools,
+          events: [...prev.events, makeTraceEvent(atSec, "tool_call", tool, "blue")],
+        }));
       } else if (name === "tool_result") {
         const tool = String(payload.tool || "");
+        const ok = Boolean(payload.ok);
+        const durationMs = Number(payload.duration_ms ?? 0);
         let idx = -1;
         for (let i = toolCalls.length - 1; i >= 0; i--) {
           if (toolCalls[i].tool === tool && toolCalls[i].ok === undefined) {
@@ -395,33 +555,134 @@ export function WorkbenchPage({
           }
         }
         if (idx >= 0) {
-          toolCalls[idx] = {
-            ...toolCalls[idx],
-            ok: Boolean(payload.ok),
-            durationMs: Number(payload.duration_ms ?? 0),
-            result: payload.result,
-          };
-          setTurns((prev) =>
-            prev.map((t) => (t.id === assistantId ? { ...t, toolCalls: [...toolCalls] } : t)),
+          toolCalls = toolCalls.map((tc, i) =>
+            i === idx
+              ? {
+                  ...tc,
+                  ok,
+                  durationMs,
+                  result: payload.result,
+                }
+              : tc,
           );
+          const nextTools = [...toolCalls];
+          setTurns((prev) =>
+            prev.map((t) => (t.id === assistantId ? { ...t, toolCalls: nextTools } : t)),
+          );
+          patchTrace(assistantId, (prev) => ({
+            ...prev,
+            toolCalls: nextTools,
+            stage: sawAnswer ? prev.stage : "planning",
+            events: [
+              ...prev.events,
+              makeTraceEvent(
+                atSec,
+                "tool_result",
+                `${tool || "tool"} · ${ok ? "ok" : "err"} · ${durationMs}ms`,
+                ok ? "green" : "red",
+              ),
+            ],
+          }));
+        } else {
+          patchTrace(assistantId, (prev) => ({
+            ...prev,
+            stage: sawAnswer ? prev.stage : "planning",
+            events: [
+              ...prev.events,
+              makeTraceEvent(
+                atSec,
+                "tool_result",
+                `${tool || "tool"} · ${ok ? "ok" : "err"} · ${durationMs}ms`,
+                ok ? "green" : "red",
+              ),
+            ],
+          }));
         }
       } else if (name === "token_delta") {
         streamedText += String(payload.delta || "");
-        setLivePhase(selectedModel ? `${selectedModel}` : "Streaming…");
+        const parsed = splitThinkingContent(streamedText);
+        if (!sawAnswer && parsed.answer.length > 0) {
+          sawAnswer = true;
+        }
+        const nextStage: RunStage = parsed.isThinkingOpen
+          ? "thinking"
+          : parsed.answer
+            ? "streaming"
+            : "planning";
+        const newEvents: TraceEventEntry[] = [];
+        if (!loggedThinkingStart && parsed.thinking.length > 0) {
+          loggedThinkingStart = true;
+          newEvents.push(makeTraceEvent(atSec, "thinking_start", "reasoning stream started", "blue"));
+        }
+        if (!loggedFirstToken && parsed.answer.length > 0) {
+          loggedFirstToken = true;
+          newEvents.push(makeTraceEvent(atSec, "first_token", "answer streaming", "blue"));
+        }
+        setLivePhase(parsed.isThinkingOpen ? "Thinking…" : selectedModel || "Streaming…");
         setTurns((prev) =>
-          prev.map((t) => (t.id === assistantId ? { ...t, content: streamedText } : t)),
+          prev.map((t) => (t.id === assistantId ? { ...t, content: parsed.answer } : t)),
         );
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: nextStage,
+          thinkingText: parsed.thinking,
+          isThinkingOpen: parsed.isThinkingOpen,
+          events: newEvents.length > 0 ? [...prev.events, ...newEvents] : prev.events,
+        }));
       } else if (name === "file_written") {
         wroteArtifact = true;
-        setLivePhase(`Saved ${String(payload.path || "artifact")}`);
+        const filePath = String(payload.path || "artifact");
+        setLivePhase(`Saved ${filePath}`);
         setTurns((prev) =>
           prev.map((t) => (t.id === assistantId ? { ...t, hasArtifacts: true } : t)),
         );
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          filesWritten: prev.filesWritten.includes(filePath)
+            ? prev.filesWritten
+            : [...prev.filesWritten, filePath],
+          events: [...prev.events, makeTraceEvent(atSec, "file_written", filePath, "green")],
+        }));
         void refreshArtifacts();
+      } else if (name === "egress_snapshot") {
+        const egress = {
+          external_calls: Number(payload.external_calls ?? 0),
+          allowed_local_calls: Number(payload.allowed_local_calls ?? 0),
+          blocked_attempts: Number(payload.blocked_attempts ?? 0),
+        };
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          egress,
+          events: [
+            ...prev.events,
+            makeTraceEvent(
+              atSec,
+              "egress_snapshot",
+              `${egress.external_calls} ext · ${egress.allowed_local_calls} local`,
+              egress.external_calls > 0 || egress.blocked_attempts > 0 ? "yellow" : "green",
+            ),
+          ],
+        }));
       } else if (name === "model_error") {
-        setError(String(payload.error || "Local model error"));
+        const msg = String(payload.error || "Local model error");
+        traceError = msg;
+        setError(msg);
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: "error",
+          error: msg,
+          isThinkingOpen: false,
+          events: [...prev.events, makeTraceEvent(atSec, "model_error", msg, "red")],
+        }));
       } else if (name === "task_completed") {
-        const dur = (performance.now() - t0) / 1000;
+        traceFinalized = true;
+        const dur = atSec;
+        const cancelled = Boolean(payload.cancelled);
+        const tokensOut =
+          typeof payload.tokens_out === "number" && Number.isFinite(payload.tokens_out)
+            ? payload.tokens_out
+            : undefined;
+        const finalStage: RunStage = cancelled ? "stopped" : traceError ? "error" : "done";
         setTurns((prev) =>
           prev.map((t) =>
             t.id === assistantId
@@ -429,13 +690,39 @@ export function WorkbenchPage({
               : t,
           ),
         );
+        patchTrace(assistantId, (prev) => {
+          const alreadyStopped = prev.stage === "stopped" && cancelled;
+          const nextEvents = alreadyStopped
+            ? prev.events
+            : [
+                ...prev.events,
+                makeTraceEvent(
+                  dur,
+                  "task_completed",
+                  cancelled
+                    ? "cancelled"
+                    : traceError
+                      ? "completed with error"
+                      : `done · ${dur.toFixed(1)}s${tokensOut !== undefined ? ` · ${tokensOut} tok` : ""}`,
+                  cancelled ? "yellow" : traceError ? "red" : "green",
+                ),
+              ];
+          return {
+            ...prev,
+            stage: finalStage,
+            durationSec: dur,
+            tokensOut: tokensOut ?? prev.tokensOut,
+            isThinkingOpen: false,
+            events: nextEvents,
+          };
+        });
         void refreshArtifacts();
         onRefreshNetwork();
       }
     };
 
     try {
-      if (agentMode && attached.length === 0) {
+      if (runAgentMode) {
         await streamAgentRun(session.token, { prompt: cleanPrompt, mode }, onEvent, controller.signal);
       } else {
         await streamChat(
@@ -451,8 +738,36 @@ export function WorkbenchPage({
         );
       }
     } catch (err) {
-      if ((err as { name?: string }).name !== "AbortError") {
-        setError(err instanceof Error ? err.message : "Streaming request failed.");
+      const dur = elapsedNow();
+      const isAbort = (err as { name?: string }).name === "AbortError";
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : "Streaming request failed.";
+        setError(msg);
+        if (!traceFinalized) {
+          traceFinalized = true;
+          patchTrace(assistantId, (prev) => ({
+            ...prev,
+            stage: "error",
+            error: msg,
+            durationSec: dur,
+            isThinkingOpen: false,
+            events: [...prev.events, makeTraceEvent(dur, "error", msg, "red")],
+          }));
+        }
+      } else if (!traceFinalized) {
+        traceFinalized = true;
+        patchTrace(assistantId, (prev) => {
+          if (prev.stage === "stopped" || prev.stage === "done" || prev.stage === "error") {
+            return prev;
+          }
+          return {
+            ...prev,
+            stage: "stopped",
+            durationSec: dur,
+            isThinkingOpen: false,
+            events: [...prev.events, makeTraceEvent(dur, "cancelled", "stream aborted", "yellow")],
+          };
+        });
       }
       setTurns((prev) =>
         prev.map((t) => (t.id === assistantId ? { ...t, streaming: false } : t)),
@@ -461,6 +776,8 @@ export function WorkbenchPage({
       setBusy(false);
       setLivePhase("");
       setActiveTaskId(null);
+      setActiveTurnId(null);
+      activeTurnIdRef.current = null;
       abortRef.current = null;
     }
   }
@@ -493,8 +810,36 @@ export function WorkbenchPage({
     }
   }
 
+  const selectedTrace = selectedTraceTurnId ? tracesByTurn[selectedTraceTurnId] ?? null : null;
+  const activeTrace = activeTurnId ? tracesByTurn[activeTurnId] ?? null : null;
+  const isSelectedRunning = Boolean(
+    busy && selectedTraceTurnId && selectedTraceTurnId === activeTurnId,
+  );
+  const showTracePanel = Boolean(traceOpen && selectedTrace);
+  const latestTraceTurnId =
+    [...turns].reverse().find((t) => t.role === "assistant" && tracesByTurn[t.id])?.id ?? null;
+  const headerToolCount =
+    (busy && activeTrace ? activeTrace.toolCalls.length : selectedTrace?.toolCalls.length) ?? 0;
+  const liveHeaderLabel = activeTrace
+    ? activeModel
+      ? `${activeModel} · ${deriveStageLabel(activeTrace.stage)}`
+      : deriveStageLabel(activeTrace.stage)
+    : livePhase || "running";
+
   return (
-    <div className="animate-enter mx-auto max-w-[860px] space-y-5">
+    <div
+      className={`animate-enter mx-auto transition-[max-width] duration-200 ${
+        showTracePanel ? "max-w-full" : "max-w-[860px]"
+      }`}
+    >
+      <div
+        className={
+          showTracePanel
+            ? "grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_350px] lg:items-start"
+            : ""
+        }
+      >
+        <div className="min-w-0 space-y-5">
       {/* Compact Header */}
       <header className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -507,23 +852,54 @@ export function WorkbenchPage({
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-[#2563eb] animate-soft-pulse"
               />
-              <span className="truncate max-w-[200px]">
-                {activeModel || livePhase || "running"}
-              </span>
+              <span className="truncate max-w-[240px]">{liveHeaderLabel}</span>
               <span className="text-[#1d4ed8]/60">·</span>
               <span>{elapsedSec.toFixed(1)}s</span>
             </span>
           )}
         </div>
-        {turns.length > 0 && (
-          <button
-            type="button"
-            onClick={handleNewChat}
-            className="btn-press btn-secondary inline-flex h-8 items-center gap-1.5 rounded-md border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#27272a] hover:bg-[#f1f1f3]"
-          >
-            <PlusIcon className="h-3.5 w-3.5" />
-            <span>New chat</span>
-          </button>
+        {(turns.length > 0 || busy) && (
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!selectedTrace && latestTraceTurnId) {
+                  setSelectedTraceTurnId(latestTraceTurnId);
+                }
+                setTraceOpen((v) => !v);
+              }}
+              aria-pressed={showTracePanel}
+              className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
+                showTracePanel
+                  ? "border-[#09090b] bg-[#09090b] text-white"
+                  : "border-[#e4e4e7] bg-white text-[#27272a] hover:bg-[#f1f1f3]"
+              }`}
+            >
+              <PanelRightIcon className="h-3.5 w-3.5" />
+              <span>{showTracePanel ? "Hide trace" : "Trace"}</span>
+              {headerToolCount > 0 && (
+                <span
+                  className={`font-mono-data rounded-full px-1.5 py-[1px] text-[10px] tabular-nums ${
+                    showTracePanel
+                      ? "bg-white/20 text-white"
+                      : "bg-[#f4f4f5] text-[#52525b]"
+                  }`}
+                >
+                  {headerToolCount}
+                </span>
+              )}
+            </button>
+            {turns.length > 0 && (
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className="btn-press btn-secondary inline-flex h-8 items-center gap-1.5 rounded-md border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#27272a] hover:bg-[#f1f1f3]"
+              >
+                <PlusIcon className="h-3.5 w-3.5" />
+                <span>New chat</span>
+              </button>
+            )}
+          </div>
         )}
       </header>
 
@@ -625,6 +1001,8 @@ export function WorkbenchPage({
             }
 
             const showRaw = Boolean(rawTurns[turn.id]);
+            const turnTrace = tracesByTurn[turn.id];
+            const isTraceSelected = traceOpen && selectedTraceTurnId === turn.id;
             const tokSec = turn.streaming
               ? null
               : estTokPerSec(turn.content, turn.durationSec);
@@ -655,7 +1033,7 @@ export function WorkbenchPage({
                     )}
                     {turn.streaming && (
                       <span className="animate-shimmer font-mono-data inline-flex items-center gap-1 rounded border border-[#bfdbfe] bg-[#eff6ff] px-1.5 py-[1px] text-[10px] font-medium text-[#1d4ed8]">
-                        {livePhase || "live"}
+                        {turnTrace ? deriveStageLabel(turnTrace.stage) : livePhase || "live"}
                       </span>
                     )}
                     <span className="font-mono-data tabular-nums">
@@ -673,6 +1051,24 @@ export function WorkbenchPage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {turnTrace && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTraceTurnId(turn.id);
+                          setTraceOpen(true);
+                        }}
+                        aria-pressed={isTraceSelected}
+                        className={`btn-press inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                          isTraceSelected
+                            ? "border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]"
+                            : "border-[#e4e4e7] bg-white text-[#52525b] hover:bg-[#f1f1f3] hover:text-[#09090b]"
+                        }`}
+                      >
+                        <PanelRightIcon className="h-3 w-3" />
+                        <span>Trace</span>
+                      </button>
+                    )}
                     <div className="inline-flex rounded-md border border-[#e4e4e7] bg-[#f4f4f5] p-0.5">
                       <button
                         type="button"
@@ -832,7 +1228,9 @@ export function WorkbenchPage({
                 <div className="px-4 py-4">
                   {!turn.content && turn.streaming ? (
                     <div className="flex items-center gap-2 text-[12.5px] text-[#71717a]">
-                      <span>{livePhase || "Thinking…"}</span>
+                      <span>
+                        {turnTrace ? deriveStageLabel(turnTrace.stage) : livePhase || "Thinking…"}
+                      </span>
                       <span className="streaming-cursor" aria-hidden="true" />
                     </div>
                   ) : showRaw ? (
@@ -1125,6 +1523,44 @@ export function WorkbenchPage({
             })}
           </div>
         </section>
+      )}
+        </div>
+
+        {showTracePanel && selectedTrace && (
+          <aside
+            aria-label="Live run trace"
+            className="hidden lg:block lg:sticky lg:top-[68px]"
+          >
+            <RunTracePanel
+              trace={selectedTrace}
+              liveElapsedSec={elapsedSec}
+              isRunning={isSelectedRunning}
+              onClose={() => setTraceOpen(false)}
+            />
+          </aside>
+        )}
+      </div>
+
+      {showTracePanel && selectedTrace && (
+        <div
+          className="fixed inset-0 z-40 lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Live run trace"
+        >
+          <div
+            className="absolute inset-0 bg-[#09090b]/28 backdrop-blur-[2px]"
+            onClick={() => setTraceOpen(false)}
+          />
+          <aside className="fixed inset-y-0 right-0 z-40 w-[min(360px,92vw)] overflow-y-auto bg-white shadow-xl">
+            <RunTracePanel
+              trace={selectedTrace}
+              liveElapsedSec={elapsedSec}
+              isRunning={isSelectedRunning}
+              onClose={() => setTraceOpen(false)}
+            />
+          </aside>
+        </div>
       )}
     </div>
   );
