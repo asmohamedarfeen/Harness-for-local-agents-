@@ -1,0 +1,9 @@
+# Progress Log (`docs/progress/`)
+
+Chronological, append-only progress checkpoints for **LocalCodex** (MRPL **PS 26117**).
+
+**Naming convention:** `progress.<N>-YYYY-MM-DD-HHMM.md` (local time, IST `+05:30`).
+
+| # | Timestamp | Version | Stage Reached | Log File |
+| :---: | :--- | :---: | :--- | :--- |
+| **1** | 2026-12-25 11:16 | `v0.2.0` | Stage 0 & Stage 1 **Done** · Stage 2 **Planned** | [progress.1-2026-12-25-1116.md](./progress.1-2026-12-25-1116.md) |
