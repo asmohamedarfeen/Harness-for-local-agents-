@@ -13,7 +13,23 @@ Harness-for-local-agents-/
 │   ├── hooks.json                    # Lifecycle hooks (SessionStart, PreEdit, PostEdit, PreCommit...)
 │   ├── swarm-routing.yaml            # Auto-routed low/medium effort & model policy (Antigravity/Codex/Claude)
 │   └── ROUTING.md                    # Human/agent guide to parallel swarm & auto-escalation rules
-├── backend/
+├── rust_daemon/                      # CONTROL PLANE (Hybrid Structure 2+ — Cargo workspace)
+│   ├── Cargo.toml
+│   └── crates/
+│       ├── lc-core/                  # (R1) TraceContext, LcError, JSON logs, TimingSpan, profile reader
+│       ├── lc-sovereignty/           # (R1) Pure-std SHA-256, loopback URL validator, EgressCounter
+│       ├── lc-audit/                 # (R1) SHA-256 hash-chain AuditChain + JSONL append/verify
+│       ├── lc-policy/                # (R1) 6-stage deny-first policy gate mirroring config/policy.yaml
+│       ├── lc-router/                # (R2) Profile loader, role classifier, VRAM swap lock, local HTTP client
+│       ├── lc-agent/                 # (R2) Task state machine, 3-tier compactor, eager/lazy tools, loop guard
+│       ├── lc-server/                # (R2) Loopback HTTP/1.1 + SSE daemon, HMAC-SHA256 JWT, RBAC routes
+│       └── lc-cli/                   # (R3) Thin static CLI speaking stream-json to lc-server
+├── contracts/                        # SINGLE SOURCE OF TRUTH (Rust <-> Python <-> TypeScript)
+│   ├── README.md
+│   ├── events/                       # stream_event.schema.json (Draft 2020-12)
+│   └── workers/                      # worker_rpc.schema.json (Draft 2020-12)
+├── backend/                          # Specialist Python workers (v0.1.0 control-plane stubs retained until R2 parity)
+│   ├── worker_runner.py              # (R3) JSON stdin/stdout RPC dispatcher matching worker_rpc.schema.json
 │   ├── __init__.py
 │   ├── main.py                       # Entrypoint & AppContext wiring (config, logger, tracer, router)
 │   ├── core/                         # Shared infrastructure (config, errors, logging, debug tracing)
@@ -38,17 +54,14 @@ Harness-for-local-agents-/
 │   ├── audit/                        # Hash-chained PostgreSQL audit_events + append-only JSONL rollouts
 │   ├── network_monitor/              # Live zero-egress monitor (external_calls == 0) & proof export
 │   └── cli/                          # Thin local CLI/TUI client speaking stream-json / ACP to daemon
-├── frontend/                         # Offline React + Vite + TS + Tailwind (zero CDNs / Google Fonts)
-│   ├── README.md
+├── frontend/                         # Zero-download offline ES-module Web UI (0 CDNs / 0 Google Fonts / 0 innerHTML)
+│   ├── index.html
 │   └── src/
-│       ├── components/               # Chat, DiffViewer, ApprovalCard, EgressMonitor, ArtifactPreview
-│       ├── pages/                    # WorkbenchPage, KnowledgeBasePage, AuditPage, AdminModelsPage
-│       ├── layouts/                  # SovereignShell (sidebar + canvas + zero-egress proof badge)
-│       ├── hooks/                    # useAgentStream, usePermissions, useEgressStatus
-│       ├── services/                 # REST + WebSocket clients ONLY
-│       ├── store/                    # Sessions, tasks, model badges, artifacts
-│       ├── routes/                   # Role-gated routes
-│       └── utils/                    # Pure display & SHA-256 helpers
+│       ├── main.js                   # SovereignShell layout + telemetry polling
+│       ├── styles/index.css          # System font stack + dark/slate theme
+│       ├── components/               # egressBadge, modelChip, approvalCard, artifactCard
+│       ├── pages/                    # loginPage, workbenchPage, auditPage, modelsPage
+│       └── services/api.js           # Single REST + SSE client layer for lc-server
 ├── config/
 │   ├── models.yaml                   # Top-level hardware detection & profile index
 │   ├── policy.yaml                   # Deny-first rules & RBAC capability matrix

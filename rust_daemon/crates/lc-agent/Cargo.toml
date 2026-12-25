@@ -1,0 +1,9 @@
+[package]
+name = "lc-agent"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+lc-core = { path = "../lc-core" }
+lc-audit = { path = "../lc-audit" }
+lc-policy = { path = "../lc-policy" }

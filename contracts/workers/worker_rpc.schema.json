@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "localcodex/contracts/workers/worker_rpc.schema.json",
+  "title": "LocalCodex WorkerRPC",
+  "description": "Typed JSON RPC request/response contract between Rust worker supervisor and isolated Python specialist workers.",
+  "oneOf": [
+    { "$ref": "#/$defs/WorkerRequest" },
+    { "$ref": "#/$defs/WorkerResponse" }
+  ],
+  "$defs": {
+    "WorkerRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trace_id",
+        "task_id",
+        "worker",
+        "action",
+        "args"
+      ],
+      "properties": {
+        "trace_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "worker": {
+          "type": "string",
+          "enum": [
+            "ocr",
+            "rag",
+            "deliverables",
+            "sandbox"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "object"
+        }
+      }
+    },
+    "WorkerResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trace_id",
+        "task_id",
+        "status",
+        "qa_verified"
+      ],
+      "properties": {
+        "trace_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "error"
+          ]
+        },
+        "qa_verified": {
+          "type": "boolean"
+        },
+        "artifact_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "result": {
+          "type": "object"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

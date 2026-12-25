@@ -1,0 +1,8 @@
+[package]
+name = "lc-policy"
+version = "0.1.0"
+edition = "2021"
+description = "6-stage deny-first policy, RBAC, and permission mode gate for LocalCodex."
+
+[dependencies]
+lc-core = { path = "../lc-core" }

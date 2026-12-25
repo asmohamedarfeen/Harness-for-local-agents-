@@ -1,0 +1,12 @@
+[package]
+name = "lc-server"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+lc-core = { path = "../lc-core" }
+lc-sovereignty = { path = "../lc-sovereignty" }
+lc-audit = { path = "../lc-audit" }
+lc-policy = { path = "../lc-policy" }
+lc-router = { path = "../lc-router" }
+lc-agent = { path = "../lc-agent" }

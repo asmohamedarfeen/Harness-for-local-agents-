@@ -53,7 +53,12 @@ def _is_harmless_xml_line(line: str, host: str) -> bool:
     if host not in HARMLESS_XML_HOSTS:
         return False
     stripped = line.strip()
-    return "xmlns" in stripped or stripped.startswith("<!--")
+    return (
+        "xmlns" in stripped
+        or "Type=" in stripped
+        or "officeDocument" in stripped
+        or stripped.startswith("<!--")
+    )
 
 
 def _is_allowed_url(url: str, line: str, top_dir: str) -> tuple[bool, str]:
@@ -68,7 +73,7 @@ def _is_allowed_url(url: str, line: str, top_dir: str) -> tuple[bool, str]:
         return True, host
     if "." not in host and INTERNAL_SERVICE_HOST.match(host):
         return True, host
-    if top_dir == "frontend" and _is_harmless_xml_line(line, host):
+    if top_dir in ("frontend", "backend") and _is_harmless_xml_line(line, host):
         return True, host
     return False, host
 

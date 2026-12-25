@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lc-core",
+    "crates/lc-sovereignty",
+    "crates/lc-audit",
+    "crates/lc-policy",
+    "crates/lc-router",
+    "crates/lc-agent",
+    "crates/lc-server",
+    "crates/lc-cli",
+]

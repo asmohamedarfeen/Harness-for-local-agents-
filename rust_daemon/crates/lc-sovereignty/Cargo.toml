@@ -1,0 +1,8 @@
+[package]
+name = "lc-sovereignty"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust FIPS 180-4 SHA-256, zero-egress URL validation, and egress counters for LocalCodex."
+
+[dependencies]
+lc-core = { path = "../lc-core" }

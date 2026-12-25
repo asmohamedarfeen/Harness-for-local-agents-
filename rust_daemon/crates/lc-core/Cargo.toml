@@ -1,0 +1,7 @@
+[package]
+name = "lc-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core error types, structured JSON logging, timing spans, and profile parsing for LocalCodex."
+
+[dependencies]

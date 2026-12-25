@@ -1,0 +1,25 @@
+# LocalCodex (MRPL PS 26117) — Apple Silicon M4 Pro (Metal 24 GB) Override
+#
+# Bridges `lc-server` strictly to the native host Ollama daemon running on
+# Apple Silicon Metal at `http://host.docker.internal:11434`.
+# Zero external URLs or internet egress.
+#
+# Usage:
+#   docker compose -f deploy/compose/compose.yml -f deploy/compose/compose.mac-metal.yml up -d
+
+services:
+  lc-server:
+    environment:
+      HARDWARE_PROFILE: ${HARDWARE_PROFILE:-metal-24gb}
+      LC_INFERENCE_PROVIDER: ollama
+      LC_OLLAMA_BASE_URL: http://host.docker.internal:11434
+      LC_PLANNER_BASE_URL: http://host.docker.internal:11434
+      LC_CODER_BASE_URL: http://host.docker.internal:11434
+      LC_VISION_BASE_URL: http://host.docker.internal:11434
+      LC_FAST_BASE_URL: http://host.docker.internal:11434
+      LC_EMBEDDER_BASE_URL: http://host.docker.internal:11434
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

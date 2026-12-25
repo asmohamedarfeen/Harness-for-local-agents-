@@ -1,0 +1,147 @@
+# LocalCodex (MRPL PS 26117) — NVIDIA CUDA Linux Override (vLLM V1)
+#
+# Launches sovereign `vllm-text`, `vllm-vl`, and `ocr-gpu` services on the
+# `app-internal` bridge network (`internal: true`) using pre-staged local
+# model weights mounted read-only from `${LC_MODELS_DIR}`.
+# Zero external URLs, registries, or Hugging Face Hub downloads.
+#
+# Usage:
+#   docker compose -f deploy/compose/compose.yml -f deploy/compose/compose.linux-cuda.yml up -d
+
+services:
+  lc-server:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      vllm-text:
+        condition: service_started
+      vllm-vl:
+        condition: service_started
+      ocr-gpu:
+        condition: service_started
+    environment:
+      HARDWARE_PROFILE: ${HARDWARE_PROFILE:-cuda-48gb}
+      LC_INFERENCE_PROVIDER: vllm
+      LC_PLANNER_BASE_URL: http://vllm-text:8000/v1
+      LC_CODER_BASE_URL: http://vllm-text:8000/v1
+      LC_VISION_BASE_URL: http://vllm-vl:8001/v1
+      LC_FAST_BASE_URL: http://vllm-text:8000/v1
+      LC_EMBEDDER_BASE_URL: http://ocr-gpu:8002
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+
+  vllm-text:
+    image: ${VLLM_IMAGE:-localcodex/vllm-openai:latest}
+    pull_policy: never
+    restart: unless-stopped
+    gpus: all
+    command:
+      - "--model"
+      - "/models/${VLLM_TEXT_MODEL_DIR:-Qwen3-32B-AWQ}"
+      - "--served-model-name"
+      - "${VLLM_TEXT_MODEL_NAME:-Qwen/Qwen3-32B-AWQ}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--enable-prefix-caching"
+      - "--gpu-memory-utilization"
+      - "${VLLM_TEXT_GPU_MEM_UTIL:-0.65}"
+      - "--max-model-len"
+      - "${VLLM_TEXT_MAX_MODEL_LEN:-32768}"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "${VLLM_TOOL_CALL_PARSER:-hermes}"
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+    volumes:
+      - "${LC_MODELS_DIR:-/opt/localcodex/models}:/models:ro"
+    networks:
+      - app-internal
+    ipc: host
+    security_opt:
+      - "no-new-privileges:true"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  vllm-vl:
+    image: ${VLLM_IMAGE:-localcodex/vllm-openai:latest}
+    pull_policy: never
+    restart: unless-stopped
+    gpus: all
+    command:
+      - "--model"
+      - "/models/${VLLM_VL_MODEL_DIR:-Qwen2.5-VL-7B-Instruct-AWQ}"
+      - "--served-model-name"
+      - "${VLLM_VL_MODEL_NAME:-Qwen/Qwen2.5-VL-7B-Instruct-AWQ}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8001"
+      - "--enable-prefix-caching"
+      - "--gpu-memory-utilization"
+      - "${VLLM_VL_GPU_MEM_UTIL:-0.25}"
+      - "--max-model-len"
+      - "${VLLM_VL_MAX_MODEL_LEN:-16384}"
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+    volumes:
+      - "${LC_MODELS_DIR:-/opt/localcodex/models}:/models:ro"
+    networks:
+      - app-internal
+    ipc: host
+    security_opt:
+      - "no-new-privileges:true"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  ocr-gpu:
+    image: ${OCR_GPU_IMAGE:-localcodex/ocr-gpu:latest}
+    pull_policy: never
+    restart: unless-stopped
+    gpus: all
+    environment:
+      LC_OCR_HOST: "0.0.0.0"
+      LC_OCR_PORT: "8002"
+      LC_MODELS_DIR: /models
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      DO_NOT_TRACK: "1"
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+    volumes:
+      - "${LC_MODELS_DIR:-/opt/localcodex/models}:/models:ro"
+    networks:
+      - app-internal
+    security_opt:
+      - "no-new-privileges:true"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+networks:
+  app-internal:
+    driver: bridge
+    internal: true
