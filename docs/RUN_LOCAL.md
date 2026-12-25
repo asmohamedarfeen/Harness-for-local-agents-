@@ -6,6 +6,22 @@ Exact steps to start **LocalCodex** (React UI + Rust `lc-server` + Python worker
 
 ---
 
+## Quick Start (One Command)
+
+**macOS / Linux (`metal-24gb`):**
+```bash
+./scripts/start_local.sh
+```
+
+**Windows PowerShell (`cuda-8gb`):**
+```powershell
+.\scripts\start_local.ps1
+```
+
+Then open **http://127.0.0.1:3000**. Press `Ctrl+C` to stop all services cleanly.
+
+---
+
 ## 1. Prerequisites
 
 | Tool | Required For | Check |

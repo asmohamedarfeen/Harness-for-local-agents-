@@ -333,7 +333,7 @@ mod tests {
         );
         assert_eq!(st, 201);
         assert_eq!(extract_json_string(&t2_body, "role").as_deref(), Some("planner"));
-        assert_eq!(extract_json_u64(&t2_body, "swap_count"), Some(1));
+        assert_eq!(extract_json_u64(&t2_body, "swap_count"), Some(0));
 
         // 8. Approve task 1
         let (st, app_body) = send_http(

@@ -4,6 +4,21 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-25
+
+### Added
+- **Phase 2 — Stage 7 (`P2.7`): Packaging & `v2.0.0` Release:**
+  - Added one-command offline launchers: `scripts/start_local.sh` (macOS/Linux `metal-24gb`) and `scripts/start_local.ps1` (Windows RTX 4060 8 GB `cuda-8gb`).
+  - Updated `docs/RUN_LOCAL.md` with Quick Start one-command launch instructions.
+  - Updated `.agents/hook-trust.sha256` manifest covering all scripts.
+- **Full Phase 2 Milestone Summary (`v1.2.0` → `v2.0.0`):**
+  - Real SSE token streaming, multi-turn conversation memory, cancellation & secure artifact downloads.
+  - Autonomous multi-step agent tool loop (`POST /api/agent/run`), collapsible Tool Call Cards & artifact undo.
+  - Durable SQLite + 768-dim `nomic-embed-text` vector RAG store + production PostgreSQL/`pgvector` schema.
+  - Multimodal OCR & P&ID Studio powered by `glm-ocr:q8_0` with automatic offline HEIC/HEIF → PNG conversion.
+  - Full deliverables suite: pure-stdlib `.docx`, `.xlsx`, and `.pptx` builders with QA verification & SHA-256 sealing.
+  - SHA-256 sealed Sovereignty Compliance Report (`GET /api/compliance/report`) and hook trust verification.
+
 ## [1.7.0] - 2026-12-25
 
 ### Added

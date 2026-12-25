@@ -64,8 +64,8 @@ mod tests {
         let metal = load_hardware_profile(&profile_path("metal-24gb")).unwrap();
         let vision = metal.model_for(ModelRole::Vision).unwrap();
         assert!(vision.supports_vision);
-        assert!(!vision.supports_tools);
-        assert_eq!(vision.vram_gb, Some(6.5));
+        assert!(vision.supports_tools);
+        assert_eq!(vision.vram_gb, Some(7.6));
         assert_eq!(vision.context_limit, Some(16384));
         assert_eq!(
             metal.model_for(ModelRole::Planner).unwrap().tool_grammar.as_deref(),
@@ -170,7 +170,7 @@ models:
         let p_plan = router.select(ModelRole::Planner).unwrap();
         assert!(p_plan.evicted_model_ids.is_empty());
         assert_eq!(p_plan.swap_count, 0);
-        assert_eq!(router.loaded_heavy_models(), vec!["qwen3:14b-q4_K_M"]);
+        assert_eq!(router.loaded_heavy_models(), vec!["qwen3.5:9b"]);
 
         // Re-select Planner — no swap
         let p_plan_again = router.select(ModelRole::Planner).unwrap();
@@ -181,24 +181,24 @@ models:
         let p_fast_again = router.select(ModelRole::Fast).unwrap();
         assert!(p_fast_again.evicted_model_ids.is_empty());
         assert_eq!(p_fast_again.swap_count, 0);
-        assert_eq!(router.loaded_heavy_models(), vec!["qwen3:14b-q4_K_M"]);
+        assert_eq!(router.loaded_heavy_models(), vec!["qwen3.5:9b"]);
 
-        // Load Coder (heavy) — evicts Planner, leaves Fast/Embedder loaded
+        // Load Coder (shared qwen3.5:9b on metal-24gb) — stays resident with 0 swaps
         let p_coder = router.select(ModelRole::Coder).unwrap();
-        assert_eq!(p_coder.evicted_model_ids, vec!["qwen3:14b-q4_K_M"]);
-        assert_eq!(p_coder.swap_count, 1);
-        assert_eq!(router.swap_count(), 1);
-        assert_eq!(router.loaded_heavy_models(), vec!["qwen2.5-coder:14b-q4_K_M"]);
+        assert!(p_coder.evicted_model_ids.is_empty());
+        assert_eq!(p_coder.swap_count, 0);
+        assert_eq!(router.swap_count(), 0);
+        assert_eq!(router.loaded_heavy_models(), vec!["qwen3.5:9b"]);
 
-        // Load Vision (heavy) — evicts Coder
+        // Load Vision (shared qwen3.5:9b on metal-24gb) — still 0 swaps
         let p_vision = router.select(ModelRole::Vision).unwrap();
-        assert_eq!(p_vision.evicted_model_ids, vec!["qwen2.5-coder:14b-q4_K_M"]);
-        assert_eq!(p_vision.swap_count, 2);
-        assert_eq!(router.loaded_heavy_models(), vec!["qwen2.5vl:7b-q4_K_M"]);
+        assert!(p_vision.evicted_model_ids.is_empty());
+        assert_eq!(p_vision.swap_count, 0);
+        assert_eq!(router.loaded_heavy_models(), vec!["qwen3.5:9b"]);
 
         let status = router.status_json();
         assert!(status.contains("\"profile_id\":\"metal-24gb\""));
-        assert!(status.contains("\"swap_count\":2"));
+        assert!(status.contains("\"swap_count\":0"));
         assert!(status.contains("\"fast\""));
         assert!(status.contains("\"embedder\""));
         assert!(status.contains("\"vision\""));
@@ -223,7 +223,7 @@ models:
         }
 
         assert_eq!(router.swap_count(), 0);
-        assert_eq!(router.loaded_heavy_models().len(), 3);
+        assert_eq!(router.loaded_heavy_models().len(), 2);
     }
 
     #[test]

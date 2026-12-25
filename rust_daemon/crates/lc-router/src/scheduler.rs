@@ -47,11 +47,18 @@ impl ModelRouter {
 
     /// Returns the `model_id` values of all currently loaded heavy models.
     pub fn loaded_heavy_models(&self) -> Vec<String> {
-        self.loaded_models
-            .iter()
-            .filter(|role| role.is_heavy())
-            .filter_map(|role| self.profile.model_for(*role).map(|s| s.model_id.clone()))
-            .collect()
+        let mut out: Vec<String> = Vec::new();
+        for role in &self.loaded_models {
+            if !role.is_heavy() {
+                continue;
+            }
+            if let Some(spec) = self.profile.model_for(*role) {
+                if !out.contains(&spec.model_id) {
+                    out.push(spec.model_id.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Selects and prepares the model for `role`, applying the profile's [`SwapPolicy`].
@@ -71,8 +78,14 @@ impl ModelRouter {
         let mut evicted_model_ids = Vec::new();
         if self.profile.swap_policy == SwapPolicy::SingleActiveHeavy && role.is_heavy() {
             let mut remaining = Vec::with_capacity(self.loaded_models.len());
+            let target_model_id = spec.model_id.as_str();
             for loaded in self.loaded_models.drain(..) {
-                if loaded.is_heavy() && loaded != role {
+                let same_model = self
+                    .profile
+                    .model_for(loaded)
+                    .map(|s| s.model_id == target_model_id)
+                    .unwrap_or(false);
+                if loaded.is_heavy() && loaded != role && !same_model {
                     if let Some(evicted_spec) = self.profile.model_for(loaded) {
                         evicted_model_ids.push(evicted_spec.model_id.clone());
                     }
