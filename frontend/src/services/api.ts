@@ -1,8 +1,14 @@
 import type {
   ArtifactItem,
   AuditResponse,
+  CompactionResult,
+  ConversationDetail,
+  ConversationSummary,
   HealthResponse,
   LoginResponse,
+  MemoryFact,
+  MemoryFactCategory,
+  MemoryStats,
   ModelsStatus,
   NetworkStatus,
   StreamEvent,
@@ -74,7 +80,7 @@ export function getApiBaseUrl(): string {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "DELETE";
   token?: string | null;
   body?: unknown;
   rawText?: boolean;
@@ -285,20 +291,29 @@ export function undoTask(
 
 export async function streamAgentRun(
   token: string,
-  payload: { prompt: string; mode?: TaskMode },
+  payload: { prompt: string; mode?: TaskMode; conversation_id?: string },
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
+  const bodyPayload: {
+    prompt: string;
+    mode: TaskMode;
+    conversation_id?: string;
+  } = {
+    prompt: payload.prompt,
+    mode: payload.mode || "sandbox_auto",
+  };
+  if (payload.conversation_id) {
+    bodyPayload.conversation_id = payload.conversation_id;
+  }
+
   const response = await fetch(`${baseUrl}/api/agent/run`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({
-      prompt: payload.prompt,
-      mode: payload.mode || "sandbox_auto",
-    }),
+    body: JSON.stringify(bodyPayload),
     signal,
   });
 
@@ -396,4 +411,105 @@ export async function streamChat(
       }
     }
   }
+}
+
+export function listConversations(
+  token: string,
+): Promise<{ conversations: ConversationSummary[] }> {
+  return request<{ conversations: ConversationSummary[] }>("/api/conversations", {
+    method: "GET",
+    token,
+  });
+}
+
+export function getConversation(
+  token: string,
+  id: string,
+): Promise<ConversationDetail> {
+  return request<ConversationDetail>(
+    `/api/conversations/${encodeURIComponent(id)}`,
+    { method: "GET", token },
+  );
+}
+
+export function renameConversation(
+  token: string,
+  id: string,
+  title: string,
+): Promise<{ id: string; title: string }> {
+  return request<{ id: string; title: string }>(
+    `/api/conversations/${encodeURIComponent(id)}/rename`,
+    {
+      method: "POST",
+      token,
+      body: { title },
+    },
+  );
+}
+
+export function compactConversation(
+  token: string,
+  id: string,
+): Promise<CompactionResult> {
+  return request<CompactionResult>(
+    `/api/conversations/${encodeURIComponent(id)}/compact`,
+    {
+      method: "POST",
+      token,
+    },
+  );
+}
+
+export function deleteConversation(
+  token: string,
+  id: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request<{ id: string; deleted: boolean }>(
+    `/api/conversations/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      token,
+    },
+  );
+}
+
+export function listMemoryFacts(
+  token: string,
+): Promise<{ facts: MemoryFact[] }> {
+  return request<{ facts: MemoryFact[] }>("/api/memory/facts", {
+    method: "GET",
+    token,
+  });
+}
+
+export function addMemoryFact(
+  token: string,
+  content: string,
+  category: MemoryFactCategory,
+): Promise<MemoryFact> {
+  return request<MemoryFact>("/api/memory/facts", {
+    method: "POST",
+    token,
+    body: { content, category },
+  });
+}
+
+export function deleteMemoryFact(
+  token: string,
+  id: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request<{ id: string; deleted: boolean }>(
+    `/api/memory/facts/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      token,
+    },
+  );
+}
+
+export function getMemoryStats(token: string): Promise<MemoryStats> {
+  return request<MemoryStats>("/api/memory/stats", {
+    method: "GET",
+    token,
+  });
 }

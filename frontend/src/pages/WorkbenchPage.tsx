@@ -19,6 +19,7 @@ import {
   DownloadIcon,
   FileTextIcon,
   ImageIcon,
+  KnowledgeIcon,
   LockIcon,
   MarkIcon,
   PanelRightIcon,
@@ -33,11 +34,15 @@ import {
   UndoIcon,
 } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { MemoryDrawer } from "../components/MemoryDrawer";
 import { RunTracePanel } from "../components/RunTracePanel";
 import {
   cancelTask,
+  compactConversation,
   downloadArtifact,
+  getConversation,
   listArtifacts,
+  listMemoryFacts,
   streamAgentRun,
   streamChat,
   undoTask,
@@ -46,6 +51,9 @@ import type {
   AppView,
   ArtifactItem,
   ChatTurn,
+  CompactionResult,
+  ConversationDetail,
+  MemoryStatusEvent,
   Session,
   TaskMode,
   ToolCallTrace,
@@ -114,6 +122,8 @@ const QUICK_ACTIONS: Array<{
   },
 ];
 
+const ACTIVE_CONV_STORAGE_KEY = "localcodex.activeConvId";
+
 const isImageFile = (f: File) =>
   f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(f.name);
 const isHeicFile = (f: File) =>
@@ -126,6 +136,67 @@ const estTokPerSec = (text: string, sec?: number) =>
   !text || sec === undefined || sec <= 0.2
     ? null
     : Math.max(1, Math.round(Math.max(1, text.length / 4) / sec));
+
+function readSavedConversationId(): string | null {
+  try {
+    const val = window.sessionStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
+    return val && val.trim().length > 0 ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedConversationId(id: string): void {
+  try {
+    window.sessionStorage.setItem(ACTIVE_CONV_STORAGE_KEY, id);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function clearSavedConversationId(): void {
+  try {
+    window.sessionStorage.removeItem(ACTIVE_CONV_STORAGE_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function formatTokShort(tokens: number): string {
+  const safe = Number.isFinite(tokens) && tokens >= 0 ? tokens : 0;
+  if (safe >= 1000) return `${(safe / 1000).toFixed(1)}k`;
+  return String(Math.round(safe));
+}
+
+function budgetBarColor(pct: number): string {
+  if (pct >= 82) return "bg-[#dc2626]";
+  if (pct >= 70) return "bg-[#d97706]";
+  if (pct >= 55) return "bg-[#2563eb]";
+  return "bg-[#16a34a]";
+}
+
+function budgetTextColor(pct: number): string {
+  if (pct >= 82) return "text-[#991b1b]";
+  if (pct >= 70) return "text-[#92400e]";
+  if (pct >= 55) return "text-[#1d4ed8]";
+  return "text-[#166534]";
+}
+
+function formatShortTier(tier?: string): string | null {
+  if (!tier || tier === "none") return null;
+  if (tier.startsWith("tier1")) return "tier1";
+  if (tier.startsWith("tier2")) return "tier2";
+  if (tier.startsWith("tier3")) return "tier3";
+  return tier;
+}
+
+function tierBadgeTone(tier?: string): "blue" | "yellow" | "red" | "neutral" {
+  if (!tier) return "neutral";
+  if (tier.startsWith("tier3")) return "red";
+  if (tier.startsWith("tier2")) return "yellow";
+  if (tier.startsWith("tier1")) return "blue";
+  return "neutral";
+}
 
 let traceEventCounter = 0;
 function makeTraceEvent(
@@ -188,14 +259,28 @@ export function WorkbenchPage({
   const stickRef = useRef(true);
   const activeTurnIdRef = useRef<string | null>(null);
   const runStartRef = useRef<number>(0);
+  const restoredConvRef = useRef(false);
+  const pinnedFactsCountRef = useRef(0);
+  const compactTimerRef = useRef<number | null>(null);
 
-  const [conversationId, setConversationId] = useState(newConversationId);
+  const [conversationId, setConversationId] = useState(
+    () => readSavedConversationId() || newConversationId(),
+  );
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<TaskMode>("request_review");
   const [agentMode, setAgentMode] = useState(false);
   const [images, setImages] = useState<AttachedImage[]>([]);
   const [isDragging, setIsDragging] = useState(false);
+
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryRefreshSignal, setMemoryRefreshSignal] = useState(0);
+  const [pinnedFactsCount, setPinnedFactsCount] = useState(0);
+  const [conversationSummary, setConversationSummary] = useState("");
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatusEvent | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [compactFeedback, setCompactFeedback] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [livePhase, setLivePhase] = useState("");
@@ -240,6 +325,117 @@ export function WorkbenchPage({
   useEffect(() => {
     void refreshArtifacts();
   }, [refreshArtifacts]);
+
+  useEffect(() => {
+    pinnedFactsCountRef.current = pinnedFactsCount;
+  }, [pinnedFactsCount]);
+
+  useEffect(() => {
+    return () => {
+      if (compactTimerRef.current !== null) {
+        window.clearTimeout(compactTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showCompactFeedback = useCallback((label: string) => {
+    setCompactFeedback(label);
+    if (compactTimerRef.current !== null) {
+      window.clearTimeout(compactTimerRef.current);
+    }
+    compactTimerRef.current = window.setTimeout(() => {
+      setCompactFeedback(null);
+    }, 2400);
+  }, []);
+
+  const applyConversationDetail = useCallback(
+    (detail: ConversationDetail, closeDrawer: boolean) => {
+      setConversationId(detail.id);
+      writeSavedConversationId(detail.id);
+      const restoredTurns: ChatTurn[] = (detail.messages ?? []).map((msg, idx) => {
+        const role: "user" | "assistant" = msg.role === "user" ? "user" : "assistant";
+        const rawContent = typeof msg.content === "string" ? msg.content : "";
+        const content =
+          role === "assistant" ? splitThinkingContent(rawContent).answer : rawContent;
+        return {
+          id: `${role === "user" ? "u" : "a"}-saved-${detail.id}-${idx}`,
+          role,
+          content,
+          streaming: false,
+        };
+      });
+      setTurns(restoredTurns);
+      setTracesByTurn({});
+      setSelectedTraceTurnId(null);
+      setTraceOpen(false);
+      setConversationSummary(detail.summary || "");
+      setSummaryExpanded(false);
+      setMemoryStatus({
+        conversation_id: detail.id,
+        tokens_before: detail.approx_tokens ?? 0,
+        tokens_after: detail.approx_tokens ?? 0,
+        budget_tokens: detail.budget_tokens ?? 0,
+        utilization_pct: detail.utilization_pct ?? 0,
+        tier: detail.compaction_tier || "none",
+        compacted: false,
+        pinned_facts_count: pinnedFactsCountRef.current,
+      });
+      setError("");
+      setActiveTaskId(null);
+      setActiveTurnId(null);
+      activeTurnIdRef.current = null;
+      setActiveModel("");
+      setLivePhase("");
+      setConfirmUndoTaskId(null);
+      setCompactFeedback(null);
+      if (closeDrawer) setMemoryOpen(false);
+      stickRef.current = true;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void listMemoryFacts(session.token)
+      .then((res) => {
+        if (cancelled) return;
+        const count = res.facts?.length ?? 0;
+        setPinnedFactsCount(count);
+        pinnedFactsCountRef.current = count;
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.token]);
+
+  useEffect(() => {
+    if (restoredConvRef.current) return;
+    restoredConvRef.current = true;
+    if (turns.length > 0) return;
+    const savedId = readSavedConversationId();
+    if (!savedId) return;
+    let cancelled = false;
+    void getConversation(session.token, savedId)
+      .then((detail) => {
+        if (cancelled || !detail) return;
+        if (Array.isArray(detail.messages) && detail.messages.length > 0) {
+          applyConversationDetail(detail, false);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const status = (err as { status?: number })?.status;
+        if (status === 404) {
+          clearSavedConversationId();
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.token, turns.length, applyConversationDetail]);
 
   useEffect(() => {
     if (!prefillPrompt) return;
@@ -350,11 +546,16 @@ export function WorkbenchPage({
 
   function handleNewChat() {
     if (busy) void handleStop();
+    clearSavedConversationId();
     setConversationId(newConversationId());
     setTurns([]);
     setTracesByTurn({});
     setSelectedTraceTurnId(null);
     setTraceOpen(false);
+    setConversationSummary("");
+    setSummaryExpanded(false);
+    setMemoryStatus(null);
+    setCompactFeedback(null);
     setError("");
     setActiveTaskId(null);
     setActiveTurnId(null);
@@ -364,6 +565,55 @@ export function WorkbenchPage({
     setConfirmUndoTaskId(null);
     stickRef.current = true;
     window.setTimeout(() => textareaRef.current?.focus(), 20);
+  }
+
+  function handleSelectConversation(detail: ConversationDetail) {
+    if (busy) void handleStop();
+    applyConversationDetail(detail, true);
+  }
+
+  function handleDeletedConversation(id: string) {
+    if (id === conversationId) {
+      handleNewChat();
+    }
+  }
+
+  function handleCompacted(result: CompactionResult) {
+    setMemoryRefreshSignal((n) => n + 1);
+    if (result.id && result.id !== conversationId) {
+      return;
+    }
+    setMemoryStatus({
+      conversation_id: result.id || conversationId,
+      tokens_before: result.tokens_before,
+      tokens_after: result.tokens_after,
+      budget_tokens: result.budget_tokens,
+      utilization_pct: result.utilization_pct,
+      tier: result.tier || "none",
+      compacted: result.compacted,
+      pinned_facts_count: pinnedFactsCountRef.current,
+    });
+    if (typeof result.summary === "string") {
+      setConversationSummary(result.summary);
+    }
+    const saved = result.tokens_before - result.tokens_after;
+    showCompactFeedback(
+      saved > 0 ? `Saved ${formatTokShort(saved)} tok` : "Already compact",
+    );
+  }
+
+  async function handleManualCompact() {
+    if (isReviewer || busy || compacting || turns.length === 0) return;
+    setCompacting(true);
+    setError("");
+    try {
+      const result = await compactConversation(session.token, conversationId);
+      handleCompacted(result);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not compact conversation.");
+    } finally {
+      setCompacting(false);
+    }
   }
 
   async function handleConfirmUndo(taskId: string) {
@@ -414,6 +664,7 @@ export function WorkbenchPage({
     };
 
     stickRef.current = true;
+    writeSavedConversationId(conversationId);
     setError("");
     setPrompt("");
     setImages([]);
@@ -644,6 +895,45 @@ export function WorkbenchPage({
           events: [...prev.events, makeTraceEvent(atSec, "file_written", filePath, "green")],
         }));
         void refreshArtifacts();
+      } else if (name === "memory_status") {
+        const memEvent: MemoryStatusEvent = {
+          conversation_id: String(payload.conversation_id || conversationId),
+          tokens_before: Number(payload.tokens_before ?? 0),
+          tokens_after: Number(payload.tokens_after ?? 0),
+          budget_tokens: Number(payload.budget_tokens ?? 0),
+          utilization_pct: Number(payload.utilization_pct ?? 0),
+          tier: String(payload.tier || "none"),
+          compacted: Boolean(payload.compacted),
+          pinned_facts_count: Number(
+            payload.pinned_facts_count ?? pinnedFactsCountRef.current,
+          ),
+        };
+        setMemoryStatus(memEvent);
+        setPinnedFactsCount(memEvent.pinned_facts_count);
+        pinnedFactsCountRef.current = memEvent.pinned_facts_count;
+        const pctRound = Math.round(memEvent.utilization_pct);
+        const memSummary = memEvent.compacted
+          ? `compacted (${memEvent.tier}) · ${formatTokShort(memEvent.tokens_after)}/${formatTokShort(memEvent.budget_tokens)} tok`
+          : `${formatTokShort(memEvent.tokens_after)}/${formatTokShort(memEvent.budget_tokens)} tok (${pctRound}%) · ${memEvent.pinned_facts_count} ${memEvent.pinned_facts_count === 1 ? "fact" : "facts"}`;
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          memory: memEvent,
+          events: [
+            ...prev.events,
+            makeTraceEvent(
+              atSec,
+              "memory_status",
+              memSummary,
+              memEvent.compacted
+                ? "yellow"
+                : memEvent.utilization_pct >= 82
+                  ? "red"
+                  : memEvent.utilization_pct >= 70
+                    ? "yellow"
+                    : "green",
+            ),
+          ],
+        }));
       } else if (name === "egress_snapshot") {
         const egress = {
           external_calls: Number(payload.external_calls ?? 0),
@@ -717,13 +1007,46 @@ export function WorkbenchPage({
           };
         });
         void refreshArtifacts();
+        setMemoryRefreshSignal((n) => n + 1);
         onRefreshNetwork();
+        if (!cancelled) {
+          void getConversation(session.token, conversationId)
+            .then((detail) => {
+              const updatedMem: MemoryStatusEvent = {
+                conversation_id: detail.id,
+                tokens_before: detail.approx_tokens,
+                tokens_after: detail.approx_tokens,
+                budget_tokens: detail.budget_tokens,
+                utilization_pct: detail.utilization_pct,
+                tier: detail.compaction_tier,
+                compacted: detail.compaction_tier !== "none",
+                pinned_facts_count: pinnedFactsCount,
+              };
+              setMemoryStatus(updatedMem);
+              setConversationSummary(detail.summary || "");
+              patchTrace(assistantId, (prev) => ({
+                ...prev,
+                memory: {
+                  ...updatedMem,
+                  pinned_facts_count: prev.memory?.pinned_facts_count ?? pinnedFactsCount,
+                },
+              }));
+            })
+            .catch(() => {
+              /* ignore if transient */
+            });
+        }
       }
     };
 
     try {
       if (runAgentMode) {
-        await streamAgentRun(session.token, { prompt: cleanPrompt, mode }, onEvent, controller.signal);
+        await streamAgentRun(
+          session.token,
+          { prompt: cleanPrompt, mode, conversation_id: conversationId },
+          onEvent,
+          controller.signal,
+        );
       } else {
         await streamChat(
           session.token,
@@ -858,50 +1181,141 @@ export function WorkbenchPage({
             </span>
           )}
         </div>
-        {(turns.length > 0 || busy) && (
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                if (!selectedTrace && latestTraceTurnId) {
-                  setSelectedTraceTurnId(latestTraceTurnId);
-                }
-                setTraceOpen((v) => !v);
-              }}
-              aria-pressed={showTracePanel}
-              className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
-                showTracePanel
-                  ? "border-[#09090b] bg-[#09090b] text-white"
-                  : "border-[#e4e4e7] bg-white text-[#27272a] hover:bg-[#f1f1f3]"
-              }`}
-            >
-              <PanelRightIcon className="h-3.5 w-3.5" />
-              <span>{showTracePanel ? "Hide trace" : "Trace"}</span>
-              {headerToolCount > 0 && (
-                <span
-                  className={`font-mono-data rounded-full px-1.5 py-[1px] text-[10px] tabular-nums ${
-                    showTracePanel
-                      ? "bg-white/20 text-white"
-                      : "bg-[#f4f4f5] text-[#52525b]"
-                  }`}
-                >
-                  {headerToolCount}
-                </span>
-              )}
-            </button>
-            {turns.length > 0 && (
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setMemoryOpen((v) => !v)}
+            aria-pressed={memoryOpen}
+            className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
+              memoryOpen
+                ? "border-[#09090b] bg-[#09090b] text-white"
+                : "border-[#e4e4e7] bg-white text-[#27272a] hover:bg-[#f1f1f3]"
+            }`}
+          >
+            <KnowledgeIcon className="h-3.5 w-3.5" />
+            <span>Memory</span>
+            {pinnedFactsCount > 0 && (
+              <span
+                className={`font-mono-data rounded-full px-1.5 py-[1px] text-[10px] tabular-nums ${
+                  memoryOpen
+                    ? "bg-white/20 text-white"
+                    : "bg-[#f4f4f5] text-[#52525b]"
+                }`}
+              >
+                {pinnedFactsCount}
+              </span>
+            )}
+          </button>
+          {(turns.length > 0 || busy) && (
+            <>
               <button
                 type="button"
-                onClick={handleNewChat}
-                className="btn-press btn-secondary inline-flex h-8 items-center gap-1.5 rounded-md border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#27272a] hover:bg-[#f1f1f3]"
+                onClick={() => {
+                  if (!selectedTrace && latestTraceTurnId) {
+                    setSelectedTraceTurnId(latestTraceTurnId);
+                  }
+                  setTraceOpen((v) => !v);
+                }}
+                aria-pressed={showTracePanel}
+                className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
+                  showTracePanel
+                    ? "border-[#09090b] bg-[#09090b] text-white"
+                    : "border-[#e4e4e7] bg-white text-[#27272a] hover:bg-[#f1f1f3]"
+                }`}
               >
-                <PlusIcon className="h-3.5 w-3.5" />
-                <span>New chat</span>
+                <PanelRightIcon className="h-3.5 w-3.5" />
+                <span>{showTracePanel ? "Hide trace" : "Trace"}</span>
+                {headerToolCount > 0 && (
+                  <span
+                    className={`font-mono-data rounded-full px-1.5 py-[1px] text-[10px] tabular-nums ${
+                      showTracePanel
+                        ? "bg-white/20 text-white"
+                        : "bg-[#f4f4f5] text-[#52525b]"
+                    }`}
+                  >
+                    {headerToolCount}
+                  </span>
+                )}
               </button>
-            )}
-          </div>
-        )}
+              {turns.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  className="btn-press btn-secondary inline-flex h-8 items-center gap-1.5 rounded-md border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#27272a] hover:bg-[#f1f1f3]"
+                >
+                  <PlusIcon className="h-3.5 w-3.5" />
+                  <span>New chat</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </header>
+
+      {/* Context Budget Pill Bar */}
+      {(memoryStatus || turns.length > 0) &&
+        (() => {
+          const tokens = memoryStatus?.tokens_after ?? 0;
+          const budget = memoryStatus?.budget_tokens ?? 0;
+          const pctRaw = memoryStatus?.utilization_pct ?? 0;
+          const pctClamped = Math.max(0, Math.min(100, pctRaw));
+          const pctLabel = Math.round(pctRaw);
+          const shortTier = formatShortTier(memoryStatus?.tier);
+          return (
+            <div
+              aria-label="Context token budget"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e4e4e7] bg-[#fafafa] px-3 py-1.5 text-[11.5px]"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                <div
+                  aria-hidden="true"
+                  className="h-[5px] w-24 overflow-hidden rounded-full bg-[#e4e4e7]"
+                >
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${budgetBarColor(pctRaw)}`}
+                    style={{
+                      width: `${memoryStatus ? Math.max(tokens > 0 ? 3 : 0, pctClamped) : 0}%`,
+                    }}
+                  />
+                </div>
+                {memoryStatus && budget > 0 ? (
+                  <span
+                    className={`font-mono-data tabular-nums font-medium ${budgetTextColor(pctRaw)}`}
+                  >
+                    {formatTokShort(tokens)} / {formatTokShort(budget)} tok ({pctLabel}%)
+                  </span>
+                ) : (
+                  <span className="font-mono-data text-[#71717a]">
+                    Context budget ready
+                  </span>
+                )}
+                {shortTier && (
+                  <Badge tone={tierBadgeTone(memoryStatus?.tier)} size="sm">
+                    <span className="font-mono-data">{shortTier}</span>
+                  </Badge>
+                )}
+                {compactFeedback && (
+                  <span className="font-mono-data text-[10.5px] text-[#166534]">
+                    {compactFeedback}
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={isReviewer || busy || compacting || turns.length === 0}
+                onClick={() => void handleManualCompact()}
+                title="Compact conversation context"
+                className="btn-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[#e4e4e7] bg-white px-2 text-[11px] font-medium text-[#27272a] hover:bg-[#f1f1f3] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <RefreshIcon
+                  className={`h-3 w-3 ${compacting ? "animate-soft-pulse" : ""}`}
+                />
+                <span>{compacting ? "Compacting…" : "Compact"}</span>
+              </button>
+            </div>
+          );
+        })()}
 
       {isReviewer && (
         <div className="flex items-center gap-2 rounded-md border border-[#fde68a] bg-[#fffbeb] px-3.5 py-2 text-[12.5px] text-[#92400e]">
@@ -972,6 +1386,35 @@ export function WorkbenchPage({
               <span>run</span>
             </span>
           </div>
+        </div>
+      )}
+
+      {/* Compacted Checkpoint Summary Banner */}
+      {conversationSummary.trim().length > 0 && (
+        <div className="overflow-hidden rounded-lg border border-[#e4e4e7] bg-[#fafafa]">
+          <button
+            type="button"
+            onClick={() => setSummaryExpanded((v) => !v)}
+            aria-expanded={summaryExpanded}
+            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-[#27272a] hover:bg-[#f1f1f3] transition-colors"
+          >
+            <span className="flex items-center gap-1.5">
+              {summaryExpanded ? (
+                <ChevronDownIcon className="h-3.5 w-3.5 text-[#71717a]" />
+              ) : (
+                <ChevronRightIcon className="h-3.5 w-3.5 text-[#71717a]" />
+              )}
+              <span>Compacted checkpoint</span>
+            </span>
+            <Badge tone="neutral" size="sm">
+              <span className="font-mono-data">in context</span>
+            </Badge>
+          </button>
+          {summaryExpanded && (
+            <div className="border-t border-[#e4e4e7] bg-white px-3.5 py-2.5 text-[12px] leading-relaxed text-[#27272a] whitespace-pre-wrap">
+              {conversationSummary}
+            </div>
+          )}
         </div>
       )}
 
@@ -1562,6 +2005,19 @@ export function WorkbenchPage({
           </aside>
         </div>
       )}
+      <MemoryDrawer
+        open={memoryOpen}
+        onClose={() => setMemoryOpen(false)}
+        token={session.token}
+        isReviewer={isReviewer}
+        activeConversationId={conversationId}
+        refreshSignal={memoryRefreshSignal}
+        onSelectConversation={handleSelectConversation}
+        onNewChat={handleNewChat}
+        onDeletedConversation={handleDeletedConversation}
+        onCompacted={handleCompacted}
+        onFactsChanged={(count) => setPinnedFactsCount(count)}
+      />
     </div>
   );
 }

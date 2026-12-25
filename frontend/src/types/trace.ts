@@ -1,4 +1,4 @@
-import type { ToolCallTrace } from "./api";
+import type { MemoryStatusEvent, ToolCallTrace } from "./api";
 
 export type RunStage =
   | "idle"
@@ -46,6 +46,7 @@ export interface RunTrace {
   toolCalls: ToolCallTrace[];
   filesWritten: string[];
   egress?: RunEgressSnapshot;
+  memory?: MemoryStatusEvent;
   error?: string;
   events: TraceEventEntry[];
 }

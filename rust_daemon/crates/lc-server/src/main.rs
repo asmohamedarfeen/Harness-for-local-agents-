@@ -98,7 +98,31 @@ fn main() {
         )
     );
 
-    let state = Arc::new(Mutex::new(AppState::new(profile, jwt_secret)));
+    let memory_dir = env::var("LOCALCODEX_MEMORY_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/memory"));
+    let app_state = AppState::with_memory_dir(profile, jwt_secret, memory_dir.clone());
+
+    println!(
+        "{}",
+        format_log_json(
+            "INFO",
+            "lc-server",
+            "memory_loaded",
+            &startup_ctx,
+            &format!(
+                "loaded {} conversation(s) and {} pinned fact(s) from '{}'",
+                app_state.conversations.len(),
+                app_state.memory_facts.len(),
+                memory_dir.display()
+            ),
+        )
+    );
+
+    let state = Arc::new(Mutex::new(app_state));
     if let Err(e) = serve_listener(listener, state, None) {
         eprintln!(
             "{}",
