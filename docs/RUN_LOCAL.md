@@ -1,29 +1,27 @@
-# Running LocalCodex Locally (Offline / Air-Gapped)
+# Running LocalCodex Locally
 
-Step-by-step guide to run **LocalCodex (`v1.0.1`)** locally with **Ollama** on:
-- **MacBook M4 Pro (24 GB Unified Memory — `metal-24gb`)**
-- **Windows NVIDIA RTX 4060 (8 GB VRAM — `cuda-8gb`)**
+Exact steps to start **LocalCodex** (React UI + Rust `lc-server` + Python workers + live Ollama) completely offline on loopback (`127.0.0.1`).
 
-> Zero external API calls, zero cloud dependencies, zero telemetry. Everything runs on `127.0.0.1`.
+> Zero external APIs, zero cloud dependencies, zero telemetry.
 
 ---
 
 ## 1. Prerequisites
 
-| Tool | Required For | Check Command |
+| Tool | Required For | Check |
 | :--- | :--- | :--- |
 | **Ollama** | Local LLM, vision, OCR & embeddings | `ollama --version` |
-| **Python 3.11+** | Backend router, OCR/RAG/sandbox workers & tests | `python3 --version` |
-| **Rust / Cargo** *(optional)* | `lc-server` daemon & `lc-cli` | `cargo --version` |
-| **Docker** *(optional)* | Full air-gapped compose deployment | `docker --version` |
+| **Rust / Cargo** | `lc-server` daemon (`127.0.0.1:8080`) | `cargo --version` |
+| **Python 3.11+** | RAG, OCR, Sandbox & Deliverables workers | `python3 --version` |
+| **Node.js 20+ / npm** | Building or developing the React UI (`127.0.0.1:3000`) | `node -v && npm -v` |
 
 ---
 
-## 2. Pull the Local Models (One-Time Setup)
+## 2. Pull the Local Models (One-Time)
 
 Make sure Ollama is running (`http://127.0.0.1:11434`), then pull the models:
 
-### Core parity stack (Mac **and** Windows)
+### Core stack (Mac M4 24 GB **and** Windows RTX 4060 8 GB)
 ```bash
 ollama pull qwen3.5:9b
 ollama pull qwen3.5:4b
@@ -41,132 +39,111 @@ Verify installed models:
 ollama list
 ```
 
-### Role-to-Model Mapping
-| Role | Model ID | Size | Purpose |
-| :--- | :--- | :--- | :--- |
-| `planner` / `coder` / `vision` | `qwen3.5:9b` | ~7.6 GB | Multi-step planning, tool calling, code gen, P&IDs/vision |
-| `fast` | `qwen3.5:4b` | ~4.0 GB | Fast routing, classification, summaries (`think: false`) |
-| `ocr` | `glm-ocr:q8_0` | ~1.8 GB | Scanned PDFs, tables, formulas, inspection reports |
-| `embedder` | `nomic-embed-text` | ~274 MB | Local 768-dim RAG embeddings |
-| `heavy` *(Mac optional)* | `gemma4:26b` | ~16 GB | Harder planning, coding & complex vision (`single_active_heavy`) |
-
-Config files:
-- Mac M4 24 GB: `config/profiles/metal-24gb.yaml`
-- Windows RTX 4060 8 GB: `config/profiles/cuda-8gb.yaml`
-- Top-level registry: `config/models.yaml`
+### Profiles
+- **Mac M4 24 GB (`metal-24gb`):** `config/profiles/metal-24gb.yaml`
+- **Windows RTX 4060 8 GB (`cuda-8gb`):** `config/profiles/cuda-8gb.yaml`
 
 ---
 
-## 3. Run the Python Backend (Live Ollama)
+## 3. Start the Entire App (2 Terminals)
 
-### macOS / Linux (Mac M4 24 GB)
+### Terminal 1 — Start `lc-server` (Live Ollama + Vision + HEIC→PNG + Workers)
+
+**macOS / Linux:**
+```bash
+cd rust_daemon
+cargo build -p lc-server
+LC_DRY_RUN=0 \
+LC_OLLAMA_BASE_URL=http://127.0.0.1:11434 \
+HARDWARE_PROFILE=metal-24gb \
+LC_JWT_SECRET="$(openssl rand -hex 32)" \
+LC_PORT=8080 \
+./target/debug/lc-server
+```
+
+**Windows PowerShell (`cuda-8gb`):**
+```powershell
+cd rust_daemon
+cargo build -p lc-server
+$env:LC_DRY_RUN="0"
+$env:LC_OLLAMA_BASE_URL="http://127.0.0.1:11434"
+$env:HARDWARE_PROFILE="cuda-8gb"
+$env:LC_JWT_SECRET=[guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
+$env:LC_PORT="8080"
+.\target\debug\lc-server.exe
+```
+
+Verify health:
+```bash
+curl http://127.0.0.1:8080/api/health
+# {"status":"ok","version":"0.3.0","profile_id":"metal-24gb","external_calls":0}
+```
+
+### Terminal 2 — Build & Serve the React UI
+
+```bash
+cd frontend
+npm install          # first time only
+npm run build
+cd ..
+python3 -m http.server 3000 --bind 127.0.0.1 --directory frontend/dist
+```
+
+Open **http://127.0.0.1:3000** in your browser and click **Sign in to Workbench**.
+
+*(Optional dev mode with hot reload: run `npm run dev` inside `frontend/` instead of `http.server`.)*
+
+---
+
+## 4. What’s Available in the UI
+
+| Page | Shortcut | Features |
+| :--- | :--- | :--- |
+| **Workbench** | `1` | Live Ollama chat, Markdown preview/raw toggle + Copy, live step & elapsed timer, **paste / drag-and-drop / attach images** (`.png`, `.jpg`, `.webp`, `.heic`/`.heif` auto-converted to PNG locally), Approval Gate, auto-saved HTML artifacts under `artifacts/<task_id>/index.html`. |
+| **Knowledge Base** | `2` | Drag-and-drop / upload `.txt`, `.md`, `.csv`, `.json`, `.log`, `.yaml`, `.py`, `.sql` for local **`rag:chunk`** indexing, persistent library, **`rag:hybrid_search`** with auto-extracted equipment tags, and one-click **Ask Workbench**. |
+| **Sandbox & Deliverables** | `3` | Isolated Python runner (`python3 -I`, `--network none`) with AST safety check, plus SHA-256 sealed **`.docx` Approval Note** generator. |
+| **Models** | `4` | Active hardware profile, swap policy, residency status, and configured model stack. |
+| **Audit Ledger** | `5` | Append-only SHA-256 hash-chained ledger showing Actor, Role, Decision, Worker/Model details, Hash, search filter, and JSONL export. |
+| **Command Palette** | `⌘K` / `Ctrl+K` | Instant keyboard navigation, status refresh, and sign out. |
+
+---
+
+## 5. Run Standalone Python Backend Check (Optional)
+
 ```bash
 LC_DRY_RUN=0 HARDWARE_PROFILE=metal-24gb python3 -m backend.main
 ```
 
-### Windows PowerShell (RTX 4060 8 GB)
-```powershell
-$env:LC_DRY_RUN="0"
-$env:HARDWARE_PROFILE="cuda-8gb"
-python -m backend.main
-```
-
-Expected output includes:
-- `"llm_healthy": true`
-- `"dry_run": false`
-- `"registered_adapters": ["ollama@http://127.0.0.1:11434"]`
-- All configured roles mapped to the models above
-
-### Dry-Run Mode (No Ollama Needed)
-```bash
-python3 -m backend.main
-```
-*(Default `LC_DRY_RUN=1` uses deterministic stubs for offline CI and unit tests.)*
-
 ---
 
-## 4. Quick Live Smoke Test (Generation + Embeddings)
+## 6. Run Tests
 
 ```bash
-python3 -c "
-import asyncio
-from backend.main import create_app_context
-from backend.models.adapters.base import AdapterRequest
-from backend.shared.types import ModelRole
+# Rust daemon tests
+cd rust_daemon && cargo test -p lc-server && cd ..
 
-async def smoke():
-    ctx = create_app_context('metal-24gb', config_path='config/profiles/metal-24gb.yaml', dry_run=False)
-    fast_spec, fast_adapter, _ = await ctx.model_router.ensure_loaded(ModelRole.FAST)
-    resp = await fast_adapter.generate(AdapterRequest(
-        model_id=fast_spec.model_id,
-        prompt='Reply with exactly: OK',
-        max_tokens=16,
-        temperature=0.0,
-        metadata={'think': False, 'num_ctx': 2048},
-    ))
-    print('FAST_REPLY:', repr(resp.text), 'latency_ms:', round(resp.latency_ms, 1))
-    emb_spec, emb_adapter, _ = await ctx.model_router.ensure_loaded(ModelRole.EMBEDDER)
-    vec = await emb_adapter.embed(emb_spec.model_id, 'hello localcodex')
-    print('EMBED_DIM:', len(vec))
-    await fast_adapter.unload(fast_spec.model_id)
-    await emb_adapter.unload(emb_spec.model_id)
-
-asyncio.run(smoke())
-"
-```
-
----
-
-## 5. Run the Rust Daemon & Offline Web UI (Optional)
-
-### Start `lc-server`
-```bash
-cd rust_daemon
-cargo run -p lc-server
-```
-
-### Serve the Offline Web UI (`frontend/` — zero `node_modules`)
-In a separate terminal:
-```bash
-python3 -m http.server 3000 --directory frontend
-```
-Open `http://127.0.0.1:3000` in your browser.
-
----
-
-## 6. Run with Docker Compose (Mac Metal Override)
-
-```bash
-docker compose \
-  -f deploy/compose/compose.yml \
-  -f deploy/compose/compose.mac-metal.yml \
-  up -d
-```
-
-This bridges `lc-server` strictly to the native host Ollama daemon at `http://host.docker.internal:11434` while keeping the sandbox worker on `network_mode: none`.
-
-Stop services:
-```bash
-docker compose \
-  -f deploy/compose/compose.yml \
-  -f deploy/compose/compose.mac-metal.yml \
-  down
-```
-
----
-
-## 7. Run Automated Tests
-
-```bash
-# Backend unit tests
+# Python backend tests
 python3 -m unittest discover -s testing/backend/unit -v
 
-# Backend integration tests
-python3 -m unittest discover -s testing/backend/integration -v
-
-# Offline frontend tests
-python3 -m unittest discover -s testing/frontend/unit -v
+# Frontend TypeScript check + production build
+cd frontend && npm run build && cd ..
 ```
+
+---
+
+## 7. Stop Everything
+
+- Press **`Ctrl+C`** in Terminal 1 (`lc-server`) and Terminal 2 (`frontend`).
+- Check if any port is still bound:
+  ```bash
+  lsof -i :3000 -i :8080
+  ```
+- Unload models from RAM/VRAM if needed:
+  ```bash
+  ollama ps
+  ollama stop qwen3.5:9b
+  ollama stop gemma4:26b
+  ```
 
 ---
 
@@ -174,8 +151,7 @@ python3 -m unittest discover -s testing/frontend/unit -v
 
 | Issue | Fix |
 | :--- | :--- |
-| `"llm_healthy": false` | Start Ollama (`ollama serve` or open the Ollama desktop app) and verify `curl http://127.0.0.1:11434/api/tags`. |
-| Slow responses on **RTX 4060 (8 GB)** | Make sure `HARDWARE_PROFILE=cuda-8gb` is set so `num_ctx` stays capped (8K–12K) and `single_active_heavy` unloads models before switching. Close GPU-heavy background apps. |
-| High RAM usage on **Mac (24 GB)** | `gemma4:26b` uses ~16 GB; let `ModelRouter` evict `qwen3.5:9b` before loading `heavy`, or unload manually with `ollama stop gemma4:26b`. |
-| Remove unused Ollama models | Run `ollama list`, then `ollama rm <model-name>`. |
-| Check what’s currently loaded in RAM/VRAM | Run `ollama ps`. |
+| `LC_JWT_SECRET environment variable is required` | Pass `LC_JWT_SECRET="$(openssl rand -hex 32)"` when starting `lc-server`. |
+| Login shows `Failed to fetch` | Confirm `lc-server` is running on `http://127.0.0.1:8080` and UI is opened on `http://127.0.0.1:3000` (loopback CORS is allowed only for `127.0.0.1` / `localhost`). |
+| HEIC screenshots fail on Linux/Windows | On macOS, built-in `/usr/bin/sips` handles HEIC→PNG automatically. On Linux/Windows, install **ImageMagick** (`magick`) or **libheif** (`heif-convert`). |
+| Slow responses on **RTX 4060 (8 GB)** | Set `HARDWARE_PROFILE=cuda-8gb` so `num_ctx` stays capped (8K–12K) and `single_active_heavy` unloads models between swaps. |
