@@ -20,6 +20,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lc-cli"
+version = "0.4.0"
+dependencies = [
+ "lc-core",
+ "lc-sovereignty",
+]
+
+[[package]]
 name = "lc-core"
 version = "0.1.0"
 

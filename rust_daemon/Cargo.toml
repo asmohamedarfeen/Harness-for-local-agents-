@@ -8,4 +8,5 @@ members = [
     "crates/lc-router",
     "crates/lc-agent",
     "crates/lc-server",
+    "crates/lc-cli",
 ]
