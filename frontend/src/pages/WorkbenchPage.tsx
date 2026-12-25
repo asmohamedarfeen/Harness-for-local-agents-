@@ -12,12 +12,28 @@ import { Badge } from "../components/Badge";
 import {
   ArrowUpIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CloseIcon,
+  CopyIcon,
   DownloadIcon,
+  FileTextIcon,
   ImageIcon,
+  LockIcon,
+  MarkIcon,
+  PanelRightIcon,
+  PlusIcon,
+  PresentationIcon,
   RefreshIcon,
+  ShieldIcon,
+  SparkIcon,
+  StopIcon,
+  TableIcon,
+  TerminalIcon,
+  UndoIcon,
 } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { RunTracePanel } from "../components/RunTracePanel";
 import {
   cancelTask,
   downloadArtifact,
@@ -34,8 +50,15 @@ import type {
   TaskMode,
   ToolCallTrace,
 } from "../types/api";
+import {
+  deriveStageLabel,
+  splitThinkingContent,
+  type RunStage,
+  type RunTrace,
+  type TraceEventEntry,
+} from "../types/trace";
 
-interface WorkbenchPageProps {
+export interface WorkbenchPageProps {
   session: Session;
   onRefreshNetwork: () => void;
   onNavigate?: (view: AppView) => void;
@@ -58,71 +81,92 @@ const MODES: Array<{ value: TaskMode; label: string }> = [
   { value: "sandbox_auto", label: "Sandbox Auto" },
 ];
 
-const WORKSPACE_SHORTCUTS: Array<{
-  view: AppView;
-  title: string;
-  subtitle: string;
-  tag: string;
+const QUICK_ACTIONS: Array<{
+  label: string;
+  prompt: string;
+  mode: TaskMode;
+  agentMode: boolean;
+  icon: typeof ShieldIcon;
 }> = [
   {
-    view: "knowledge",
-    title: "Knowledge Base",
-    subtitle: "Upload SOPs & search local RAG",
-    tag: "RAG",
+    label: "PSV-401 check",
+    prompt:
+      "Summarize key PSV-401 pressure relief valve inspection risks, corrosion mechanisms, and recommended turnaround intervals for Unit-04.",
+    mode: "request_review",
+    agentMode: false,
+    icon: ShieldIcon,
   },
   {
-    view: "ocr",
-    title: "OCR & P&ID Studio",
-    subtitle: "Extract scans, tile P&IDs & route pages",
-    tag: "GLM-OCR",
+    label: "ASME shell calc",
+    prompt:
+      "Use Python in the sandbox to compute required shell thickness and MAWP per ASME Section VIII Div 1 for a carbon steel vessel (OD 2400 mm, P 1.8 MPa, S 138 MPa, E 0.85).",
+    mode: "sandbox_auto",
+    agentMode: true,
+    icon: TerminalIcon,
   },
   {
-    view: "sandbox",
-    title: "Sandbox & Deliverables",
-    subtitle: "Python sandbox · .docx / .xlsx / .pptx",
-    tag: "OFFICE",
-  },
-  {
-    view: "audit",
-    title: "Audit & Compliance",
-    subtitle: "Hash chain & zero-egress proof",
-    tag: "SHA-256",
-  },
-  {
-    view: "models",
-    title: "Models & Hardware",
-    subtitle: "qwen3.5 · glm-ocr · gemma4",
-    tag: "OLLAMA",
+    label: "Approval note",
+    prompt:
+      "Draft a structured engineering approval note outline for Unit-04 heat exchanger retubing, including scope, risks, downtime window, and sign-off table.",
+    mode: "plan",
+    agentMode: false,
+    icon: FileTextIcon,
   },
 ];
 
-function isSupportedImageFile(file: File): boolean {
-  if (file.type.startsWith("image/")) return true;
-  return /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name);
+const isImageFile = (f: File) =>
+  f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(f.name);
+const isHeicFile = (f: File) =>
+  f.type === "image/heic" || f.type === "image/heif" || /\.(heic|heif)$/i.test(f.name);
+const newConversationId = () =>
+  `conv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+const formatBytes = (b: number) =>
+  b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : `${(b / 1048576).toFixed(1)} MB`;
+const estTokPerSec = (text: string, sec?: number) =>
+  !text || sec === undefined || sec <= 0.2
+    ? null
+    : Math.max(1, Math.round(Math.max(1, text.length / 4) / sec));
+
+let traceEventCounter = 0;
+function makeTraceEvent(
+  atSec: number,
+  event: string,
+  summary: string,
+  tone: TraceEventEntry["tone"] = "neutral",
+): TraceEventEntry {
+  traceEventCounter += 1;
+  return {
+    id: `te-${Date.now()}-${traceEventCounter}`,
+    atSec: Math.max(0, Number(atSec.toFixed(2))),
+    event,
+    summary,
+    tone,
+  };
 }
 
-function isHeicFile(file: File): boolean {
-  return (
-    file.type === "image/heic" ||
-    file.type === "image/heif" ||
-    /\.(heic|heif)$/i.test(file.name)
-  );
+function getArtifactIcon(name: string) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".xlsx") || lower.endsWith(".csv")) return TableIcon;
+  if (lower.endsWith(".pptx")) return PresentationIcon;
+  if (lower.endsWith(".docx") || lower.endsWith(".pdf") || lower.endsWith(".md")) {
+    return FileTextIcon;
+  }
+  return TerminalIcon;
 }
 
-function fileToAttachedImage(file: File): Promise<AttachedImage> {
+function readAttachedImage(file: File): Promise<AttachedImage> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
     reader.onload = () => {
       const dataUrl = String(reader.result || "");
       const comma = dataUrl.indexOf(",");
-      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
       resolve({
         id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name: file.name || "pasted-image.png",
         sizeBytes: file.size,
         dataUrl,
-        base64,
+        base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
         isHeic: isHeicFile(file),
       });
     };
@@ -130,28 +174,22 @@ function fileToAttachedImage(file: File): Promise<AttachedImage> {
   });
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function newConversationId(): string {
-  return `conv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-}
-
 export function WorkbenchPage({
   session,
   onRefreshNetwork,
-  onNavigate,
   prefillPrompt,
   onConsumePrefill,
 }: WorkbenchPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const threadEndRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const stickRef = useRef(true);
+  const activeTurnIdRef = useRef<string | null>(null);
+  const runStartRef = useRef<number>(0);
 
-  const [conversationId, setConversationId] = useState<string>(() => newConversationId());
+  const [conversationId, setConversationId] = useState(newConversationId);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<TaskMode>("request_review");
@@ -160,21 +198,42 @@ export function WorkbenchPage({
   const [isDragging, setIsDragging] = useState(false);
 
   const [busy, setBusy] = useState(false);
-  const [livePhase, setLivePhase] = useState<string>("");
+  const [livePhase, setLivePhase] = useState("");
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [activeModel, setActiveModel] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [tracesByTurn, setTracesByTurn] = useState<Record<string, RunTrace>>({});
+  const [selectedTraceTurnId, setSelectedTraceTurnId] = useState<string | null>(null);
+  const [traceOpen, setTraceOpen] = useState(false);
+
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rawTurns, setRawTurns] = useState<Record<string, boolean>>({});
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [confirmUndoTaskId, setConfirmUndoTaskId] = useState<string | null>(null);
+  const [undoBusyTaskId, setUndoBusyTaskId] = useState<string | null>(null);
+  const [undoneTaskIds, setUndoneTaskIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
 
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
+  const [artifactsRefreshing, setArtifactsRefreshing] = useState(false);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(220, Math.max(76, el.scrollHeight))}px`;
+  }, [prompt]);
 
   const refreshArtifacts = useCallback(async () => {
+    setArtifactsRefreshing(true);
     try {
-      const res = await listArtifacts(session.token);
-      setArtifacts(res.artifacts ?? []);
+      setArtifacts((await listArtifacts(session.token)).artifacts ?? []);
     } catch {
-      // ignore if daemon unreachable
+      /* ignore */
+    } finally {
+      setArtifactsRefreshing(false);
     }
   }, [session.token]);
 
@@ -183,33 +242,55 @@ export function WorkbenchPage({
   }, [refreshArtifacts]);
 
   useEffect(() => {
-    if (prefillPrompt) {
-      setPrompt(prefillPrompt);
-      onConsumePrefill?.();
-    }
+    if (!prefillPrompt) return;
+    setPrompt(prefillPrompt);
+    onConsumePrefill?.();
+    window.setTimeout(() => textareaRef.current?.focus(), 20);
   }, [prefillPrompt, onConsumePrefill]);
 
   useEffect(() => {
     if (!busy) return;
-    const startedAt = Date.now();
+    const t0 = Date.now();
     setElapsedSec(0);
-    const id = window.setInterval(() => {
-      setElapsedSec((Date.now() - startedAt) / 1000);
-    }, 150);
+    const id = window.setInterval(() => setElapsedSec((Date.now() - t0) / 1000), 150);
     return () => window.clearInterval(id);
   }, [busy]);
 
+  useEffect(() => {
+    const onScroll = () => {
+      stickRef.current =
+        document.documentElement.scrollHeight - window.innerHeight - window.scrollY < 180;
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  const latestLen = turns.length ? turns[turns.length - 1].content.length : 0;
+  useEffect(() => {
+    if (busy && stickRef.current) {
+      threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    }
+  }, [busy, turns.length, latestLen]);
+
+  function copyText(key: string, value: string) {
+    if (!value) return;
+    void navigator.clipboard.writeText(value).then(() => {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((p) => (p === key ? null : p)), 1500);
+    });
+  }
+
   async function addImageFiles(files: FileList | File[]) {
-    const list = Array.from(files).filter(isSupportedImageFile);
-    if (list.length === 0) return;
+    const list = Array.from(files).filter(isImageFile);
+    if (!list.length) return;
     setError("");
     const oversized = list.find((f) => f.size > 8 * 1024 * 1024);
     if (oversized) {
-      setError(`Image "${oversized.name}" exceeds the 8 MB local limit.`);
+      setError(`"${oversized.name}" exceeds the 8 MB limit.`);
       return;
     }
     try {
-      const converted = await Promise.all(list.map(fileToAttachedImage));
+      const converted = await Promise.all(list.map(readAttachedImage));
       setImages((prev) => [...prev, ...converted].slice(0, 4));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to attach image.");
@@ -218,48 +299,49 @@ export function WorkbenchPage({
 
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
     if (isReviewer || busy) return;
-    const items = Array.from(e.clipboardData?.items || []);
-    const imgFiles = items
+    const files = Array.from(e.clipboardData?.items || [])
       .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
       .map((item) => item.getAsFile())
       .filter((f): f is File => f !== null);
-    if (imgFiles.length > 0) {
+    if (files.length) {
       e.preventDefault();
-      void addImageFiles(imgFiles);
+      void addImageFiles(files);
     }
   }
 
-  function handleDragOver(e: DragEvent<HTMLFormElement>) {
-    if (isReviewer || busy) return;
-    e.preventDefault();
-    if (!isDragging) setIsDragging(true);
-  }
-
-  function handleDragLeave(e: DragEvent<HTMLFormElement>) {
-    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-    setIsDragging(false);
-  }
-
-  function handleDrop(e: DragEvent<HTMLFormElement>) {
-    if (isReviewer || busy) return;
-    e.preventDefault();
-    setIsDragging(false);
-    if (e.dataTransfer?.files?.length) {
-      void addImageFiles(e.dataTransfer.files);
-    }
-  }
-
-  function removeImage(id: string) {
-    setImages((prev) => prev.filter((img) => img.id !== id));
+  function patchTrace(turnId: string, updater: (prev: RunTrace) => RunTrace) {
+    setTracesByTurn((prev) => {
+      const current = prev[turnId];
+      if (!current) return prev;
+      return { ...prev, [turnId]: updater(current) };
+    });
   }
 
   async function handleStop() {
     abortRef.current?.abort();
+    const stoppedTurnId = activeTurnIdRef.current;
+    if (stoppedTurnId) {
+      const dur = runStartRef.current
+        ? (performance.now() - runStartRef.current) / 1000
+        : elapsedSec;
+      patchTrace(stoppedTurnId, (prev) => {
+        if (prev.stage === "stopped" || prev.stage === "done" || prev.stage === "error") {
+          return prev;
+        }
+        return {
+          ...prev,
+          stage: "stopped",
+          durationSec: dur,
+          isThinkingOpen: false,
+          events: [...prev.events, makeTraceEvent(dur, "cancelled", "stopped by user", "yellow")],
+        };
+      });
+    }
     if (activeTaskId) {
       try {
         await cancelTask(session.token, activeTaskId);
       } catch {
-        // ignore cancel race
+        /* ignore */
       }
     }
     setLivePhase("Stopped");
@@ -270,137 +352,337 @@ export function WorkbenchPage({
     if (busy) void handleStop();
     setConversationId(newConversationId());
     setTurns([]);
+    setTracesByTurn({});
+    setSelectedTraceTurnId(null);
+    setTraceOpen(false);
     setError("");
     setActiveTaskId(null);
+    setActiveTurnId(null);
+    activeTurnIdRef.current = null;
+    setActiveModel("");
     setLivePhase("");
+    setConfirmUndoTaskId(null);
+    stickRef.current = true;
+    window.setTimeout(() => textareaRef.current?.focus(), 20);
+  }
+
+  async function handleConfirmUndo(taskId: string) {
+    setUndoBusyTaskId(taskId);
+    setError("");
+    try {
+      await undoTask(session.token, taskId);
+      setUndoneTaskIds((prev) => ({ ...prev, [taskId]: true }));
+      setConfirmUndoTaskId(null);
+      await refreshArtifacts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not undo task files.");
+    } finally {
+      setUndoBusyTaskId(null);
+    }
   }
 
   async function submitTask() {
     const cleanPrompt =
-      prompt.trim() ||
-      (images.length > 0 ? "Analyze the attached image carefully." : "");
+      prompt.trim() || (images.length > 0 ? "Analyze the attached image carefully." : "");
     if (!cleanPrompt || isReviewer || busy) return;
-
     const attached = [...images];
-    const userTurn: ChatTurn = {
-      id: `u-${Date.now()}`,
-      role: "user",
-      content: cleanPrompt,
-      images: attached.map((img) => img.name),
-    };
+    const runAgentMode = agentMode && attached.length === 0;
     const assistantId = `a-${Date.now() + 1}`;
-    const assistantTurn: ChatTurn = {
-      id: assistantId,
-      role: "assistant",
-      content: "",
-      streaming: true,
+    const promptPreview =
+      cleanPrompt.length > 140 ? `${cleanPrompt.slice(0, 140)}…` : cleanPrompt;
+    const initialTrace: RunTrace = {
+      turnId: assistantId,
+      promptPreview,
+      agentMode: runAgentMode,
+      mode,
+      stage: "routing",
+      currentStep: runAgentMode ? 0 : 1,
+      maxSteps: runAgentMode ? 6 : 1,
+      startedAtMs: Date.now(),
+      thinkingText: "",
+      isThinkingOpen: false,
+      toolCalls: [],
+      filesWritten: [],
+      events: [
+        makeTraceEvent(
+          0,
+          "submit",
+          runAgentMode ? "agent run started" : "chat stream started",
+          "blue",
+        ),
+      ],
     };
 
+    stickRef.current = true;
     setError("");
     setPrompt("");
     setImages([]);
-    setTurns((prev) => [...prev, userTurn, assistantTurn]);
+    setConfirmUndoTaskId(null);
+    setActiveModel("");
+    setActiveTurnId(assistantId);
+    activeTurnIdRef.current = assistantId;
+    setTracesByTurn((prev) => ({ ...prev, [assistantId]: initialTrace }));
+    setSelectedTraceTurnId(assistantId);
+    if (window.matchMedia("(min-width: 1024px)").matches) {
+      setTraceOpen(true);
+    }
+    setTurns((prev) => [
+      ...prev,
+      {
+        id: `u-${Date.now()}`,
+        role: "user",
+        content: cleanPrompt,
+        images: attached.map((i) => i.name),
+      },
+      { id: assistantId, role: "assistant", content: "", streaming: true },
+    ]);
     setBusy(true);
-    setLivePhase("Routing task...");
+    setLivePhase("Routing…");
 
     const controller = new AbortController();
     abortRef.current = controller;
     const t0 = performance.now();
+    runStartRef.current = t0;
+    const elapsedNow = () => (performance.now() - t0) / 1000;
+
     let streamedText = "";
     let selectedModel = "";
-    let toolCalls: ToolCallTrace[] = [];
     let wroteArtifact = false;
+    let toolCalls: ToolCallTrace[] = [];
+    let loggedThinkingStart = false;
+    let loggedFirstToken = false;
+    let sawAnswer = false;
+    let traceError = "";
+    let traceFinalized = false;
 
-    const handleEvent = (evt: {
+    const onEvent = (evt: {
       task_id?: string;
       event?: string;
       event_type?: string;
       payload?: Record<string, unknown>;
     }) => {
-      if (evt.task_id) setActiveTaskId(evt.task_id);
-      const payload = evt.payload ?? {};
-      const evtName = evt.event || evt.event_type || "";
-
-      if (evtName === "model_selected") {
-        selectedModel = String(payload.model || "");
-        setLivePhase(
-          agentMode
-            ? `Agent ready (${selectedModel})`
-            : `Model selected: ${selectedModel}`,
+      if (evt.task_id) {
+        setActiveTaskId(evt.task_id);
+        patchTrace(assistantId, (prev) =>
+          prev.taskId === evt.task_id ? prev : { ...prev, taskId: evt.task_id },
         );
+      }
+      const payload = evt.payload ?? {};
+      const name = evt.event || evt.event_type || "";
+      const atSec = elapsedNow();
+
+      if (name === "model_selected") {
+        selectedModel = String(payload.model || "");
+        const role = typeof payload.role === "string" ? payload.role : undefined;
+        const rawVram = payload.vram_gb ?? payload.vramGb;
+        const vramGb =
+          typeof rawVram === "number" && Number.isFinite(rawVram) ? rawVram : undefined;
+        setActiveModel(selectedModel);
+        setLivePhase(selectedModel || "Loading…");
         setTurns((prev) =>
           prev.map((t) =>
-            t.id === assistantId
-              ? { ...t, model: selectedModel, taskId: evt.task_id }
-              : t,
+            t.id === assistantId ? { ...t, model: selectedModel, taskId: evt.task_id } : t,
           ),
         );
-      } else if (evtName === "model_loading") {
-        setLivePhase(`Loading ${String(payload.model || selectedModel)}...`);
-      } else if (evtName === "agent_step") {
-        setLivePhase(
-          `Agent step ${String(payload.turn || 1)}/${String(payload.max_turns || 6)}...`,
-        );
-      } else if (evtName === "tool_call") {
-        const toolName = String(payload.tool || "tool");
-        setLivePhase(`Running tool: ${toolName}...`);
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          model: selectedModel || prev.model,
+          role: role ?? prev.role,
+          vramGb: vramGb ?? prev.vramGb,
+          stage: "planning",
+          events: [
+            ...prev.events,
+            makeTraceEvent(
+              atSec,
+              "model_selected",
+              `${selectedModel || "model"}${role ? ` (${role})` : ""}`,
+              "blue",
+            ),
+          ],
+        }));
+      } else if (name === "model_loading") {
+        const target = String(payload.model || selectedModel || "model");
+        setLivePhase(`Loading ${target}…`);
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: "loading",
+          events: [...prev.events, makeTraceEvent(atSec, "model_loading", `loading ${target}`, "yellow")],
+        }));
+      } else if (name === "agent_step") {
+        const stepNum = Number(payload.turn || 1);
+        const maxTurns = Number(payload.max_turns || 6);
+        setLivePhase(`Step ${stepNum}/${maxTurns}`);
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          currentStep: stepNum,
+          maxSteps: maxTurns,
+          stage: "planning",
+          events: [
+            ...prev.events,
+            makeTraceEvent(atSec, "agent_step", `step ${stepNum}/${maxTurns}`, "blue"),
+          ],
+        }));
+      } else if (name === "tool_call") {
+        const tool = String(payload.tool || "tool");
+        setLivePhase(`Tool: ${tool}`);
         toolCalls = [
           ...toolCalls,
           {
             id: `tc-${toolCalls.length + 1}`,
-            tool: toolName,
+            tool,
             args: (payload.args as Record<string, unknown>) ?? {},
           },
         ];
+        const nextTools = [...toolCalls];
         setTurns((prev) =>
-          prev.map((t) =>
-            t.id === assistantId ? { ...t, toolCalls: [...toolCalls] } : t,
-          ),
+          prev.map((t) => (t.id === assistantId ? { ...t, toolCalls: nextTools } : t)),
         );
-      } else if (evtName === "tool_result") {
-        const toolName = String(payload.tool || "");
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: "tools",
+          toolCalls: nextTools,
+          events: [...prev.events, makeTraceEvent(atSec, "tool_call", tool, "blue")],
+        }));
+      } else if (name === "tool_result") {
+        const tool = String(payload.tool || "");
+        const ok = Boolean(payload.ok);
+        const durationMs = Number(payload.duration_ms ?? 0);
         let idx = -1;
         for (let i = toolCalls.length - 1; i >= 0; i--) {
-          if (toolCalls[i].tool === toolName && toolCalls[i].ok === undefined) {
+          if (toolCalls[i].tool === tool && toolCalls[i].ok === undefined) {
             idx = i;
             break;
           }
         }
         if (idx >= 0) {
-          toolCalls[idx] = {
-            ...toolCalls[idx],
-            ok: Boolean(payload.ok),
-            durationMs: Number(payload.duration_ms ?? 0),
-            result: payload.result,
-          };
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === assistantId ? { ...t, toolCalls: [...toolCalls] } : t,
-            ),
+          toolCalls = toolCalls.map((tc, i) =>
+            i === idx
+              ? {
+                  ...tc,
+                  ok,
+                  durationMs,
+                  result: payload.result,
+                }
+              : tc,
           );
+          const nextTools = [...toolCalls];
+          setTurns((prev) =>
+            prev.map((t) => (t.id === assistantId ? { ...t, toolCalls: nextTools } : t)),
+          );
+          patchTrace(assistantId, (prev) => ({
+            ...prev,
+            toolCalls: nextTools,
+            stage: sawAnswer ? prev.stage : "planning",
+            events: [
+              ...prev.events,
+              makeTraceEvent(
+                atSec,
+                "tool_result",
+                `${tool || "tool"} · ${ok ? "ok" : "err"} · ${durationMs}ms`,
+                ok ? "green" : "red",
+              ),
+            ],
+          }));
+        } else {
+          patchTrace(assistantId, (prev) => ({
+            ...prev,
+            stage: sawAnswer ? prev.stage : "planning",
+            events: [
+              ...prev.events,
+              makeTraceEvent(
+                atSec,
+                "tool_result",
+                `${tool || "tool"} · ${ok ? "ok" : "err"} · ${durationMs}ms`,
+                ok ? "green" : "red",
+              ),
+            ],
+          }));
         }
-      } else if (evtName === "token_delta") {
-        const delta = String(payload.delta || "");
-        streamedText += delta;
-        setLivePhase(`Streaming from ${selectedModel || "local model"}...`);
+      } else if (name === "token_delta") {
+        streamedText += String(payload.delta || "");
+        const parsed = splitThinkingContent(streamedText);
+        if (!sawAnswer && parsed.answer.length > 0) {
+          sawAnswer = true;
+        }
+        const nextStage: RunStage = parsed.isThinkingOpen
+          ? "thinking"
+          : parsed.answer
+            ? "streaming"
+            : "planning";
+        const newEvents: TraceEventEntry[] = [];
+        if (!loggedThinkingStart && parsed.thinking.length > 0) {
+          loggedThinkingStart = true;
+          newEvents.push(makeTraceEvent(atSec, "thinking_start", "reasoning stream started", "blue"));
+        }
+        if (!loggedFirstToken && parsed.answer.length > 0) {
+          loggedFirstToken = true;
+          newEvents.push(makeTraceEvent(atSec, "first_token", "answer streaming", "blue"));
+        }
+        setLivePhase(parsed.isThinkingOpen ? "Thinking…" : selectedModel || "Streaming…");
         setTurns((prev) =>
-          prev.map((t) =>
-            t.id === assistantId ? { ...t, content: streamedText } : t,
-          ),
+          prev.map((t) => (t.id === assistantId ? { ...t, content: parsed.answer } : t)),
         );
-      } else if (evtName === "file_written") {
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: nextStage,
+          thinkingText: parsed.thinking,
+          isThinkingOpen: parsed.isThinkingOpen,
+          events: newEvents.length > 0 ? [...prev.events, ...newEvents] : prev.events,
+        }));
+      } else if (name === "file_written") {
         wroteArtifact = true;
-        setLivePhase(`Saved ${String(payload.path || "artifact")}`);
+        const filePath = String(payload.path || "artifact");
+        setLivePhase(`Saved ${filePath}`);
         setTurns((prev) =>
-          prev.map((t) =>
-            t.id === assistantId ? { ...t, hasArtifacts: true } : t,
-          ),
+          prev.map((t) => (t.id === assistantId ? { ...t, hasArtifacts: true } : t)),
         );
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          filesWritten: prev.filesWritten.includes(filePath)
+            ? prev.filesWritten
+            : [...prev.filesWritten, filePath],
+          events: [...prev.events, makeTraceEvent(atSec, "file_written", filePath, "green")],
+        }));
         void refreshArtifacts();
-      } else if (evtName === "model_error") {
-        setError(String(payload.error || "Local model error"));
-      } else if (evtName === "task_completed") {
-        const dur = (performance.now() - t0) / 1000;
+      } else if (name === "egress_snapshot") {
+        const egress = {
+          external_calls: Number(payload.external_calls ?? 0),
+          allowed_local_calls: Number(payload.allowed_local_calls ?? 0),
+          blocked_attempts: Number(payload.blocked_attempts ?? 0),
+        };
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          egress,
+          events: [
+            ...prev.events,
+            makeTraceEvent(
+              atSec,
+              "egress_snapshot",
+              `${egress.external_calls} ext · ${egress.allowed_local_calls} local`,
+              egress.external_calls > 0 || egress.blocked_attempts > 0 ? "yellow" : "green",
+            ),
+          ],
+        }));
+      } else if (name === "model_error") {
+        const msg = String(payload.error || "Local model error");
+        traceError = msg;
+        setError(msg);
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          stage: "error",
+          error: msg,
+          isThinkingOpen: false,
+          events: [...prev.events, makeTraceEvent(atSec, "model_error", msg, "red")],
+        }));
+      } else if (name === "task_completed") {
+        traceFinalized = true;
+        const dur = atSec;
+        const cancelled = Boolean(payload.cancelled);
+        const tokensOut =
+          typeof payload.tokens_out === "number" && Number.isFinite(payload.tokens_out)
+            ? payload.tokens_out
+            : undefined;
+        const finalStage: RunStage = cancelled ? "stopped" : traceError ? "error" : "done";
         setTurns((prev) =>
           prev.map((t) =>
             t.id === assistantId
@@ -408,55 +690,112 @@ export function WorkbenchPage({
               : t,
           ),
         );
+        patchTrace(assistantId, (prev) => {
+          const alreadyStopped = prev.stage === "stopped" && cancelled;
+          const nextEvents = alreadyStopped
+            ? prev.events
+            : [
+                ...prev.events,
+                makeTraceEvent(
+                  dur,
+                  "task_completed",
+                  cancelled
+                    ? "cancelled"
+                    : traceError
+                      ? "completed with error"
+                      : `done · ${dur.toFixed(1)}s${tokensOut !== undefined ? ` · ${tokensOut} tok` : ""}`,
+                  cancelled ? "yellow" : traceError ? "red" : "green",
+                ),
+              ];
+          return {
+            ...prev,
+            stage: finalStage,
+            durationSec: dur,
+            tokensOut: tokensOut ?? prev.tokensOut,
+            isThinkingOpen: false,
+            events: nextEvents,
+          };
+        });
         void refreshArtifacts();
         onRefreshNetwork();
       }
     };
 
     try {
-      if (agentMode && attached.length === 0) {
-        await streamAgentRun(
-          session.token,
-          { prompt: cleanPrompt, mode },
-          handleEvent,
-          controller.signal,
-        );
+      if (runAgentMode) {
+        await streamAgentRun(session.token, { prompt: cleanPrompt, mode }, onEvent, controller.signal);
       } else {
         await streamChat(
           session.token,
           {
             prompt: cleanPrompt,
             conversation_id: conversationId,
-            images: attached.map((img) => img.base64),
+            images: attached.map((i) => i.base64),
             has_image_or_pdf: attached.length > 0,
           },
-          handleEvent,
+          onEvent,
           controller.signal,
         );
       }
     } catch (err) {
-      if ((err as { name?: string }).name !== "AbortError") {
-        setError(err instanceof Error ? err.message : "Streaming request failed.");
+      const dur = elapsedNow();
+      const isAbort = (err as { name?: string }).name === "AbortError";
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : "Streaming request failed.";
+        setError(msg);
+        if (!traceFinalized) {
+          traceFinalized = true;
+          patchTrace(assistantId, (prev) => ({
+            ...prev,
+            stage: "error",
+            error: msg,
+            durationSec: dur,
+            isThinkingOpen: false,
+            events: [...prev.events, makeTraceEvent(dur, "error", msg, "red")],
+          }));
+        }
+      } else if (!traceFinalized) {
+        traceFinalized = true;
+        patchTrace(assistantId, (prev) => {
+          if (prev.stage === "stopped" || prev.stage === "done" || prev.stage === "error") {
+            return prev;
+          }
+          return {
+            ...prev,
+            stage: "stopped",
+            durationSec: dur,
+            isThinkingOpen: false,
+            events: [...prev.events, makeTraceEvent(dur, "cancelled", "stream aborted", "yellow")],
+          };
+        });
       }
       setTurns((prev) =>
-        prev.map((t) =>
-          t.id === assistantId ? { ...t, streaming: false } : t,
-        ),
+        prev.map((t) => (t.id === assistantId ? { ...t, streaming: false } : t)),
       );
     } finally {
       setBusy(false);
       setLivePhase("");
       setActiveTaskId(null);
+      setActiveTurnId(null);
+      activeTurnIdRef.current = null;
       abortRef.current = null;
     }
   }
 
-  function handleFormSubmit(e: FormEvent) {
+  function onDragOver(e: DragEvent<HTMLFormElement>) {
+    if (isReviewer || busy) return;
     e.preventDefault();
-    void submitTask();
+    if (!isDragging) setIsDragging(true);
   }
 
-  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+  function onDrop(e: DragEvent<HTMLFormElement>) {
+    if (isReviewer || busy) return;
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer?.files?.length) void addImageFiles(e.dataTransfer.files);
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       void submitTask();
@@ -471,61 +810,187 @@ export function WorkbenchPage({
     }
   }
 
+  const selectedTrace = selectedTraceTurnId ? tracesByTurn[selectedTraceTurnId] ?? null : null;
+  const activeTrace = activeTurnId ? tracesByTurn[activeTurnId] ?? null : null;
+  const isSelectedRunning = Boolean(
+    busy && selectedTraceTurnId && selectedTraceTurnId === activeTurnId,
+  );
+  const showTracePanel = Boolean(traceOpen && selectedTrace);
+  const latestTraceTurnId =
+    [...turns].reverse().find((t) => t.role === "assistant" && tracesByTurn[t.id])?.id ?? null;
+  const headerToolCount =
+    (busy && activeTrace ? activeTrace.toolCalls.length : selectedTrace?.toolCalls.length) ?? 0;
+  const liveHeaderLabel = activeTrace
+    ? activeModel
+      ? `${activeModel} · ${deriveStageLabel(activeTrace.stage)}`
+      : deriveStageLabel(activeTrace.stage)
+    : livePhase || "running";
+
   return (
-    <div className="space-y-8">
-      {/* Editorial Header */}
-      <header className="animate-enter flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-2">
-          <h1 className="font-editorial text-[34px] text-[#111111]">
-            What would you like to run?
+    <div
+      className={`animate-enter mx-auto transition-[max-width] duration-200 ${
+        showTracePanel ? "max-w-full" : "max-w-[860px]"
+      }`}
+    >
+      <div
+        className={
+          showTracePanel
+            ? "grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_350px] lg:items-start"
+            : ""
+        }
+      >
+        <div className="min-w-0 space-y-5">
+      {/* Compact Header */}
+      <header className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-[#09090b]">
+            Workbench
           </h1>
-          <p className="text-[14px] text-[#787774]">
-            Live streaming, multi-turn memory, vision/HEIC, and zero external
-            egress.
-          </p>
+          {busy && (
+            <span className="font-mono-data animate-shimmer inline-flex items-center gap-1.5 rounded-full border border-[#bfdbfe] bg-[#eff6ff] px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-[#1d4ed8]">
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-[#2563eb] animate-soft-pulse"
+              />
+              <span className="truncate max-w-[240px]">{liveHeaderLabel}</span>
+              <span className="text-[#1d4ed8]/60">·</span>
+              <span>{elapsedSec.toFixed(1)}s</span>
+            </span>
+          )}
         </div>
-        {turns.length > 0 && (
-          <button
-            type="button"
-            onClick={handleNewChat}
-            className="btn-press btn-secondary px-3 py-1.5 text-[12px] font-medium"
-          >
-            New chat
-          </button>
+        {(turns.length > 0 || busy) && (
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!selectedTrace && latestTraceTurnId) {
+                  setSelectedTraceTurnId(latestTraceTurnId);
+                }
+                setTraceOpen((v) => !v);
+              }}
+              aria-pressed={showTracePanel}
+              className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
+                showTracePanel
+                  ? "border-[#09090b] bg-[#09090b] text-white"
+                  : "border-[#e4e4e7] bg-white text-[#27272a] hover:bg-[#f1f1f3]"
+              }`}
+            >
+              <PanelRightIcon className="h-3.5 w-3.5" />
+              <span>{showTracePanel ? "Hide trace" : "Trace"}</span>
+              {headerToolCount > 0 && (
+                <span
+                  className={`font-mono-data rounded-full px-1.5 py-[1px] text-[10px] tabular-nums ${
+                    showTracePanel
+                      ? "bg-white/20 text-white"
+                      : "bg-[#f4f4f5] text-[#52525b]"
+                  }`}
+                >
+                  {headerToolCount}
+                </span>
+              )}
+            </button>
+            {turns.length > 0 && (
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className="btn-press btn-secondary inline-flex h-8 items-center gap-1.5 rounded-md border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#27272a] hover:bg-[#f1f1f3]"
+              >
+                <PlusIcon className="h-3.5 w-3.5" />
+                <span>New chat</span>
+              </button>
+            )}
+          </div>
         )}
       </header>
 
       {isReviewer && (
-        <div className="rounded-lg border border-[#efe2ba] bg-[#fbf3db] px-4 py-3 text-[13px] text-[#956400]">
-          Signed in as <strong className="font-medium">Reviewer</strong> —
-          read-only access is active.
+        <div className="flex items-center gap-2 rounded-md border border-[#fde68a] bg-[#fffbeb] px-3.5 py-2 text-[12.5px] text-[#92400e]">
+          <LockIcon className="h-3.5 w-3.5 shrink-0" />
+          <span>Reviewer role is read-only. You can view responses and download artifacts.</span>
         </div>
       )}
 
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-[#f4d4d4] bg-[#fdebeb] px-4 py-3 text-[13px] text-[#9f2f2d]"
+          className="flex items-start justify-between gap-3 rounded-md border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2 text-[12.5px] text-[#991b1b]"
         >
-          {error}
+          <span className="min-w-0">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError("")}
+            aria-label="Dismiss error"
+            className="btn-press shrink-0 rounded p-0.5 text-[#991b1b] hover:bg-[#fecaca]/60"
+          >
+            <CloseIcon className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      {/* Multi-turn Conversation Thread */}
+      {/* Sleek Empty State (ZERO filler prose) */}
+      {turns.length === 0 && (
+        <div className="flex flex-col items-center justify-center py-10">
+          <div className="mb-5 flex h-10 w-10 items-center justify-center rounded-xl bg-[#09090b] text-white shadow-[0_8px_22px_rgba(9,9,11,0.16)]">
+            <MarkIcon className="h-5 w-5" />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {QUICK_ACTIONS.map((q) => {
+              const Icon = q.icon;
+              return (
+                <button
+                  key={q.label}
+                  type="button"
+                  disabled={isReviewer || busy}
+                  onClick={() => {
+                    setPrompt(q.prompt);
+                    setMode(q.mode);
+                    setAgentMode(q.agentMode);
+                    window.setTimeout(() => textareaRef.current?.focus(), 20);
+                  }}
+                  className="btn-press surface-card inline-flex items-center gap-2 rounded-full border border-[#e4e4e7] bg-white px-3.5 py-1.5 text-[12.5px] font-medium text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.04)] hover:border-[#d4d4d8] hover:bg-[#fafafa] disabled:opacity-50"
+                >
+                  <Icon className="h-3.5 w-3.5 text-[#52525b]" />
+                  <span>{q.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-4 flex items-center gap-2 text-[11px] text-[#71717a]">
+            <span className="inline-flex items-center gap-1">
+              <kbd className="kbd-key">⌘</kbd>
+              <kbd className="kbd-key">K</kbd>
+              <span>palette</span>
+            </span>
+            <span aria-hidden="true" className="text-[#d4d4d8]">
+              ·
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="kbd-key">⌘</kbd>
+              <kbd className="kbd-key">↵</kbd>
+              <span>run</span>
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Conversation Thread */}
       {turns.length > 0 && (
-        <section className="space-y-4">
+        <section className="space-y-4" aria-label="Conversation">
           {turns.map((turn) => {
             if (turn.role === "user") {
               return (
                 <div
                   key={turn.id}
-                  className="ml-auto max-w-[85%] rounded-xl border border-[#eaeaea] bg-[#f4f3ef] px-4 py-3 text-[14px] text-[#111111]"
+                  className="ml-auto max-w-[82%] rounded-xl border border-[#e4e4e7]/80 bg-[#ededf0] px-4 py-2.5 text-[13.5px] leading-relaxed text-[#09090b]"
                 >
                   {turn.images && turn.images.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap gap-1.5">
                       {turn.images.map((name) => (
                         <Badge key={name} tone="blue">
-                          {name}
+                          <ImageIcon className="h-3 w-3" />
+                          <span>{name}</span>
                         </Badge>
                       ))}
                     </div>
@@ -536,177 +1001,283 @@ export function WorkbenchPage({
             }
 
             const showRaw = Boolean(rawTurns[turn.id]);
+            const turnTrace = tracesByTurn[turn.id];
+            const isTraceSelected = traceOpen && selectedTraceTurnId === turn.id;
+            const tokSec = turn.streaming
+              ? null
+              : estTokPerSec(turn.content, turn.durationSec);
+            const canUndo = Boolean(
+              turn.hasArtifacts && turn.taskId && !turn.streaming && !isReviewer,
+            );
+            const isUndone = turn.taskId ? Boolean(undoneTaskIds[turn.taskId]) : false;
+            const isConfirming =
+              turn.taskId !== undefined && confirmUndoTaskId === turn.taskId;
+            const isUndoBusy = turn.taskId !== undefined && undoBusyTaskId === turn.taskId;
+            const maxToolMs = (turn.toolCalls ?? []).reduce(
+              (m, t) => Math.max(m, t.durationMs ?? 0),
+              1,
+            );
+
             return (
-              <article key={turn.id} className="surface-card overflow-hidden">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-2.5">
-                  <div className="flex items-center gap-2">
-                    {turn.streaming && (
-                      <span className="animate-soft-pulse h-2 w-2 rounded-full bg-[#1f6c9f]" />
+              <article
+                key={turn.id}
+                className="surface-card overflow-hidden rounded-xl border border-[#e4e4e7] bg-white shadow-[0_1px_3px_rgba(9,9,11,0.03)]"
+              >
+                {/* Slim response header */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e4e4e7] bg-[#fafafa] px-3.5 py-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#52525b]">
+                    {turn.model && (
+                      <span className="font-mono-data font-medium text-[#09090b]">
+                        {turn.model}
+                      </span>
                     )}
-                    <Badge tone={turn.streaming ? "blue" : "green"}>
+                    {turn.streaming && (
+                      <span className="animate-shimmer font-mono-data inline-flex items-center gap-1 rounded border border-[#bfdbfe] bg-[#eff6ff] px-1.5 py-[1px] text-[10px] font-medium text-[#1d4ed8]">
+                        {turnTrace ? deriveStageLabel(turnTrace.stage) : livePhase || "live"}
+                      </span>
+                    )}
+                    <span className="font-mono-data tabular-nums">
                       {turn.streaming
-                        ? livePhase || "Working..."
-                        : `Response · ${turn.model || "local"}`}
-                    </Badge>
-                    {turn.streaming ? (
-                      <span className="font-mono-data text-[11px] text-[#787774]">
-                        {elapsedSec.toFixed(1)}s
+                        ? `${elapsedSec.toFixed(1)}s`
+                        : turn.durationSec !== undefined
+                          ? `${turn.durationSec.toFixed(1)}s`
+                          : ""}
+                    </span>
+                    {tokSec !== null && (
+                      <span className="font-mono-data tabular-nums text-[#71717a]">
+                        ~{tokSec} tok/s
                       </span>
-                    ) : turn.durationSec !== undefined ? (
-                      <span className="font-mono-data text-[11px] text-[#9b9a97]">
-                        {turn.durationSec.toFixed(1)}s
-                      </span>
-                    ) : null}
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-1.5">
-                    <div className="inline-flex rounded-md border border-[#eaeaea] bg-white p-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {turnTrace && (
                       <button
                         type="button"
-                        onClick={() =>
-                          setRawTurns((p) => ({ ...p, [turn.id]: false }))
-                        }
-                        className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
+                        onClick={() => {
+                          setSelectedTraceTurnId(turn.id);
+                          setTraceOpen(true);
+                        }}
+                        aria-pressed={isTraceSelected}
+                        className={`btn-press inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                          isTraceSelected
+                            ? "border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]"
+                            : "border-[#e4e4e7] bg-white text-[#52525b] hover:bg-[#f1f1f3] hover:text-[#09090b]"
+                        }`}
+                      >
+                        <PanelRightIcon className="h-3 w-3" />
+                        <span>Trace</span>
+                      </button>
+                    )}
+                    <div className="inline-flex rounded-md border border-[#e4e4e7] bg-[#f4f4f5] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setRawTurns((p) => ({ ...p, [turn.id]: false }))}
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
                           !showRaw
-                            ? "bg-[#111111] text-white"
-                            : "text-[#787774] hover:text-[#111111]"
+                            ? "bg-white text-[#09090b] shadow-[0_1px_1px_rgba(9,9,11,0.06)]"
+                            : "text-[#52525b] hover:text-[#09090b]"
                         }`}
                       >
                         Preview
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          setRawTurns((p) => ({ ...p, [turn.id]: true }))
-                        }
-                        className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
+                        onClick={() => setRawTurns((p) => ({ ...p, [turn.id]: true }))}
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
                           showRaw
-                            ? "bg-[#111111] text-white"
-                            : "text-[#787774] hover:text-[#111111]"
+                            ? "bg-white text-[#09090b] shadow-[0_1px_1px_rgba(9,9,11,0.06)]"
+                            : "text-[#52525b] hover:text-[#09090b]"
                         }`}
                       >
                         Raw
                       </button>
                     </div>
-                    {turn.hasArtifacts && turn.taskId && !turn.streaming && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void undoTask(session.token, turn.taskId!).then(() => {
-                            void refreshArtifacts();
-                          });
-                        }}
-                        className="btn-press btn-secondary px-2.5 py-1 text-[11px] font-medium text-[#9f2f2d]"
-                      >
-                        Undo files
-                      </button>
-                    )}
+
+                    {canUndo &&
+                      turn.taskId &&
+                      (isUndone ? (
+                        <Badge tone="neutral">Reverted</Badge>
+                      ) : isConfirming ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isUndoBusy}
+                            onClick={() => void handleConfirmUndo(turn.taskId!)}
+                            className="btn-press inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2 py-0.5 text-[11px] font-medium text-[#991b1b]"
+                          >
+                            <UndoIcon className="h-3 w-3" />
+                            <span>{isUndoBusy ? "Undoing…" : "Confirm"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isUndoBusy}
+                            onClick={() => setConfirmUndoTaskId(null)}
+                            className="btn-press btn-ghost rounded-md px-1.5 py-0.5 text-[11px] text-[#52525b]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUndoTaskId(turn.taskId!)}
+                          className="btn-press btn-secondary inline-flex items-center gap-1 rounded-md border-[#e4e4e7] bg-white px-2 py-0.5 text-[11px] font-medium text-[#991b1b] hover:bg-[#fef2f2]"
+                        >
+                          <UndoIcon className="h-3 w-3" />
+                          <span>Undo</span>
+                        </button>
+                      ))}
+
                     <button
                       type="button"
                       disabled={!turn.content}
-                      onClick={() => {
-                        void navigator.clipboard
-                          .writeText(turn.content)
-                          .then(() => {
-                            setCopiedId(turn.id);
-                            window.setTimeout(() => setCopiedId(null), 1500);
-                          });
-                      }}
-                      className="btn-press btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium"
+                      onClick={() => copyText(`turn-${turn.id}`, turn.content)}
+                      className="btn-press btn-ghost inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[#52525b] hover:bg-[#f1f1f3] hover:text-[#09090b] disabled:opacity-40"
                     >
-                      {copiedId === turn.id ? (
+                      {copiedKey === `turn-${turn.id}` ? (
                         <>
-                          <CheckIcon className="h-3 w-3 text-[#346538]" />
-                          <span className="text-[#346538]">Copied</span>
+                          <CheckIcon className="h-3 w-3 text-[#166534]" />
+                          <span className="text-[#166534]">Copied</span>
                         </>
                       ) : (
-                        <span>Copy</span>
+                        <>
+                          <CopyIcon className="h-3 w-3" />
+                          <span>Copy</span>
+                        </>
                       )}
                     </button>
                   </div>
                 </div>
 
+                {/* Pro Dark Carbon Tool Call Trace Cards */}
                 {turn.toolCalls && turn.toolCalls.length > 0 && (
-                  <div className="space-y-2 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-3">
-                    {turn.toolCalls.map((tc) => (
-                      <details
-                        key={tc.id}
-                        className="rounded-lg border border-[#eaeaea] bg-white px-3.5 py-2"
-                      >
-                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[12px]">
-                          <span className="flex items-center gap-2">
-                            <Badge
-                              tone={
-                                tc.ok === true
-                                  ? "green"
-                                  : tc.ok === false
-                                    ? "red"
-                                    : "blue"
-                              }
-                            >
-                              {tc.ok === true
-                                ? "Tool OK"
-                                : tc.ok === false
-                                  ? "Tool Err"
-                                  : "Running"}
-                            </Badge>
-                            <span className="font-mono-data font-medium text-[#111111]">
-                              {tc.tool}
-                            </span>
-                          </span>
-                          {tc.durationMs !== undefined && (
-                            <span className="font-mono-data text-[11px] text-[#9b9a97]">
-                              {tc.durationMs}ms
-                            </span>
+                  <div className="divide-y divide-[#252a34] border-b border-[#252a34] bg-[#0f1115]">
+                    {turn.toolCalls.map((tc) => {
+                      const key = `${turn.id}-${tc.id}`;
+                      const isOpen = Boolean(expandedTools[key]);
+                      const dotCls =
+                        tc.ok === true
+                          ? "bg-[#22c55e]"
+                          : tc.ok === false
+                            ? "bg-[#f87171]"
+                            : "bg-[#38bdf8] animate-soft-pulse";
+                      const barCls =
+                        tc.ok === true
+                          ? "bg-[#22c55e]/80"
+                          : tc.ok === false
+                            ? "bg-[#f87171]/80"
+                            : "bg-[#38bdf8]/80";
+                      const pct =
+                        tc.durationMs !== undefined
+                          ? Math.max(8, Math.min(100, Math.round((tc.durationMs / maxToolMs) * 100)))
+                          : 35;
+
+                      return (
+                        <div key={tc.id}>
+                          <button
+                            type="button"
+                            aria-expanded={isOpen}
+                            onClick={() =>
+                              setExpandedTools((p) => ({ ...p, [key]: !p[key] }))
+                            }
+                            className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition-colors hover:bg-[#161920]"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              {isOpen ? (
+                                <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-[#64748b]" />
+                              ) : (
+                                <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[#64748b]" />
+                              )}
+                              <span
+                                aria-hidden="true"
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotCls}`}
+                              />
+                              <span className="font-mono-data truncate text-[12px] font-medium text-[#e5e7eb]">
+                                {tc.tool}
+                              </span>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2.5">
+                              <div
+                                aria-hidden="true"
+                                className="hidden h-1.5 w-20 overflow-hidden rounded-full bg-[#1c202a] sm:block"
+                              >
+                                <div
+                                  className={`h-full rounded-full transition-[width] duration-300 ${barCls}`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <span className="font-mono-data rounded border border-[#252a34] bg-[#161920] px-1.5 py-[1px] text-[10.5px] tabular-nums text-[#94a3b8]">
+                                {tc.durationMs !== undefined ? `${tc.durationMs}ms` : "…"}
+                              </span>
+                            </div>
+                          </button>
+                          {isOpen && (
+                            <pre className="font-mono-data overflow-x-auto border-t border-[#1f2430] bg-[#0b0d11] px-4 py-2.5 text-[11px] leading-relaxed text-[#cbd5e1]">
+                              {JSON.stringify({ args: tc.args, result: tc.result }, null, 2)}
+                            </pre>
                           )}
-                        </summary>
-                        <pre className="font-mono-data mt-2 overflow-x-auto rounded bg-[#f4f3ef] p-2.5 text-[11px] text-[#2f3437]">
-                          {JSON.stringify(
-                            { args: tc.args, result: tc.result },
-                            null,
-                            2,
-                          )}
-                        </pre>
-                      </details>
-                    ))}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
-                <div className="p-6">
+                {/* Response Body */}
+                <div className="px-4 py-4">
                   {!turn.content && turn.streaming ? (
-                    <p className="text-[13px] text-[#9b9a97]">
-                      {livePhase || "Thinking..."}
-                    </p>
+                    <div className="flex items-center gap-2 text-[12.5px] text-[#71717a]">
+                      <span>
+                        {turnTrace ? deriveStageLabel(turnTrace.stage) : livePhase || "Thinking…"}
+                      </span>
+                      <span className="streaming-cursor" aria-hidden="true" />
+                    </div>
                   ) : showRaw ? (
-                    <pre className="font-mono-data overflow-x-auto whitespace-pre-wrap rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
+                    <pre className="font-mono-data overflow-x-auto whitespace-pre-wrap rounded-lg border border-[#e4e4e7] bg-[#fafafa] p-3 text-[12px] leading-relaxed text-[#27272a]">
                       {turn.content}
+                      {turn.streaming && (
+                        <span className="streaming-cursor" aria-hidden="true" />
+                      )}
                     </pre>
                   ) : (
-                    <MarkdownRenderer content={turn.content} />
+                    <div>
+                      <MarkdownRenderer content={turn.content} />
+                      {turn.streaming && (
+                        <span
+                          className="streaming-cursor inline-block"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
                   )}
                 </div>
               </article>
             );
           })}
+          <div ref={threadEndRef} className="h-1" />
         </section>
       )}
 
-      {/* Composer */}
+      {/* Elevated Floating Composer */}
       <form
-        onSubmit={handleFormSubmit}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-        className={`surface-card animate-enter stagger-1 relative overflow-hidden ${
-          isDragging ? "border-dashed border-[#1f6c9f] bg-[#e1f3fe]/20" : ""
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          void submitTask();
+        }}
+        onDragOver={onDragOver}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setIsDragging(false);
+          }
+        }}
+        onDrop={onDrop}
+        className={`surface-elevated overflow-hidden rounded-xl border bg-white transition-shadow ${
+          isDragging
+            ? "border-[#2563eb] ring-4 ring-[#bfdbfe]/60"
+            : "border-[#e4e4e7] focus-within:border-[#d4d4d8]"
         }`}
       >
-        {isDragging && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-[#fbfbfa]/90 text-[14px] font-medium text-[#1f6c9f]">
-            Drop image to attach for vision model
-          </div>
-        )}
-
         <input
           ref={fileInputRef}
           type="file"
@@ -723,37 +1294,41 @@ export function WorkbenchPage({
         />
 
         {images.length > 0 && (
-          <div className="flex flex-wrap gap-2.5 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-3">
+          <div className="flex flex-wrap gap-2 border-b border-[#e4e4e7] bg-[#fafafa] px-3 py-2">
             {images.map((img) => (
               <div
                 key={img.id}
-                className="flex items-center gap-2.5 rounded-lg border border-[#eaeaea] bg-white p-1.5 pr-2.5"
+                className="flex items-center gap-2 rounded-lg border border-[#e4e4e7] bg-white p-1 pr-2 shadow-[0_1px_2px_rgba(9,9,11,0.04)]"
               >
                 {img.isHeic ? (
-                  <div className="font-mono-data flex h-10 w-10 items-center justify-center rounded border border-[#eaeaea] bg-[#f4f3ef] text-[10px] font-semibold text-[#55544f]">
+                  <div className="font-mono-data flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[#0f1115] text-[9.5px] font-semibold text-[#38bdf8]">
                     HEIC
                   </div>
                 ) : (
                   <img
                     src={img.dataUrl}
                     alt={img.name}
-                    className="h-10 w-10 rounded object-cover"
+                    className="h-8 w-8 rounded object-cover"
                   />
                 )}
-                <div className="min-w-0">
-                  <div className="max-w-[140px] truncate text-[12px] font-medium text-[#111111]">
+                <div className="min-w-0 leading-tight">
+                  <div className="max-w-[120px] truncate text-[11.5px] font-medium text-[#09090b]">
                     {img.name}
                   </div>
-                  <div className="font-mono-data text-[10px] text-[#9b9a97]">
-                    {formatBytes(img.sizeBytes)}
-                    {img.isHeic ? " · auto-PNG" : ""}
+                  <div className="font-mono-data flex items-center gap-1 text-[10px] text-[#71717a]">
+                    <span>{formatBytes(img.sizeBytes)}</span>
+                    {img.isHeic && (
+                      <span className="rounded bg-[#eff6ff] px-1 text-[9px] font-medium text-[#1d4ed8]">
+                        HEIC→PNG
+                      </span>
+                    )}
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => removeImage(img.id)}
+                  onClick={() => setImages((p) => p.filter((x) => x.id !== img.id))}
                   aria-label={`Remove ${img.name}`}
-                  className="btn-press ml-1 rounded p-1 text-[#787774] hover:bg-[#fdebeb] hover:text-[#9f2f2d]"
+                  className="rounded p-0.5 text-[#71717a] hover:bg-[#fef2f2] hover:text-[#991b1b]"
                 >
                   <CloseIcon className="h-3 w-3" />
                 </button>
@@ -763,75 +1338,90 @@ export function WorkbenchPage({
         )}
 
         <textarea
-          rows={turns.length > 0 ? 3 : 4}
+          ref={textareaRef}
+          rows={3}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           onPaste={handlePaste}
-          onKeyDown={handleKeyDown}
+          onKeyDown={onKeyDown}
           disabled={isReviewer || busy}
           placeholder={
-            isReviewer
-              ? "Read-only reviewer session"
-              : turns.length > 0
-                ? "Ask a follow-up..."
-                : "Describe a task, or paste / drag & drop an image for vision..."
+            isReviewer ? "Read-only reviewer session" : "Ask a task, paste or drop an image…"
           }
-          className="w-full resize-none bg-transparent px-5 pt-5 pb-3 text-[15px] leading-relaxed text-[#111111] placeholder-[#9b9a97] outline-none disabled:cursor-not-allowed disabled:opacity-60"
+          className="w-full resize-none overflow-y-auto bg-white px-4 pt-3.5 pb-2 text-[13.5px] leading-relaxed text-[#09090b] placeholder-[#71717a] outline-none disabled:cursor-not-allowed disabled:bg-[#fafafa] disabled:text-[#71717a]"
+          style={{ minHeight: "76px", maxHeight: "220px" }}
         />
 
         {agentMode && images.length > 0 && (
-          <div className="border-t border-[#efe2ba] bg-[#fbf3db]/60 px-5 py-1.5 text-[11px] text-[#956400]">
-            Image attached — running through Vision streaming mode instead of text-only tool loop.
+          <div className="border-t border-[#fde68a] bg-[#fffbeb] px-4 py-1 text-[11px] text-[#92400e]">
+            Image attached — using Vision streaming instead of agent tool loop.
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#eaeaea] bg-[#fbfbfa] px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e4e4e7] bg-[#fafafa] px-3 py-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            {MODES.map((m) => (
-              <button
-                key={m.value}
-                type="button"
-                disabled={isReviewer}
-                onClick={() => setMode(m.value)}
-                className={`btn-press rounded-md px-2.5 py-1 text-[12px] ${
-                  mode === m.value
-                    ? "bg-[#111111] font-medium text-white"
-                    : "text-[#55544f] hover:bg-[#efeee9] hover:text-[#111111]"
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
+            <div
+              role="group"
+              aria-label="Execution mode"
+              className="inline-flex rounded-md border border-[#e4e4e7] bg-[#f4f4f5] p-0.5"
+            >
+              {MODES.map((m) => (
+                <button
+                  key={m.value}
+                  type="button"
+                  disabled={isReviewer}
+                  onClick={() => setMode(m.value)}
+                  className={`rounded px-2 py-0.5 text-[11.5px] font-medium transition-colors ${
+                    mode === m.value
+                      ? "bg-white text-[#09090b] shadow-[0_1px_1px_rgba(9,9,11,0.06)]"
+                      : "text-[#52525b] hover:text-[#09090b]"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
 
             <button
               type="button"
               disabled={isReviewer || busy}
+              aria-pressed={agentMode}
               onClick={() => setAgentMode((v) => !v)}
-              className={`btn-press rounded-md border px-2.5 py-1 text-[12px] font-medium ${
+              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2.5 py-0.5 text-[11.5px] font-medium ${
                 agentMode
-                  ? "border-[#dce7da] bg-[#edf3ec] text-[#346538]"
-                  : "border-[#eaeaea] bg-white text-[#787774] hover:text-[#111111]"
+                  ? "border-[#09090b] bg-[#09090b] text-white"
+                  : "border-[#e4e4e7] bg-white text-[#52525b] hover:text-[#09090b]"
               }`}
             >
-              {agentMode ? "Agent: On" : "Agent Mode"}
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  agentMode ? "bg-[#22c55e]" : "bg-[#a1a1aa]"
+                }`}
+              />
+              <SparkIcon className="h-3 w-3" />
+              <span>Agent</span>
             </button>
 
             <button
               type="button"
               disabled={isReviewer || busy}
               onClick={() => fileInputRef.current?.click()}
-              className={`btn-press ml-1 inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] ${
+              aria-label="Attach image"
+              title="Attach image or HEIC"
+              className={`btn-press inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11.5px] ${
                 images.length > 0
-                  ? "border-[#cbe6f9] bg-[#e1f3fe] text-[#1f6c9f]"
-                  : "border-[#eaeaea] bg-white text-[#787774] hover:text-[#111111]"
+                  ? "border-[#bfdbfe] bg-[#eff6ff] font-medium text-[#1d4ed8]"
+                  : "border-[#e4e4e7] bg-white text-[#52525b] hover:text-[#09090b]"
               }`}
             >
               <ImageIcon className="h-3.5 w-3.5" />
-              <span>
-                {images.length > 0
-                  ? `${images.length} image${images.length > 1 ? "s" : ""}`
-                  : "Attach image"}
-              </span>
+              <span>Attach</span>
+              {images.length > 0 && (
+                <span className="font-mono-data rounded bg-[#1d4ed8] px-1 text-[9.5px] text-white">
+                  {images.length}
+                </span>
+              )}
             </button>
           </div>
 
@@ -840,27 +1430,24 @@ export function WorkbenchPage({
               <button
                 type="button"
                 onClick={() => void handleStop()}
-                className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#f4d4d4] bg-[#fdebeb] px-3 text-[12px] font-medium text-[#9f2f2d]"
+                className="btn-press inline-flex h-7 items-center gap-1.5 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 text-[12px] font-medium text-[#991b1b] hover:bg-[#fee2e2]"
               >
-                <CloseIcon className="h-3.5 w-3.5" />
-                Stop
+                <StopIcon className="h-3 w-3" />
+                <span>Stop</span>
               </button>
             ) : (
               <>
-                <span className="hidden items-center gap-1 text-[11px] text-[#9b9a97] sm:inline-flex">
+                <span className="hidden items-center gap-0.5 text-[11px] text-[#71717a] sm:inline-flex">
                   <kbd className="kbd-key">⌘</kbd>
                   <kbd className="kbd-key">↵</kbd>
                 </span>
                 <button
                   type="submit"
-                  disabled={
-                    isReviewer || (!prompt.trim() && images.length === 0)
-                  }
-                  aria-label="Run task"
-                  className="btn-press btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-[12px] font-medium"
+                  disabled={isReviewer || (!prompt.trim() && images.length === 0)}
+                  className="btn-press btn-primary inline-flex h-7 items-center gap-1 rounded-md px-3 text-[12px] font-medium"
                 >
                   <span>Run</span>
-                  <ArrowUpIcon className="h-3.5 w-3.5" />
+                  <ArrowUpIcon className="h-3 w-3" />
                 </button>
               </>
             )}
@@ -868,83 +1455,113 @@ export function WorkbenchPage({
         </div>
       </form>
 
-      {/* Generated Artifacts Download Panel */}
+      {/* Compact Artifact Chips Row */}
       {artifacts.length > 0 && (
-        <section className="animate-enter stagger-2 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
-              Generated Artifacts
-            </h2>
+        <section aria-label="Artifacts" className="space-y-2">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="font-mono-data text-[11px] font-medium text-[#71717a]">
+              ARTIFACTS ({artifacts.length})
+            </span>
             <button
               type="button"
+              disabled={artifactsRefreshing}
               onClick={() => void refreshArtifacts()}
-              className="btn-press btn-ghost inline-flex items-center gap-1 px-2 py-1 text-[11px]"
+              className="btn-press btn-ghost inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[#52525b] hover:bg-[#f1f1f3] hover:text-[#09090b]"
             >
-              <RefreshIcon className="h-3 w-3" />
-              Refresh
+              <RefreshIcon
+                className={`h-3 w-3 ${artifactsRefreshing ? "animate-soft-pulse" : ""}`}
+              />
+              <span>Refresh</span>
             </button>
           </div>
-          <div className="surface-card divide-y divide-[#eaeaea] overflow-hidden">
-            {artifacts.map((item) => (
-              <div
-                key={item.path}
-                className="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-mono-data text-[12px] font-medium text-[#111111]">
-                    {item.path}
-                  </div>
-                  <div className="font-mono-data text-[11px] text-[#9b9a97]">
-                    {formatBytes(item.size_bytes)} · sha256{" "}
-                    {item.sha256.slice(0, 12)}...
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleDownload(item)}
-                  className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium"
+
+          <div className="flex flex-wrap gap-2">
+            {artifacts.map((item) => {
+              const Icon = getArtifactIcon(item.name);
+              const key = `hash-${item.path}`;
+              return (
+                <div
+                  key={item.path}
+                  className="surface-card flex max-w-full items-center gap-2 rounded-lg border border-[#e4e4e7] bg-white px-2.5 py-1.5 text-[11.5px] shadow-[0_1px_2px_rgba(9,9,11,0.03)]"
                 >
-                  <DownloadIcon className="h-3.5 w-3.5" />
-                  Download
-                </button>
-              </div>
-            ))}
+                  <Icon className="h-3.5 w-3.5 shrink-0 text-[#52525b]" />
+                  <span
+                    title={item.path}
+                    className="font-mono-data max-w-[190px] truncate font-medium text-[#09090b]"
+                  >
+                    {item.name || item.path}
+                  </span>
+                  <span className="font-mono-data shrink-0 text-[10.5px] text-[#71717a]">
+                    {formatBytes(item.size_bytes)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => copyText(key, item.sha256)}
+                    title={`Copy SHA-256: ${item.sha256}`}
+                    className="btn-press font-mono-data inline-flex shrink-0 items-center gap-1 rounded border border-[#252a34] bg-[#0f1115] px-1.5 py-[1px] text-[10px] text-[#cbd5e1] hover:bg-[#1c202a]"
+                  >
+                    {copiedKey === key ? (
+                      <>
+                        <CheckIcon className="h-2.5 w-2.5 text-[#86efac]" />
+                        <span className="text-[#86efac]">Copied</span>
+                      </>
+                    ) : (
+                      <span>{item.sha256.slice(0, 8)}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownload(item)}
+                    aria-label={`Download ${item.name || item.path}`}
+                    className="btn-press inline-flex shrink-0 items-center gap-1 rounded-md border border-[#e4e4e7] bg-[#fafafa] px-2 py-0.5 text-[10.5px] font-medium text-[#27272a] hover:border-[#d4d4d8] hover:bg-[#f1f1f3]"
+                  >
+                    <DownloadIcon className="h-3 w-3" />
+                    <span>Download</span>
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}
-
-      {/* Workspace Spaces */}
-      <section className="animate-enter stagger-2 space-y-4">
-        <div className="flex items-baseline justify-between">
-          <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
-            Workspace Spaces
-          </h2>
-          <span className="text-[12px] text-[#9b9a97]">Full local suite</span>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          {WORKSPACE_SHORTCUTS.map((card) => (
-            <button
-              key={card.title}
-              type="button"
-              onClick={() => onNavigate?.(card.view)}
-              className="surface-card surface-card-interactive btn-press flex flex-col items-start justify-between p-4 text-left"
-            >
-              <div className="space-y-1">
-                <div className="text-[13px] font-medium text-[#111111]">
-                  {card.title}
-                </div>
-                <div className="text-[11px] text-[#787774]">
-                  {card.subtitle}
-                </div>
-              </div>
-              <div className="mt-4">
-                <Badge tone="neutral">{card.tag}</Badge>
-              </div>
-            </button>
-          ))}
+        {showTracePanel && selectedTrace && (
+          <aside
+            aria-label="Live run trace"
+            className="hidden lg:block lg:sticky lg:top-[68px]"
+          >
+            <RunTracePanel
+              trace={selectedTrace}
+              liveElapsedSec={elapsedSec}
+              isRunning={isSelectedRunning}
+              onClose={() => setTraceOpen(false)}
+            />
+          </aside>
+        )}
+      </div>
+
+      {showTracePanel && selectedTrace && (
+        <div
+          className="fixed inset-0 z-40 lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Live run trace"
+        >
+          <div
+            className="absolute inset-0 bg-[#09090b]/28 backdrop-blur-[2px]"
+            onClick={() => setTraceOpen(false)}
+          />
+          <aside className="fixed inset-y-0 right-0 z-40 w-[min(360px,92vw)] overflow-y-auto bg-white shadow-xl">
+            <RunTracePanel
+              trace={selectedTrace}
+              liveElapsedSec={elapsedSec}
+              isRunning={isSelectedRunning}
+              onClose={() => setTraceOpen(false)}
+            />
+          </aside>
         </div>
-      </section>
+      )}
     </div>
   );
 }

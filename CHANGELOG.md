@@ -4,6 +4,54 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-25
+
+### Added
+- **Live Right-Side Execution Trace Panel (`v2.3.0`):**
+  - Added `frontend/src/types/trace.ts` with typed `RunTrace`, `RunStage`, `TraceEventEntry`, `RunEgressSnapshot`, `deriveStageLabel`, and streaming-safe `<think>...</think>` parser `splitThinkingContent` (handles multi-block, unclosed streaming, and partial trailing tag prefixes).
+  - Added `frontend/src/components/RunTracePanel.tsx` displaying 100% real SSE telemetry: 5-stage live pipeline rail (`Route → Plan → Think → Tools → Stream`), live model/role/VRAM/elapsed meta, 3-cell counters (`Tools`, `Stage Step`, `Tokens`), collapsible Dark Carbon `#0f1115` `THINKING` stream, live `Tools` query timeline with proportional duration bars and expandable JSON args/result, chronological Dark Carbon `PROCESS LOG`, files written, and `egress_snapshot` proof (`0 ext`, local calls, blocked attempts).
+  - Integrated right-side split-pane layout (`lg:grid-cols-[minmax(0,1fr)_350px]`) into `frontend/src/pages/WorkbenchPage.tsx`: stays calm and centered on empty state, auto-opens on desktop submit (stays manual toggle via header `Trace` button on `< 1024px` viewports so mobile/tablet threads are never occluded), and lets operators click any assistant turn's `Trace` button to inspect that turn's exact run trace.
+
+## [2.2.0] - 2026-12-25
+
+### Changed
+- **Layered Light + Carbon Obsidian (`#0f1115`) Pro UI & Sandbox IDE (`v2.2.0`):**
+  - Replaced bloated editorial mockups and verbose filler across all views with a high-craft **Linear / Cursor / Vercel** layered light shell (`#f6f6f7` / `#ffffff` / `#e4e4e7` / `#09090b`) paired with **Carbon Obsidian (`#0f1115`)** IDE, terminal, and JSON inspector surfaces.
+  - Rebuilt `SandboxPage.tsx` as a real dark Carbon **Python IDE** with 4 editable file tabs (`script.py`, `asme_shell.py`, `hx_lmtd.py`, `psv_check.py`), pure-JSX syntax highlighter (zero `dangerouslySetInnerHTML`), active-line highlight gutter, split live terminal (`$ python3 -I`), and real status bar (`Python 3.12 · --network none · 2048 MB · 2 vCPU · Ln X, Col Y`).
+  - Rebuilt `.docx`, `.xlsx`, and `.pptx` tabs as compact split studios with a **Document Tree inspector**, a **pure-TS recursive-descent `.xlsx` formula evaluator** (zero `eval`), a **Slide Outline Stack**, and a SHA-256 sealed download bar.
+  - Streamlined `LoginPage.tsx` to a crisp centered card over a subtle dot-grid backdrop with live `getHealth()` daemon version & profile telemetry.
+  - Focused `WorkbenchPage.tsx` on a sleek conversation thread, dark Carbon expandable tool-call traces, elevated floating composer, compact artifact chips, and zero filler prose.
+  - Upgraded `OcrPage.tsx` (3-step pipeline, dark Carbon Raw viewer, docked P&ID coordinate HUD, banded Page Router confidence meter), `KnowledgePage.tsx` (command search + score bars), `ModelsPage.tsx` (hover-synced segmented VRAM gauge + mini context bars), and `AuditPage.tsx` (linked SHA-256 chain + dark Carbon Block Inspector).
+  - Upgraded `MarkdownRenderer.tsx` fenced code blocks to Carbon Obsidian panels, `AppLayout.tsx` to a crisp `232px` sidebar with `50px` translucent topbar, and refined `Badge.tsx`, `EgressBadge.tsx`, and `CommandPalette.tsx`.
+
+### Fixed
+- Kept rightmost `ModelsPage` VRAM axis tick (`24 GB`) on a single line (`whitespace-nowrap`).
+- Split touching `⌘K` / `⌘↵` keycap glyphs cleanly across `AppLayout.tsx`, `WorkbenchPage.tsx`, and `SandboxPage.tsx`.
+- Trimmed `AuditPage` hash-chain strip window to the latest 8 blocks so the final block and indicator are unclipped.
+- Docked the `OcrPage` P&ID coordinate HUD beneath the SVG canvas so edge tile `r3-c4` is never overlapped.
+
+## [2.1.0] - 2026-12-25
+
+### Added
+- **Archival Instrument Paper — Editorial Light UI Overhaul (`v2.1.0`):**
+  - Expanded token system in `frontend/src/styles/index.css` with WCAG AA warm-paper surfaces (`#f8f7f3`, `#ffffff`, `#f2f0ea`, `#ebe8e0`), mineral spot accents (Veridian, Blueprint Cobalt, Ochre Brass, Oxide Crimson), `.drafting-grid`, `.surface-elevated`, `.input-archival`, `.tab-underline`, custom range slider, and reduced-motion-safe animations.
+  - Expanded `Icons.tsx` to 37 uniform 1.5px stroke icons; upgraded `Badge.tsx`, `EgressBadge.tsx` (pulsing air-gap tooltip), `MarkdownRenderer.tsx` (editorial typography, copyable code blocks, hairline inset quotes).
+  - Upgraded `AppLayout.tsx` with `#f4f2ec` rail, active Veridian dot, responsive mobile drawer, skip-to-content link, and widened `max-w-[1320px]` canvas for split-pane studios.
+  - Redesigned `LoginPage.tsx` as an asymmetric editorial split with a live pure-SVG animated air-gapped architecture loop diagram on `.drafting-grid` and dynamic loopback host readout.
+  - Upgraded `WorkbenchPage.tsx` with a toggleable **Session Inspector Drawer**, pure-SVG 4-node phase progress track, **Starter Prompt Shelf**, expandable tool-call step timeline with proportional duration bars, inline two-click Undo confirmation, blueprint dropzone corner brackets, and SHA-256 artifact tray.
+  - Upgraded `OcrPage.tsx` with split-pane extraction, clickable Equipment Tag chips, interactive **pure-SVG P&ID tile-overlap canvas** with hover coordinate readout, and aligned **Page Router** confidence threshold slider & meter.
+  - Upgraded `SandboxPage.tsx` with line-numbered Python editor (Tab support, preset snippets) and **live HTML/CSS deliverable previews** for `.docx` Approval Note, `.xlsx` Spreadsheet Grid (`formulaCell` defaulted to dedicated `B5` row), and 16:9 `.pptx` Board Deck.
+  - Upgraded `KnowledgePage.tsx` with drafting-grid ingestion strip, scaled RAG relevance score bars with safe JSX query-term highlighting, and two-click delete confirmation.
+  - Upgraded `ModelsPage.tsx` with a **pure-SVG memory budget allocation bar** derived from active `profile_id` and a precision model residency matrix table.
+  - Upgraded `AuditPage.tsx` with an **interactive pure-SVG SHA-256 hash-chain strip**, inline Block Inspector sheet, formatted Sovereignty Compliance Certificate, and decision filter pills.
+
+### Fixed
+- Fixed duplicate keyboard shortcut hints in `CommandPalette.tsx` (`Models` → `5`, `Audit` → `6`) and expanded list height so the `SESSION` group header is no longer clipped.
+- Fixed SVG label overlap on clipped bottom-row P&ID tiles and misaligned Page Router range slider vs meter bar in `OcrPage.tsx`.
+- Fixed `Docker Sandbox` / `EXEC` label spacing and hardcoded `localhost:5173` text in `LoginPage.tsx`.
+- Fixed default `.xlsx` formula cell `B4` overwriting `Shell Temp`, `--network none` wrapping, and Slide 02 separator in `SandboxPage.tsx`.
+- Eliminated brief blank route/tab transition flash by tightening `.animate-enter` and stagger timing in `index.css`.
+
 ## [2.0.0] - 2026-12-25
 
 ### Added

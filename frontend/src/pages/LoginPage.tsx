@@ -1,5 +1,4 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Badge } from "../components/Badge";
 import { MarkIcon } from "../components/Icons";
 import {
   getApiBaseUrl,
@@ -8,7 +7,7 @@ import {
   login,
   setApiBaseUrl,
 } from "../services/api";
-import type { Session, UserRole } from "../types/api";
+import type { HealthResponse, Session, UserRole } from "../types/api";
 
 interface LoginPageProps {
   onLogin: (session: Session) => void;
@@ -16,31 +15,22 @@ interface LoginPageProps {
 
 const ROLE_OPTIONS: Array<{
   value: UserRole;
-  title: string;
-  desc: string;
+  label: string;
+  hint: string;
 }> = [
-  {
-    value: "engineer",
-    title: "Engineer",
-    desc: "Run tasks & specialist workers",
-  },
-  {
-    value: "admin",
-    title: "Admin",
-    desc: "Full access & audit chain",
-  },
-  {
-    value: "reviewer",
-    title: "Reviewer",
-    desc: "Read-only & audit verification",
-  },
+  { value: "engineer", label: "Engineer", hint: "run · workers" },
+  { value: "admin", label: "Admin", hint: "full · audit" },
+  { value: "reviewer", label: "Reviewer", hint: "read-only" },
 ];
 
 export function LoginPage({ onLogin }: LoginPageProps) {
   const [username, setUsername] = useState("operator");
   const [role, setRole] = useState<UserRole>("admin");
   const [apiUrl, setApiUrl] = useState(getApiBaseUrl());
-  const [daemonOk, setDaemonOk] = useState<boolean | null>(null);
+  const [daemonState, setDaemonState] = useState<
+    "checking" | "connected" | "offline"
+  >("checking");
+  const [health, setHealth] = useState<HealthResponse | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -48,16 +38,27 @@ export function LoginPage({ onLogin }: LoginPageProps) {
     let active = true;
     const trimmed = apiUrl.trim();
     if (!isLoopbackOrPrivateUrl(trimmed)) {
-      setDaemonOk(false);
+      setDaemonState("offline");
+      setHealth(null);
       return;
     }
+    setDaemonState("checking");
     setApiBaseUrl(trimmed);
     getHealth()
       .then((res) => {
-        if (active) setDaemonOk(res.status === "ok");
+        if (!active) return;
+        if (res.status === "ok") {
+          setHealth(res);
+          setDaemonState("connected");
+        } else {
+          setHealth(null);
+          setDaemonState("offline");
+        }
       })
       .catch(() => {
-        if (active) setDaemonOk(false);
+        if (!active) return;
+        setHealth(null);
+        setDaemonState("offline");
       });
     return () => {
       active = false;
@@ -72,11 +73,11 @@ export function LoginPage({ onLogin }: LoginPageProps) {
     const cleanUrl = apiUrl.trim();
 
     if (!cleanUser) {
-      setError("Enter an operator username to start a local session.");
+      setError("Enter a username.");
       return;
     }
     if (!isLoopbackOrPrivateUrl(cleanUrl)) {
-      setError("API URL must point to a loopback or private on-premise host.");
+      setError("Daemon URL must be a loopback or private LAN address.");
       return;
     }
 
@@ -91,153 +92,201 @@ export function LoginPage({ onLogin }: LoginPageProps) {
         apiBaseUrl: cleanUrl.replace(/\/+$/, ""),
       });
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Unable to reach the local daemon.";
-      setError(msg);
+      setError(
+        err instanceof Error ? err.message : "Unable to reach local daemon.",
+      );
     } finally {
       setSubmitting(false);
     }
   }
 
+  const activeRole = ROLE_OPTIONS.find((opt) => opt.value === role);
+
   return (
-    <div className="flex min-h-[100dvh] flex-col items-center justify-center bg-[#fbfbfa] px-5 py-12">
-      <div className="animate-enter w-full max-w-[440px]">
-        {/* Brand header */}
-        <div className="mb-8 text-center">
-          <div className="mb-4 inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[#eaeaea] bg-white">
-            <MarkIcon className="h-5 w-5 text-[#111111]" />
-          </div>
-          <div className="mb-3 flex justify-center">
-            <Badge tone="green">Air-Gapped · Local Only</Badge>
-          </div>
-          <h1 className="font-editorial text-[34px] text-[#111111]">
-            LocalCodex
-          </h1>
-          <p className="mt-2 text-[14px] text-[#787774]">
-            Sovereign on-premise agentic workbench. Sign in to your local daemon
-            session.
-          </p>
-        </div>
+    <main className="dot-grid-bg relative flex min-h-[100dvh] items-center justify-center overflow-hidden px-4 py-10 text-[#27272a]">
+      {/* Subtle radial vignette fading dot matrix toward edges */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0"
+        style={{
+          background:
+            "radial-gradient(ellipse 68% 64% at 50% 50%, transparent 25%, rgba(246, 246, 247, 0.94) 100%)",
+        }}
+      />
 
-        {/* Hairline form card */}
-        <form
-          onSubmit={handleSubmit}
-          className="surface-card space-y-5 p-7"
-          noValidate
-        >
-          {/* Username */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="login-username"
-              className="block text-[12px] font-medium text-[#2f3437]"
-            >
-              Operator username
-            </label>
-            <input
-              id="login-username"
-              type="text"
-              autoComplete="username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="refinery.eng"
-              className="w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[14px] text-[#111111] placeholder-[#9b9a97] outline-none transition-colors duration-150 focus:border-[#111111] focus:bg-white"
-            />
-          </div>
-
-          {/* Role segmented selector */}
-          <div className="space-y-1.5">
-            <span className="block text-[12px] font-medium text-[#2f3437]">
-              Access role
-            </span>
-            <div className="grid grid-cols-3 gap-2">
-              {ROLE_OPTIONS.map((opt) => {
-                const selected = role === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setRole(opt.value)}
-                    className={`btn-press rounded-md border px-2.5 py-2.5 text-left ${
-                      selected
-                        ? "border-[#111111] bg-[#111111] text-white"
-                        : "border-[#eaeaea] bg-[#fbfbfa] text-[#2f3437] hover:border-[#d8d7d2]"
-                    }`}
-                  >
-                    <div className="text-[12px] font-medium">{opt.title}</div>
-                    <div
-                      className={`mt-0.5 text-[10px] leading-snug ${
-                        selected ? "text-white/75" : "text-[#787774]"
-                      }`}
-                    >
-                      {opt.desc}
-                    </div>
-                  </button>
-                );
-              })}
+      <div className="animate-enter relative z-10 w-full max-w-[400px]">
+        <div className="surface-elevated overflow-hidden">
+          {/* Card header */}
+          <div className="flex items-start justify-between gap-3 border-b border-[#ececef] bg-gradient-to-b from-white to-[#fafafa] px-6 py-5">
+            <div className="flex items-center gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] bg-gradient-to-b from-[#232329] to-[#09090b] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_6px_rgba(9,9,11,0.22)]">
+                <MarkIcon className="h-[18px] w-[18px]" />
+              </span>
+              <div>
+                <h1 className="text-[15.5px] font-semibold tracking-[-0.025em] text-[#09090b]">
+                  LocalCodex
+                </h1>
+                <p className="text-[12px] text-[#71717a]">
+                  On-premise agentic workbench
+                </p>
+              </div>
             </div>
-          </div>
 
-          {/* API URL */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label
-                htmlFor="login-api-url"
-                className="text-[12px] font-medium text-[#2f3437]"
+            {daemonState === "connected" && health ? (
+              <span
+                title={`Daemon v${health.version} · ${health.profile_id}`}
+                className="font-mono-data inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-[3px] text-[10.5px] font-medium text-[#166534] shadow-[inset_0_1px_0_rgba(255,255,255,0.7)]"
               >
-                Local daemon URL
-              </label>
-              <span className="flex items-center gap-1.5 text-[11px] text-[#787774]">
                 <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-[#166534] ring-2 ring-[#166534]/15"
+                />
+                <span>
+                  v{health.version} · {health.profile_id}
+                </span>
+              </span>
+            ) : (
+              <span
+                className={`font-mono-data inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-[3px] text-[10.5px] font-medium ${
+                  daemonState === "offline"
+                    ? "border-[#fecaca] bg-[#fef2f2] text-[#991b1b]"
+                    : "border-[#fde68a] bg-[#fffbeb] text-[#92400e]"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
                   className={`h-1.5 w-1.5 rounded-full ${
-                    daemonOk === true
-                      ? "bg-[#346538]"
-                      : daemonOk === false
-                        ? "bg-[#9f2f2d]"
-                        : "bg-[#c7c6c0]"
+                    daemonState === "offline"
+                      ? "bg-[#991b1b]"
+                      : "animate-soft-pulse bg-[#92400e]"
                   }`}
                 />
-                {daemonOk === true
-                  ? "Connected"
-                  : daemonOk === false
-                    ? "Unreachable"
-                    : "Checking"}
+                <span>{daemonState === "offline" ? "Offline" : "Probing"}</span>
               </span>
-            </div>
-            <input
-              id="login-api-url"
-              type="url"
-              spellCheck={false}
-              value={apiUrl}
-              onChange={(e) => setApiUrl(e.target.value)}
-              className="font-mono-data w-full rounded-md border border-[#eaeaea] bg-[#fbfbfa] px-3 py-2 text-[13px] text-[#111111] outline-none transition-colors duration-150 focus:border-[#111111] focus:bg-white"
-            />
-            <p className="text-[11px] text-[#9b9a97]">
-              Loopback or private LAN addresses only. External hosts are blocked.
-            </p>
+            )}
           </div>
 
-          {error && (
-            <div
-              role="alert"
-              className="rounded-md border border-[#f4d4d4] bg-[#fdebeb] px-3 py-2 text-[12px] text-[#9f2f2d]"
-            >
-              {error}
+          <form onSubmit={handleSubmit} className="space-y-4 p-6" noValidate>
+            <div className="space-y-1.5">
+              <label
+                htmlFor="login-username"
+                className="block text-[12px] font-medium text-[#27272a]"
+              >
+                Username
+              </label>
+              <input
+                id="login-username"
+                type="text"
+                autoComplete="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="operator"
+                className="input-archival w-full px-3 py-2 text-[13px]"
+              />
             </div>
-          )}
 
-          <button
-            type="submit"
-            disabled={submitting}
-            className="btn-press btn-primary w-full py-2.5 text-[13px] font-medium"
-          >
-            {submitting ? "Signing in..." : "Sign in to Workbench"}
-          </button>
-        </form>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-medium text-[#27272a]">
+                  Role
+                </span>
+                {activeRole && (
+                  <span className="font-mono-data text-[10.5px] text-[#71717a]">
+                    {activeRole.hint}
+                  </span>
+                )}
+              </div>
+              <div
+                className="surface-inset grid grid-cols-3 gap-1 p-1"
+                role="radiogroup"
+                aria-label="Role"
+              >
+                {ROLE_OPTIONS.map((opt) => {
+                  const selected = role === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => setRole(opt.value)}
+                      className={`btn-press rounded-[6px] py-1.5 text-[12px] font-medium transition-all ${
+                        selected
+                          ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08),0_0_0_1px_rgba(9,9,11,0.05)]"
+                          : "text-[#52525b] hover:text-[#09090b]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-        <p className="mt-6 text-center text-[11px] text-[#9b9a97]">
-          MRPL PS 26117 · Zero-telemetry local runtime
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="login-api-url"
+                  className="text-[12px] font-medium text-[#27272a]"
+                >
+                  Daemon URL
+                </label>
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#52525b]">
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 rounded-full ring-2 ${
+                      daemonState === "connected"
+                        ? "bg-[#166534] ring-[#166534]/15"
+                        : daemonState === "offline"
+                          ? "bg-[#991b1b] ring-[#991b1b]/15"
+                          : "animate-soft-pulse bg-[#92400e] ring-[#92400e]/15"
+                    }`}
+                  />
+                  {daemonState === "connected"
+                    ? "Connected"
+                    : daemonState === "offline"
+                      ? "Offline"
+                      : "Checking"}
+                </span>
+              </div>
+              <input
+                id="login-api-url"
+                type="url"
+                spellCheck={false}
+                value={apiUrl}
+                onChange={(e) => setApiUrl(e.target.value)}
+                className="input-archival font-mono-data w-full px-3 py-2 text-[12.5px]"
+              />
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-[12px] text-[#991b1b]"
+              >
+                {error}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn-press btn-primary flex w-full items-center justify-center gap-2 py-2.5 text-[13px] font-medium"
+            >
+              <span>{submitting ? "Signing in..." : "Sign in"}</span>
+              {!submitting && (
+                <kbd className="font-mono-data inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] border border-white/20 bg-white/15 px-1 text-[10px] leading-none text-white/90">
+                  ↵
+                </kbd>
+              )}
+            </button>
+          </form>
+        </div>
+
+        <p className="mt-4 text-center font-mono-data text-[10.5px] tracking-[0.02em] text-[#71717a]">
+          Zero telemetry · Loopback only
         </p>
       </div>
-    </div>
+    </main>
   );
 }
