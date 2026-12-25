@@ -1,6 +1,6 @@
 export type UserRole = "engineer" | "admin" | "reviewer";
 
-export type AppView = "workbench" | "knowledge" | "sandbox" | "models" | "audit";
+export type AppView = "workbench" | "knowledge" | "ocr" | "sandbox" | "models" | "audit";
 
 export type TaskMode = "request_review" | "plan" | "sandbox_auto";
 

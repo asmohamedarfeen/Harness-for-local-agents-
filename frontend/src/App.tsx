@@ -5,6 +5,7 @@ import { AuditPage } from "./pages/AuditPage";
 import { KnowledgePage } from "./pages/KnowledgePage";
 import { LoginPage } from "./pages/LoginPage";
 import { ModelsPage } from "./pages/ModelsPage";
+import { OcrPage } from "./pages/OcrPage";
 import { SandboxPage } from "./pages/SandboxPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
 import { getHealth, getNetworkStatus, setApiBaseUrl } from "./services/api";
@@ -69,9 +70,10 @@ export function App() {
       if (inInput) return;
       if (e.key === "1") setActiveView("workbench");
       if (e.key === "2") setActiveView("knowledge");
-      if (e.key === "3") setActiveView("sandbox");
-      if (e.key === "4") setActiveView("models");
-      if (e.key === "5") setActiveView("audit");
+      if (e.key === "3") setActiveView("ocr");
+      if (e.key === "4") setActiveView("sandbox");
+      if (e.key === "5") setActiveView("models");
+      if (e.key === "6") setActiveView("audit");
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -125,6 +127,9 @@ export function App() {
             session={session}
             onAskWorkbench={handleAskWorkbench}
           />
+        )}
+        {activeView === "ocr" && (
+          <OcrPage session={session} onAskWorkbench={handleAskWorkbench} />
         )}
         {activeView === "sandbox" && <SandboxPage session={session} />}
         {activeView === "models" && <ModelsPage />}

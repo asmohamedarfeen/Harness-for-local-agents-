@@ -8,6 +8,7 @@ import {
   MarkIcon,
   ModelsIcon,
   SandboxIcon,
+  ScanIcon,
   SearchIcon,
   SidebarIcon,
   WorkbenchIcon,
@@ -33,9 +34,10 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: "workbench", label: "Workbench", icon: WorkbenchIcon, shortcut: "1" },
   { id: "knowledge", label: "Knowledge", icon: KnowledgeIcon, shortcut: "2" },
-  { id: "sandbox", label: "Sandbox", icon: SandboxIcon, shortcut: "3" },
-  { id: "models", label: "Models", icon: ModelsIcon, shortcut: "4" },
-  { id: "audit", label: "Audit", icon: AuditIcon, shortcut: "5" },
+  { id: "ocr", label: "OCR Studio", icon: ScanIcon, shortcut: "3" },
+  { id: "sandbox", label: "Sandbox", icon: SandboxIcon, shortcut: "4" },
+  { id: "models", label: "Models", icon: ModelsIcon, shortcut: "5" },
+  { id: "audit", label: "Audit", icon: AuditIcon, shortcut: "6" },
 ];
 
 export function AppLayout({
@@ -199,8 +201,10 @@ export function AppLayout({
                 ? "Models & Hardware"
                 : activeView === "knowledge"
                   ? "Knowledge Base"
-                  : activeView === "sandbox"
-                    ? "Sandbox & Deliverables"
+                  : activeView === "ocr"
+                    ? "OCR & P&ID Studio"
+                    : activeView === "sandbox"
+                      ? "Sandbox & Deliverables"
                     : activeView === "audit"
                       ? "Audit Ledger"
                       : "Workbench"}

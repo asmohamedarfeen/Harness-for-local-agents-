@@ -142,6 +142,69 @@ def dispatch_ocr_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
             "filename": filename,
         }
 
+    if action == "extract_document":
+        import json
+        import os
+        import re
+        import subprocess
+        import tempfile
+        import urllib.request
+        from backend.shared.utils import is_allowed_local_url
+
+        image_b64 = str(args["image_b64"])
+        task = str(args.get("task", "Text Recognition:")).strip()
+        model_id = str(args.get("model_id", "glm-ocr:q8_0"))
+        base_url = os.getenv("LC_OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+        if not is_allowed_local_url(base_url):
+            raise ValueError(f"Blocked non-loopback Ollama URL: {base_url}")
+
+        raw_bytes = base64.b64decode(image_b64)
+        # Convert HEIC/HEIF locally via sips if needed
+        if len(raw_bytes) >= 12 and raw_bytes[4:8] == b"ftyp" and raw_bytes[8:12] in {
+            b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"
+        }:
+            with tempfile.TemporaryDirectory() as td:
+                in_p = Path(td) / "in.heic"
+                out_p = Path(td) / "out.png"
+                in_p.write_bytes(raw_bytes)
+                if Path("/usr/bin/sips").exists():
+                    subprocess.run(
+                        ["/usr/bin/sips", "-s", "format", "png", str(in_p), "--out", str(out_p)],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                if out_p.exists():
+                    image_b64 = base64.b64encode(out_p.read_bytes()).decode("ascii")
+
+        payload = json.dumps(
+            {
+                "model": model_id,
+                "prompt": task,
+                "images": [image_b64],
+                "stream": False,
+                "options": {"num_predict": 2048, "temperature": 0.0},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:  # noqa: S310
+            data = json.loads(resp.read().decode("utf-8"))
+        text = str(data.get("response", "")).strip()
+        tags = sorted(set(re.findall(r"\b[A-Z]{2,5}-\d{2,4}[A-Z]?\b", text)))
+        return {
+            "model": model_id,
+            "task": task,
+            "text": text,
+            "tags": tags,
+            "tag_count": len(tags),
+            "tokens_out": int(data.get("eval_count", 0) or 0),
+        }
+
     raise ValueError(f"Unsupported OCR action: {action!r}")
 
 

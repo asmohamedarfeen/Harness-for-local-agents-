@@ -4,6 +4,14 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-25
+
+### Added
+- **Phase 2 — Stage 4 (`P2.4`): Multimodal OCR & P&ID Inspection Studio:**
+  - Added live `extract_document` action in `backend/ocr/service.py` invoking local Ollama `glm-ocr:q8_0` (`Text Recognition:`, `Table Recognition:`, `Formula Recognition:`), automatic offline HEIC/HEIF → PNG conversion via `/usr/bin/sips`, and regex equipment-tag extraction.
+  - Added `frontend/src/pages/OcrPage.tsx` with drag-and-drop/picker for PNG/JPG/WebP/HEIC, Markdown preview, equipment tag badges, one-click **Index into RAG**, and **Send to Workbench**.
+  - Wired **OCR Studio** (`3`) into sidebar (`AppLayout.tsx`), `⌘K` (`CommandPalette.tsx`), `App.tsx`, and `Icons.tsx` (`ScanIcon`).
+
 ## [1.4.0] - 2026-12-25
 
 ### Added

@@ -7,6 +7,7 @@ import {
   ModelsIcon,
   RefreshIcon,
   SandboxIcon,
+  ScanIcon,
   SearchIcon,
   WorkbenchIcon,
 } from "./Icons";
@@ -58,9 +59,17 @@ export function CommandPalette({
         action: () => onNavigate("knowledge"),
       },
       {
+        id: "nav-ocr",
+        label: "Go to OCR & P&ID Studio",
+        hint: "3",
+        group: "Navigate",
+        icon: ScanIcon,
+        action: () => onNavigate("ocr"),
+      },
+      {
         id: "nav-sandbox",
         label: "Go to Sandbox & Deliverables",
-        hint: "3",
+        hint: "4",
         group: "Navigate",
         icon: SandboxIcon,
         action: () => onNavigate("sandbox"),
