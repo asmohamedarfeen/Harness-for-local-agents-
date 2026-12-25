@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Badge, type BadgeTone } from "../components/Badge";
 import { ArrowUpIcon, CheckIcon, CloseIcon, RefreshIcon } from "../components/Icons";
+import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import {
   approveTask,
   createTask,
@@ -154,6 +155,8 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
 
   const [activeTask, setActiveTask] = useState<TaskResponse | null>(null);
   const [events, setEvents] = useState<TaskEvent[]>([]);
+  const [responseView, setResponseView] = useState<"preview" | "raw">("preview");
+  const [copiedReply, setCopiedReply] = useState(false);
   const [workerBusy, setWorkerBusy] = useState<string | null>(null);
   const [workerResult, setWorkerResult] = useState<WorkerResponse | null>(null);
 
@@ -479,18 +482,74 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
 
           {/* Live Assistant Response Card */}
           {typeof activeTask.response === "string" && activeTask.response.trim() && (
-            <div className="surface-card space-y-2.5 p-6">
-              <div className="flex items-center justify-between">
-                <Badge tone="green">
-                  Response · {String(activeTask.model_id || "local")}
-                </Badge>
-                <span className="text-[11px] text-[#9b9a97]">
-                  Local loopback inference
-                </span>
+            <div className="surface-card overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eaeaea] bg-[#fbfbfa] px-5 py-3">
+                <div className="flex items-center gap-2">
+                  <Badge tone="green">
+                    Response · {String(activeTask.model_id || "local")}
+                  </Badge>
+                  <span className="hidden text-[11px] text-[#9b9a97] sm:inline">
+                    Local loopback inference
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex rounded-md border border-[#eaeaea] bg-white p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setResponseView("preview")}
+                      className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
+                        responseView === "preview"
+                          ? "bg-[#111111] text-white"
+                          : "text-[#787774] hover:text-[#111111]"
+                      }`}
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setResponseView("raw")}
+                      className={`btn-press rounded px-2 py-0.5 text-[11px] font-medium ${
+                        responseView === "raw"
+                          ? "bg-[#111111] text-white"
+                          : "text-[#787774] hover:text-[#111111]"
+                      }`}
+                    >
+                      Raw
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard
+                        .writeText(String(activeTask.response))
+                        .then(() => {
+                          setCopiedReply(true);
+                          window.setTimeout(() => setCopiedReply(false), 1500);
+                        });
+                    }}
+                    className="btn-press btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium"
+                  >
+                    {copiedReply ? (
+                      <>
+                        <CheckIcon className="h-3 w-3 text-[#346538]" />
+                        <span className="text-[#346538]">Copied</span>
+                      </>
+                    ) : (
+                      <span>Copy</span>
+                    )}
+                  </button>
+                </div>
               </div>
-              <p className="whitespace-pre-wrap text-[15px] leading-relaxed text-[#111111]">
-                {activeTask.response}
-              </p>
+
+              <div className="p-6">
+                {responseView === "preview" ? (
+                  <MarkdownRenderer content={activeTask.response} />
+                ) : (
+                  <pre className="font-mono-data overflow-x-auto whitespace-pre-wrap rounded-md bg-[#f4f3ef] p-4 text-[12px] leading-relaxed text-[#2f3437]">
+                    {activeTask.response}
+                  </pre>
+                )}
+              </div>
             </div>
           )}
 
