@@ -1,0 +1,117 @@
+export type UserRole = "engineer" | "admin" | "reviewer";
+
+export type AppView = "workbench" | "models" | "audit";
+
+export type TaskMode = "request_review" | "plan" | "sandbox_auto";
+
+export interface Session {
+  username: string;
+  role: UserRole;
+  token: string;
+  apiBaseUrl: string;
+}
+
+export interface LoginResponse {
+  token: string;
+  role: UserRole;
+  username: string;
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  profile_id: string;
+  external_calls: number;
+}
+
+export interface NetworkStatus {
+  external_calls: number;
+  allowed_local_calls: number;
+  blocked_attempts: number;
+  zero_egress: boolean;
+}
+
+export interface ModelsStatus {
+  profile_id: string;
+  backend: string;
+  swap_policy: string;
+  max_concurrency: number;
+  prefix_caching: boolean;
+  swap_count: number;
+  loaded_roles: string[];
+  loaded_heavy_models: string[];
+}
+
+export interface TaskResponse {
+  task_id: string;
+  trace_id?: string;
+  status?: string;
+  state?: string;
+  role?: string;
+  model_id?: string;
+  pending_approval?: boolean;
+  [key: string]: unknown;
+}
+
+export interface TaskEvent {
+  type?: string;
+  event_type?: string;
+  event?: string;
+  timestamp?: string | number;
+  ts?: string | number;
+  payload?: unknown;
+  [key: string]: unknown;
+}
+
+export interface AuditEvent {
+  seq?: number;
+  timestamp?: string;
+  event_type?: string;
+  actor?: string;
+  role?: string;
+  action?: string;
+  decision?: string;
+  hash?: string;
+  prev_hash?: string;
+  details?: unknown;
+  [key: string]: unknown;
+}
+
+export interface AuditResponse {
+  valid: boolean;
+  count: number;
+  head_hash: string;
+  events: AuditEvent[];
+}
+
+export interface WorkerPayload {
+  worker: "ocr" | "rag" | "sandbox" | "deliverables";
+  action: string;
+  params: Record<string, unknown>;
+}
+
+export interface WorkerResponse {
+  ok?: boolean;
+  status?: string;
+  worker?: string;
+  action?: string;
+  result?: unknown;
+  artifact?: {
+    name?: string;
+    path?: string;
+    sha256?: string;
+    size_bytes?: number;
+  };
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface LocalModelSpec {
+  role: string;
+  modelId: string;
+  sizeLabel: string;
+  contextLimit: string;
+  capabilities: string[];
+  isHeavy: boolean;
+  purpose: string;
+}
