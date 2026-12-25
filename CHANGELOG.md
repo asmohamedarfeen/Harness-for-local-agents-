@@ -4,6 +4,16 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-25
+
+### Added
+- **Phase 2 — Stage 3 (`P2.3`): Durable Storage & Persistent Vector RAG:**
+  - Added pure-stdlib SQLite RAG store (`backend/rag/store.py`) persisting `documents` and `document_chunks` with optional local Ollama `nomic-embed-text` 768-dim embeddings (graceful BM25 fallback when Ollama is offline).
+  - Added `index_doc`, `list_docs`, and `delete_doc` actions to `backend/rag/service.py`, and upgraded `hybrid_search` to load stored chunks and auto-embed queries via `nomic-embed-text`.
+  - Added production PostgreSQL 16 + `pgvector` schema (`db/schema/pgvector_v1.sql`) with `vector(768)` HNSW cosine index.
+  - Upgraded `frontend/src/pages/KnowledgePage.tsx` from `localStorage` to persistent server-backed SQLite RAG with `Embedded · 768-dim` / `BM25` badges and Refresh.
+  - Added `data/` to `.gitignore`.
+
 ## [1.3.0] - 2026-12-25
 
 ### Added

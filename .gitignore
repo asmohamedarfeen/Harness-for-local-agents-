@@ -41,6 +41,7 @@ target/
 
 # Sovereign Runtime Artifacts, Audit Rollouts & Shadow Checkpoints
 artifacts/
+data/
 audit/rollouts/
 .shadow_git/
 

@@ -237,7 +237,15 @@ def reciprocal_rank_fusion(
 
 
 def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch stateless pure-stdlib RAG actions for the worker runner."""
+    """Dispatch RAG actions backed by optional durable SQLite + local Ollama embeddings."""
+    from backend.rag.store import (
+        delete_document,
+        fetch_local_embedding,
+        list_documents,
+        load_all_chunks,
+        upsert_document,
+    )
+
     if action == "chunk":
         chunks = chunk_document(
             text=str(args["text"]),
@@ -250,12 +258,48 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
             "count": len(chunks),
         }
 
+    if action == "index_doc":
+        raw_text = str(args["text"])
+        doc_id = str(args["document_id"])
+        filename = str(args.get("filename", doc_id))
+        chunks = chunk_document(
+            text=raw_text,
+            document_id=doc_id,
+            page_no=int(args.get("page_no", 1)),
+            max_chars=int(args.get("max_chars", 900)),
+        )
+        embed_flag = bool(args.get("embed", True))
+        meta = upsert_document(
+            doc_id,
+            filename,
+            raw_text,
+            chunks,
+            embed=embed_flag,
+            db_path=args.get("db_path"),
+        )
+        return {**meta, "chunks": chunks}
+
+    if action == "list_docs":
+        docs = list_documents(db_path=args.get("db_path"))
+        return {"documents": docs, "count": len(docs)}
+
+    if action == "delete_doc":
+        deleted = delete_document(str(args["document_id"]), db_path=args.get("db_path"))
+        return {"document_id": str(args["document_id"]), "deleted": deleted}
+
     if action == "hybrid_search":
         query = str(args.get("query", ""))
-        chunks = list(args.get("chunks", []))
+        supplied_chunks = args.get("chunks")
+        chunks = (
+            list(supplied_chunks)
+            if isinstance(supplied_chunks, list) and supplied_chunks
+            else load_all_chunks(db_path=args.get("db_path"))
+        )
         top_k = int(args.get("top_k", 8))
         rrf_k = int(args.get("rrf_k", 60))
         query_embedding = args.get("query_embedding")
+        if query_embedding is None and any(c.get("embedding") for c in chunks):
+            query_embedding = fetch_local_embedding(query)
 
         by_id = {str(c["chunk_id"]): c for c in chunks}
         lex_scores = bm25_scores(query, chunks)

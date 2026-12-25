@@ -1,32 +1,29 @@
 import {
+  useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type DragEvent,
   type FormEvent,
 } from "react";
 import { Badge } from "../components/Badge";
-import { CloseIcon, SearchIcon } from "../components/Icons";
+import { CloseIcon, RefreshIcon, SearchIcon } from "../components/Icons";
 import { runWorker } from "../services/api";
-import type { KnowledgeDoc, RagChunk, Session } from "../types/api";
+import type { RagChunk, Session } from "../types/api";
 
 interface KnowledgePageProps {
   session: Session;
   onAskWorkbench: (prompt: string) => void;
 }
 
-const STORAGE_KEY = "localcodex.knowledge.docs";
-
-function loadDocs(): KnowledgeDoc[] {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as KnowledgeDoc[];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+interface StoredDoc {
+  document_id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  chunk_count: number;
+  embedded: boolean;
+  created_at: number;
 }
 
 function formatBytes(bytes: number): string {
@@ -39,7 +36,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [docs, setDocs] = useState<KnowledgeDoc[]>(() => loadDocs());
+  const [docs, setDocs] = useState<StoredDoc[]>([]);
   const [dragging, setDragging] = useState(false);
   const [indexing, setIndexing] = useState(false);
   const [query, setQuery] = useState("");
@@ -47,18 +44,26 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   const [results, setResults] = useState<RagChunk[] | null>(null);
   const [error, setError] = useState("");
 
-  useEffect(() => {
+  const refreshDocs = useCallback(async () => {
+    if (isReviewer) return;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(docs));
-    } catch {
-      // ignore storage quota errors
+      const res = await runWorker(session.token, {
+        worker: "rag",
+        action: "list_docs",
+        args: {},
+      });
+      const payload = (res.result ?? {}) as { documents?: StoredDoc[] };
+      setDocs(Array.isArray(payload.documents) ? payload.documents : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load documents.");
     }
-  }, [docs]);
+  }, [session.token, isReviewer]);
 
-  const allChunks = useMemo(
-    () => docs.flatMap((d) => d.chunks),
-    [docs],
-  );
+  useEffect(() => {
+    void refreshDocs();
+  }, [refreshDocs]);
+
+  const totalChunks = docs.reduce((sum, d) => sum + d.chunk_count, 0);
 
   async function ingestFiles(files: FileList | File[]) {
     if (isReviewer || indexing) return;
@@ -68,39 +73,27 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     setError("");
     setIndexing(true);
     try {
-      const added: KnowledgeDoc[] = [];
       for (const file of list) {
         const text = await file.text();
         if (!text.trim()) continue;
-        const res = await runWorker(session.token, {
+        await runWorker(session.token, {
           worker: "rag",
-          action: "chunk",
+          action: "index_doc",
           args: {
             text: text.slice(0, 200_000),
             document_id: file.name,
+            filename: file.name,
             page_no: 1,
             max_chars: 900,
+            embed: true,
           },
         });
-        const payload = (res.result ?? {}) as { chunks?: RagChunk[] };
-        const chunks = Array.isArray(payload.chunks) ? payload.chunks : [];
-        added.push({
-          id: `${file.name}-${Date.now()}`,
-          name: file.name,
-          sizeBytes: file.size,
-          addedAt: new Date().toLocaleTimeString(),
-          chunks,
-        });
       }
-      if (added.length === 0) {
-        setError("No readable text found in the uploaded file(s).");
-      } else {
-        setDocs((prev) => [...added, ...prev]);
-        setResults(null);
-      }
+      setResults(null);
+      await refreshDocs();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Failed to chunk and index file.",
+        err instanceof Error ? err.message : "Failed to index document.",
       );
     } finally {
       setIndexing(false);
@@ -118,7 +111,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   async function handleSearch(e: FormEvent) {
     e.preventDefault();
     const q = query.trim();
-    if (!q || allChunks.length === 0 || isReviewer) return;
+    if (!q || docs.length === 0 || isReviewer) return;
 
     setError("");
     setSearching(true);
@@ -126,19 +119,10 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
       const res = await runWorker(session.token, {
         worker: "rag",
         action: "hybrid_search",
-        args: {
-          query: q,
-          chunks: allChunks,
-          top_k: 6,
-        },
+        args: { query: q, top_k: 6 },
       });
-      const payload = (res.result ?? {}) as { hits?: RagChunk[]; results?: RagChunk[] };
-      const list = Array.isArray(payload.hits)
-        ? payload.hits
-        : Array.isArray(payload.results)
-          ? payload.results
-          : [];
-      setResults(list);
+      const payload = (res.result ?? {}) as { hits?: RagChunk[] };
+      setResults(Array.isArray(payload.hits) ? payload.hits : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Hybrid search failed.");
     } finally {
@@ -146,9 +130,18 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     }
   }
 
-  function removeDoc(id: string) {
-    setDocs((prev) => prev.filter((d) => d.id !== id));
-    setResults(null);
+  async function removeDoc(docId: string) {
+    try {
+      await runWorker(session.token, {
+        worker: "rag",
+        action: "delete_doc",
+        args: { document_id: docId },
+      });
+      setResults(null);
+      await refreshDocs();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete document.");
+    }
   }
 
   function sendChunkToWorkbench(chunk: RagChunk) {
@@ -167,14 +160,24 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
 
   return (
     <div className="space-y-10">
-      <header className="animate-enter space-y-2">
-        <h1 className="font-editorial text-[34px] text-[#111111]">
-          Knowledge Base
-        </h1>
-        <p className="text-[14px] text-[#787774]">
-          Upload SOPs, manuals, logs, or inspection notes locally for RAG
-          chunking and hybrid search. Nothing leaves this device.
-        </p>
+      <header className="animate-enter flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-2">
+          <h1 className="font-editorial text-[34px] text-[#111111]">
+            Knowledge Base
+          </h1>
+          <p className="text-[14px] text-[#787774]">
+            Persistent local SQLite + Ollama 768-dim vector RAG (`nomic-embed-text`).
+            Nothing leaves this device.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshDocs()}
+          className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium"
+        >
+          <RefreshIcon className="h-3.5 w-3.5" />
+          Refresh
+        </button>
       </header>
 
       {isReviewer && (
@@ -221,8 +224,8 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         />
         <div className="text-[14px] font-medium text-[#111111]">
           {indexing
-            ? "Chunking and indexing locally..."
-            : "Drop documents here to index into local RAG"}
+            ? "Chunking, embedding & saving to SQLite..."
+            : "Drop documents here to persist in local RAG"}
         </div>
         <p className="text-[12px] text-[#787774]">
           Supports .txt, .md, .csv, .json, .log, .yaml, .py, .sql
@@ -241,10 +244,10 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
       <section className="animate-enter stagger-2 space-y-4">
         <div className="flex items-baseline justify-between">
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
-            Hybrid Search
+            Hybrid Vector + BM25 Search
           </h2>
           <span className="font-mono-data text-[11px] text-[#9b9a97]">
-            {docs.length} docs · {allChunks.length} chunks indexed
+            {docs.length} docs · {totalChunks} chunks in SQLite
           </span>
         </div>
 
@@ -256,9 +259,9 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            disabled={isReviewer || allChunks.length === 0}
+            disabled={isReviewer || docs.length === 0}
             placeholder={
-              allChunks.length === 0
+              docs.length === 0
                 ? "Upload at least one document above to search..."
                 : "Search SOPs, equipment tags, thresholds, or notes..."
             }
@@ -266,7 +269,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
           />
           <button
             type="submit"
-            disabled={isReviewer || searching || !query.trim() || allChunks.length === 0}
+            disabled={isReviewer || searching || !query.trim() || docs.length === 0}
             className="btn-press btn-primary shrink-0 px-3.5 py-1.5 text-[12px] font-medium"
           >
             {searching ? "Searching..." : "Search"}
@@ -318,46 +321,40 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         )}
       </section>
 
-      {/* Indexed Document Library */}
+      {/* Persisted Document Library */}
       {docs.length > 0 && (
         <section className="space-y-3">
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
-            Indexed Documents
+            Persisted Documents
           </h2>
           <div className="surface-card divide-y divide-[#eaeaea] overflow-hidden">
             {docs.map((doc) => (
               <div
-                key={doc.id}
+                key={doc.document_id}
                 className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
               >
                 <div className="min-w-0">
-                  <div className="truncate text-[13px] font-medium text-[#111111]">
-                    {doc.name}
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-[13px] font-medium text-[#111111]">
+                      {doc.filename}
+                    </span>
+                    <Badge tone={doc.embedded ? "green" : "neutral"}>
+                      {doc.embedded ? "Embedded · 768-dim" : "BM25"}
+                    </Badge>
                   </div>
-                  <div className="font-mono-data text-[11px] text-[#9b9a97]">
-                    {formatBytes(doc.sizeBytes)} · {doc.chunks.length} chunks ·{" "}
-                    {doc.addedAt}
+                  <div className="font-mono-data mt-0.5 text-[11px] text-[#9b9a97]">
+                    {formatBytes(doc.size_bytes)} · {doc.chunk_count} chunks · sha256{" "}
+                    {doc.sha256.slice(0, 12)}...
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  {doc.chunks[0] && (
-                    <button
-                      type="button"
-                      onClick={() => sendChunkToWorkbench(doc.chunks[0])}
-                      className="btn-press btn-secondary px-2.5 py-1 text-[11px] font-medium"
-                    >
-                      Send to Workbench
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => removeDoc(doc.id)}
-                    aria-label={`Remove ${doc.name}`}
-                    className="btn-press btn-ghost p-1.5 hover:bg-[#fdebeb] hover:text-[#9f2f2d]"
-                  >
-                    <CloseIcon className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void removeDoc(doc.document_id)}
+                  aria-label={`Remove ${doc.filename}`}
+                  className="btn-press btn-ghost p-1.5 hover:bg-[#fdebeb] hover:text-[#9f2f2d]"
+                >
+                  <CloseIcon className="h-3.5 w-3.5" />
+                </button>
               </div>
             ))}
           </div>
