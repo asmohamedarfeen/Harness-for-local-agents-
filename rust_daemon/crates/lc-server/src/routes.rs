@@ -1,0 +1,630 @@
+//! Minimal HTTP/1.1 parser, response builder, SSE formatter, and route dispatcher.
+
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lc_agent::{TaskState, TaskStateMachine};
+use lc_core::{escape_json, LcError, TraceContext};
+use lc_policy::Role;
+use lc_router::{classify_role, ModelRole, TaskHints};
+
+use crate::auth::{
+    extract_json_bool, extract_json_string, issue_jwt, role_from_str, role_to_str, verify_jwt,
+    JwtClaims,
+};
+use crate::AppState;
+
+/// Parsed HTTP/1.1 request.
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl HttpRequest {
+    /// Looks up a header value case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Extracts the Bearer token from the `Authorization` header, if present.
+    pub fn bearer_token(&self) -> Option<&str> {
+        let raw = self.header("authorization")?.trim();
+        let mut parts = raw.split_whitespace();
+        let scheme = parts.next()?;
+        let token = parts.next()?;
+        if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+            Some(token)
+        } else {
+            None
+        }
+    }
+}
+
+/// HTTP/1.1 response ready for serialization over TCP.
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: &'static str,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+impl HttpResponse {
+    /// Builds a JSON response.
+    pub fn json(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            reason: status_reason(status),
+            content_type: "application/json",
+            body: body.into(),
+        }
+    }
+
+    /// Builds a Server-Sent Events (`text/event-stream`) response.
+    pub fn sse(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: "text/event-stream",
+            body: body.into(),
+        }
+    }
+
+    /// Builds a JSON error response with a consistent `{"error":"..."}` envelope.
+    pub fn error_json(status: u16, message: &str) -> Self {
+        Self::json(status, format!("{{\"error\":\"{}\"}}", escape_json(message)))
+    }
+
+    /// Serializes this response into HTTP/1.1 wire bytes.
+    pub fn to_http_bytes(&self) -> Vec<u8> {
+        let header = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            self.status,
+            self.reason,
+            self.content_type,
+            self.body.len()
+        );
+        let mut bytes = Vec::with_capacity(header.len() + self.body.len());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(self.body.as_bytes());
+        bytes
+    }
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+/// Reads and parses a single HTTP/1.1 request from `stream`.
+///
+/// Returns `Ok(None)` when the peer closes cleanly before sending any bytes.
+pub fn parse_http_request(stream: &mut impl Read) -> Result<Option<HttpRequest>, LcError> {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let header_end: usize;
+
+    loop {
+        if let Some(pos) = find_header_end(&raw) {
+            header_end = pos;
+            break;
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| LcError::Io(format!("failed reading request: {e}")))?;
+        if n == 0 {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            return Err(LcError::InvalidInput("truncated HTTP request headers".into()));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > 64 * 1024 {
+            return Err(LcError::InvalidInput("HTTP headers exceed 64 KiB limit".into()));
+        }
+    }
+
+    let header_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| LcError::InvalidInput("invalid UTF-8 in HTTP headers".into()))?;
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| LcError::InvalidInput("missing HTTP request line".into()))?;
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts
+        .next()
+        .ok_or_else(|| LcError::InvalidInput("missing HTTP method".into()))?
+        .to_string();
+    let full_target = req_parts
+        .next()
+        .ok_or_else(|| LcError::InvalidInput("missing HTTP target".into()))?;
+    let path = full_target
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(full_target)
+        .to_string();
+
+    let mut headers = Vec::new();
+    let mut content_length: usize = 0;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let trimmed_name = name.trim().to_string();
+            let trimmed_value = value.trim().to_string();
+            if trimmed_name.eq_ignore_ascii_case("content-length") {
+                content_length = trimmed_value
+                    .parse::<usize>()
+                    .map_err(|_| LcError::InvalidInput("invalid Content-Length header".into()))?;
+                if content_length > 1024 * 1024 {
+                    return Err(LcError::InvalidInput("HTTP body exceeds 1 MiB limit".into()));
+                }
+            }
+            headers.push((trimmed_name, trimmed_value));
+        }
+    }
+
+    let body_start = header_end + 4;
+    let mut body_bytes = raw[body_start..].to_vec();
+    while body_bytes.len() < content_length {
+        let remaining = content_length - body_bytes.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..to_read])
+            .map_err(|e| LcError::Io(format!("failed reading request body: {e}")))?;
+        if n == 0 {
+            return Err(LcError::InvalidInput("truncated HTTP request body".into()));
+        }
+        body_bytes.extend_from_slice(&chunk[..n]);
+    }
+    body_bytes.truncate(content_length);
+
+    let body = String::from_utf8(body_bytes)
+        .map_err(|_| LcError::InvalidInput("invalid UTF-8 in HTTP request body".into()))?;
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// In-memory task record tracked by [`AppState`].
+#[derive(Debug, Clone)]
+pub struct TaskRecord {
+    pub id: String,
+    pub trace_id: String,
+    pub prompt: String,
+    pub role: ModelRole,
+    pub model_id: String,
+    pub state_machine: TaskStateMachine,
+    pub events: Vec<String>,
+    pub pending_approval: bool,
+}
+
+/// Dispatches an incoming [`HttpRequest`] against the shared daemon [`AppState`].
+pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpResponse {
+    let mut guard = match state.lock() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+    };
+
+    let now_s = current_unix_s();
+    let now_ms = current_unix_ms();
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/health") => {
+            let body = format!(
+                "{{\"status\":\"ok\",\"version\":\"0.3.0\",\"profile_id\":\"{}\",\"external_calls\":{}}}",
+                escape_json(&guard.router.profile().profile_id),
+                guard.egress.external_calls()
+            );
+            HttpResponse::json(200, body)
+        }
+        ("POST", "/api/auth/login") => handle_login(&guard, req, now_s),
+        ("GET", "/api/models") => HttpResponse::json(200, guard.router.status_json()),
+        ("POST", "/api/tasks") => handle_create_task(&mut guard, req, now_s, now_ms),
+        ("GET", "/api/audit/events") => handle_get_audit_events(&guard, req, now_s),
+        ("GET", "/api/network/status") => {
+            let ext = guard.egress.external_calls();
+            let allowed = guard.egress.allowed_local_calls();
+            let blocked = guard.egress.blocked_attempts();
+            let zero_egress = ext == 0;
+            let body = format!(
+                "{{\"external_calls\":{ext},\"allowed_local_calls\":{allowed},\"blocked_attempts\":{blocked},\"zero_egress\":{zero_egress}}}"
+            );
+            HttpResponse::json(200, body)
+        }
+        ("POST", path) if path.starts_with("/api/tasks/") && path.ends_with("/approve") => {
+            let task_id = &path["/api/tasks/".len()..path.len() - "/approve".len()];
+            handle_approve_task(&mut guard, req, task_id, now_s, now_ms)
+        }
+        ("GET", path) if path.starts_with("/api/tasks/") && path.ends_with("/events") => {
+            let task_id = &path["/api/tasks/".len()..path.len() - "/events".len()];
+            handle_get_task_events(&guard, req, task_id, now_s)
+        }
+        _ => HttpResponse::error_json(404, "route not found"),
+    }
+}
+
+fn require_auth(state: &AppState, req: &HttpRequest, now_s: u64) -> Result<JwtClaims, HttpResponse> {
+    if state.jwt_secret.is_empty() {
+        return Err(HttpResponse::error_json(500, "JWT secret is not configured"));
+    }
+    let token = req
+        .bearer_token()
+        .ok_or_else(|| HttpResponse::error_json(401, "missing bearer token"))?;
+    verify_jwt(token, &state.jwt_secret, now_s)
+        .map_err(|_| HttpResponse::error_json(401, "invalid or expired bearer token"))
+}
+
+fn handle_login(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    if state.jwt_secret.is_empty() {
+        return HttpResponse::error_json(500, "JWT secret is not configured");
+    }
+
+    let username = match extract_json_string(&req.body, "username") {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => return HttpResponse::error_json(400, "missing or empty 'username'"),
+    };
+
+    let role_str = match extract_json_string(&req.body, "role") {
+        Some(r) => r,
+        None => return HttpResponse::error_json(400, "missing 'role'"),
+    };
+    let role = match role_from_str(&role_str) {
+        Some(r) => r,
+        None => {
+            return HttpResponse::error_json(
+                400,
+                "invalid 'role'; expected admin, engineer, or reviewer",
+            )
+        }
+    };
+
+    let claims = JwtClaims {
+        sub: username.clone(),
+        role,
+        exp_unix_s: now_s + 3600,
+    };
+
+    let token = match issue_jwt(&claims, &state.jwt_secret) {
+        Ok(t) => t,
+        Err(e) => return HttpResponse::error_json(500, &e.to_string()),
+    };
+
+    let body = format!(
+        "{{\"token\":\"{}\",\"role\":\"{}\",\"username\":\"{}\"}}",
+        escape_json(&token),
+        role_to_str(role),
+        escape_json(&username)
+    );
+    HttpResponse::json(200, body)
+}
+
+fn handle_create_task(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot create tasks");
+    }
+
+    let prompt = match extract_json_string(&req.body, "prompt") {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return HttpResponse::error_json(400, "missing or empty 'prompt'"),
+    };
+    let has_image_or_pdf = extract_json_bool(&req.body, "has_image_or_pdf").unwrap_or(false);
+    let mode = extract_json_string(&req.body, "mode").unwrap_or_else(|| "request_review".into());
+
+    let hints = TaskHints {
+        prompt: prompt.clone(),
+        has_image_or_pdf,
+        is_compaction_or_summary: false,
+        is_indexing: false,
+    };
+    let role = classify_role(&hints);
+    let plan = match state.router.select(role) {
+        Ok(p) => p,
+        Err(e) => return HttpResponse::error_json(500, &e.to_string()),
+    };
+
+    let seq = state.next_task_seq;
+    state.next_task_seq += 1;
+    let task_id = format!("task-{seq}");
+    let trace_id = format!("tr-{seq}");
+    let ctx = TraceContext::new(&trace_id, &task_id);
+
+    let mut sm = TaskStateMachine::new();
+    if let Err(e) = sm.transition(TaskState::Planning) {
+        return HttpResponse::error_json(500, &e.to_string());
+    }
+
+    let pending_approval = mode != "sandbox_auto";
+    let vram_gb = state
+        .router
+        .profile()
+        .model_for(role)
+        .and_then(|spec| spec.vram_gb)
+        .unwrap_or(0.0);
+
+    let timestamp = format_iso8601_utc(now_s);
+    let model_event = format_stream_event(
+        &trace_id,
+        &task_id,
+        &timestamp,
+        "model_selected",
+        &format!(
+            "{{\"role\":\"{}\",\"model\":\"{}\",\"vram_gb\":{vram_gb}}}",
+            escape_json(role.as_str()),
+            escape_json(&plan.model_id)
+        ),
+    );
+    let egress_event = format_egress_event(state, &trace_id, &task_id, &timestamp);
+
+    let audit_payload = format!(
+        "{{\"actor\":\"{}\",\"role\":\"{}\",\"model_role\":\"{}\",\"model_id\":\"{}\",\"swap_count\":{}}}",
+        escape_json(&claims.sub),
+        role_to_str(claims.role),
+        escape_json(role.as_str()),
+        escape_json(&plan.model_id),
+        plan.swap_count
+    );
+    state.audit.append(&ctx, now_ms, "task_created", audit_payload);
+
+    let current_state = sm.state().as_str().to_string();
+    state.tasks.push(TaskRecord {
+        id: task_id.clone(),
+        trace_id: trace_id.clone(),
+        prompt,
+        role,
+        model_id: plan.model_id.clone(),
+        state_machine: sm,
+        events: vec![model_event, egress_event],
+        pending_approval,
+    });
+
+    let body = format!(
+        "{{\"task_id\":\"{}\",\"trace_id\":\"{}\",\"role\":\"{}\",\"model_id\":\"{}\",\"swap_count\":{},\"state\":\"{}\"}}",
+        escape_json(&task_id),
+        escape_json(&trace_id),
+        escape_json(role.as_str()),
+        escape_json(&plan.model_id),
+        plan.swap_count,
+        escape_json(&current_state)
+    );
+    HttpResponse::json(201, body)
+}
+
+fn handle_approve_task(
+    state: &mut AppState,
+    req: &HttpRequest,
+    task_id: &str,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    if !matches!(claims.role, Role::Admin | Role::Engineer) {
+        return HttpResponse::error_json(403, "insufficient role to approve tasks");
+    }
+
+    let approved = match extract_json_bool(&req.body, "approved") {
+        Some(v) => v,
+        None => return HttpResponse::error_json(400, "missing boolean field 'approved'"),
+    };
+
+    let ext = state.egress.external_calls();
+    let allowed = state.egress.allowed_local_calls();
+    let blocked = state.egress.blocked_attempts();
+
+    let task = match state.tasks.iter_mut().find(|t| t.id == task_id) {
+        Some(t) => t,
+        None => return HttpResponse::error_json(404, "task not found"),
+    };
+
+    let transition_res = if approved {
+        match task.state_machine.state() {
+            TaskState::Planning => task
+                .state_machine
+                .transition(TaskState::AwaitingPlanApproval)
+                .and_then(|()| task.state_machine.transition(TaskState::Executing)),
+            TaskState::AwaitingPlanApproval | TaskState::AwaitingPermission => {
+                task.state_machine.transition(TaskState::Executing)
+            }
+            other => Err(LcError::InvalidInput(format!(
+                "cannot approve task in state {}",
+                other.as_str()
+            ))),
+        }
+    } else {
+        task.state_machine.transition(TaskState::Cancelled)
+    };
+
+    if let Err(e) = transition_res {
+        return HttpResponse::error_json(409, &e.to_string());
+    }
+
+    task.pending_approval = false;
+    let new_state = task.state_machine.state().as_str().to_string();
+    let trace_id = task.trace_id.clone();
+    let task_id_owned = task.id.clone();
+    let timestamp = format_iso8601_utc(now_s);
+    let egress_event = format_stream_event(
+        &trace_id,
+        &task_id_owned,
+        &timestamp,
+        "egress_snapshot",
+        &format!(
+            "{{\"external_calls\":{ext},\"allowed_local_calls\":{allowed},\"blocked_attempts\":{blocked}}}"
+        ),
+    );
+    task.events.push(egress_event);
+
+    let ctx = TraceContext::new(&trace_id, &task_id_owned);
+    let payload = format!(
+        "{{\"actor\":\"{}\",\"role\":\"{}\",\"approved\":{approved},\"state\":\"{}\"}}",
+        escape_json(&claims.sub),
+        role_to_str(claims.role),
+        escape_json(&new_state)
+    );
+    state.audit.append(&ctx, now_ms, "task_approval", payload);
+
+    let body = format!(
+        "{{\"task_id\":\"{}\",\"approved\":{approved},\"state\":\"{}\"}}",
+        escape_json(&task_id_owned),
+        escape_json(&new_state)
+    );
+    HttpResponse::json(200, body)
+}
+
+fn handle_get_task_events(
+    state: &AppState,
+    req: &HttpRequest,
+    task_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+
+    let task = match state.tasks.iter().find(|t| t.id == task_id) {
+        Some(t) => t,
+        None => return HttpResponse::error_json(404, "task not found"),
+    };
+
+    let mut sse_body = String::new();
+    for event_json in &task.events {
+        sse_body.push_str("data: ");
+        sse_body.push_str(event_json);
+        sse_body.push_str("\n\n");
+    }
+    HttpResponse::sse(sse_body)
+}
+
+fn handle_get_audit_events(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    if !matches!(claims.role, Role::Admin | Role::Reviewer) {
+        return HttpResponse::error_json(403, "audit access requires admin or reviewer role");
+    }
+
+    let valid = state.audit.verify_all().is_ok();
+    let events_json = state
+        .audit
+        .records()
+        .iter()
+        .map(|rec| rec.to_json_line())
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(
+        "{{\"valid\":{valid},\"count\":{},\"head_hash\":\"{}\",\"events\":[{events_json}]}}",
+        state.audit.records().len(),
+        escape_json(state.audit.head_hash())
+    );
+    let status = if valid { 200 } else { 500 };
+    HttpResponse::json(status, body)
+}
+
+fn format_stream_event(
+    trace_id: &str,
+    task_id: &str,
+    timestamp: &str,
+    event: &str,
+    payload_json: &str,
+) -> String {
+    format!(
+        "{{\"trace_id\":\"{}\",\"task_id\":\"{}\",\"timestamp\":\"{}\",\"event\":\"{}\",\"payload\":{payload_json}}}",
+        escape_json(trace_id),
+        escape_json(task_id),
+        escape_json(timestamp),
+        escape_json(event)
+    )
+}
+
+fn format_egress_event(state: &AppState, trace_id: &str, task_id: &str, timestamp: &str) -> String {
+    format_stream_event(
+        trace_id,
+        task_id,
+        timestamp,
+        "egress_snapshot",
+        &format!(
+            "{{\"external_calls\":{},\"allowed_local_calls\":{},\"blocked_attempts\":{}}}",
+            state.egress.external_calls(),
+            state.egress.allowed_local_calls(),
+            state.egress.blocked_attempts()
+        ),
+    )
+}
+
+fn current_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Formats a Unix epoch timestamp (seconds) as RFC 3339 / ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_iso8601_utc(unix_s: u64) -> String {
+    let days = (unix_s / 86_400) as i64;
+    let secs_of_day = unix_s % 86_400;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
