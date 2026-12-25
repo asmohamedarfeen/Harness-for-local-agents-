@@ -325,6 +325,9 @@ export function SandboxPage({ session }: SandboxPageProps) {
               violations?: string[];
               command?: string[];
             };
+            const isPolicyBlock =
+              typeof payload.stderr === "string" &&
+              payload.stderr.includes("Script rejected by safety policy");
             const isOk =
               payload.ok === true ||
               payload.safe === true ||
@@ -332,16 +335,18 @@ export function SandboxPage({ session }: SandboxPageProps) {
             return (
               <div className="surface-card space-y-3 p-5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone={isOk ? "green" : "red"}>
+                  <Badge tone={isOk ? "green" : isPolicyBlock ? "yellow" : "red"}>
                     {Array.isArray(payload.command)
                       ? "Docker Isolation Command"
                       : payload.safe !== undefined
                         ? payload.safe
                           ? "Safe"
-                          : "Unsafe"
+                          : "Blocked by Policy"
                         : payload.ok
                           ? "Executed"
-                          : "Failed"}
+                          : isPolicyBlock
+                            ? "Blocked by Policy"
+                            : "Failed"}
                   </Badge>
                   {typeof payload.exit_code === "number" && (
                     <Badge tone="neutral">exit {payload.exit_code}</Badge>
@@ -372,10 +377,20 @@ export function SandboxPage({ session }: SandboxPageProps) {
 
                 {typeof payload.stderr === "string" && payload.stderr.length > 0 && (
                   <div className="space-y-1">
-                    <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#9f2f2d]">
-                      Stderr
+                    <div
+                      className={`text-[11px] font-medium uppercase tracking-[0.06em] ${
+                        isPolicyBlock ? "text-[#956400]" : "text-[#9f2f2d]"
+                      }`}
+                    >
+                      {isPolicyBlock ? "Safety Guard (Expected Protection)" : "Stderr"}
                     </div>
-                    <pre className="font-mono-data overflow-x-auto rounded-md bg-[#fdebeb] p-4 text-[12px] leading-relaxed text-[#9f2f2d]">
+                    <pre
+                      className={`font-mono-data overflow-x-auto rounded-md p-4 text-[12px] leading-relaxed ${
+                        isPolicyBlock
+                          ? "border border-[#efe2ba] bg-[#fbf3db] text-[#956400]"
+                          : "bg-[#fdebeb] text-[#9f2f2d]"
+                      }`}
+                    >
                       {payload.stderr}
                     </pre>
                   </div>
