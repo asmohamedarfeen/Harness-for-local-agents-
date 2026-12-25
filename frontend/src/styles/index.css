@@ -190,6 +190,20 @@
   animation-delay: 190ms;
 }
 
+@keyframes softPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.animate-soft-pulse {
+  animation: softPulse 1.4s ease-in-out infinite;
+}
+
 /* Clean custom scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -208,6 +222,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .animate-enter,
+  .animate-soft-pulse,
   .stagger-1,
   .stagger-2,
   .stagger-3,

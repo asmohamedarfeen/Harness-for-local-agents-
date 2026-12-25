@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Badge, type BadgeTone } from "../components/Badge";
 import { ArrowUpIcon, CheckIcon, CloseIcon, RefreshIcon } from "../components/Icons";
 import {
@@ -64,8 +64,51 @@ const WORKER_PRESETS: Array<{
   },
 ];
 
+interface RunStep {
+  id: string;
+  label: string;
+  detail: string;
+  afterSec: number;
+}
+
+function getRunSteps(promptText: string, hasAttachment: boolean): RunStep[] {
+  const lower = promptText.toLowerCase();
+  const isCoding =
+    /\b(website|html|css|code|script|app|build|create|component|api|function|react|python|rust)\b/.test(
+      lower,
+    );
+  return [
+    {
+      id: "route",
+      label: "Routing task",
+      detail: "Selecting local model & verifying zero-egress policy",
+      afterSec: 0,
+    },
+    {
+      id: "load",
+      label: hasAttachment ? "Preparing model & vision" : "Loading local model",
+      detail: "Connecting to Ollama on 127.0.0.1:11434",
+      afterSec: 0.8,
+    },
+    {
+      id: "think",
+      label: "Thinking",
+      detail: "Analyzing prompt context and planning response",
+      afterSec: 2.5,
+    },
+    {
+      id: "generate",
+      label: isCoding ? "Coding & writing output" : "Generating response",
+      detail: isCoding
+        ? "Writing code and saving any HTML artifacts to artifacts/"
+        : "Producing local model reply",
+      afterSec: 6.0,
+    },
+  ];
+}
 function eventTone(eventType: string): BadgeTone {
   if (eventType === "egress_snapshot" || eventType === "assistant_response") return "green";
+  if (eventType === "file_written") return "green";
   if (eventType === "model_selected") return "blue";
   if (eventType.includes("error") || eventType.includes("denied")) return "red";
   if (eventType.includes("pending") || eventType.includes("approval")) return "yellow";
@@ -85,7 +128,29 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
   const [mode, setMode] = useState<TaskMode>("request_review");
   const [hasAttachment, setHasAttachment] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [lastDurationSec, setLastDurationSec] = useState<number | null>(null);
+  const [activePromptSnapshot, setActivePromptSnapshot] = useState("");
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!busy) return;
+    const startedAt = Date.now();
+    setElapsedSec(0);
+    const id = window.setInterval(() => {
+      setElapsedSec((Date.now() - startedAt) / 1000);
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [busy]);
+
+  const runSteps = getRunSteps(activePromptSnapshot || prompt, hasAttachment);
+  const activeStepIndex = busy
+    ? runSteps.reduce(
+        (acc, step, idx) => (elapsedSec >= step.afterSec ? idx : acc),
+        0,
+      )
+    : -1;
+  const activeStep = activeStepIndex >= 0 ? runSteps[activeStepIndex] : null;
 
   const [activeTask, setActiveTask] = useState<TaskResponse | null>(null);
   const [events, setEvents] = useState<TaskEvent[]>([]);
@@ -97,7 +162,10 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
     if (!cleanPrompt || isReviewer || busy) return;
 
     setError("");
+    setActivePromptSnapshot(cleanPrompt);
+    setLastDurationSec(null);
     setBusy(true);
+    const t0 = performance.now();
     try {
       const task = await createTask(session.token, {
         prompt: cleanPrompt,
@@ -108,6 +176,7 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
       setPrompt("");
       const evts = await getTaskEvents(session.token, task.task_id);
       setEvents(evts);
+      setLastDurationSec((performance.now() - t0) / 1000);
       onRefreshNetwork();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create task.");
@@ -278,8 +347,80 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
         </div>
       </form>
 
+      {/* Live Model Working Indicator */}
+      {busy && activeStep && (
+        <section
+          aria-live="polite"
+          className="surface-card animate-enter space-y-4 p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="animate-soft-pulse h-2 w-2 rounded-full bg-[#1f6c9f]" />
+              <span className="text-[13px] font-medium text-[#111111]">
+                Model is working — {activeStep.label}...
+              </span>
+              <Badge tone="blue">In progress</Badge>
+            </div>
+            <span className="font-mono-data text-[12px] text-[#787774]">
+              {elapsedSec.toFixed(1)}s elapsed
+            </span>
+          </div>
+
+          <div className="h-1 w-full overflow-hidden rounded-full bg-[#f4f3ef]">
+            <div
+              className="h-full origin-left bg-[#111111] transition-transform duration-300"
+              style={{
+                transform: `scaleX(${Math.min(
+                  0.96,
+                  (activeStepIndex + 1) / runSteps.length,
+                )})`,
+                transitionTimingFunction: "cubic-bezier(0.23, 1, 0.32, 1)",
+              }}
+            />
+          </div>
+
+          <ol className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {runSteps.map((step, idx) => {
+              const done = idx < activeStepIndex;
+              const current = idx === activeStepIndex;
+              return (
+                <li
+                  key={step.id}
+                  className={`rounded-md border px-3 py-2.5 ${
+                    current
+                      ? "border-[#cbe6f9] bg-[#e1f3fe]/45"
+                      : done
+                        ? "border-[#dce7da] bg-[#edf3ec]/50"
+                        : "border-[#eaeaea] bg-[#fbfbfa]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span
+                      className={`text-[12px] font-medium ${
+                        current || done ? "text-[#111111]" : "text-[#9b9a97]"
+                      }`}
+                    >
+                      {step.label}
+                    </span>
+                    {done && (
+                      <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[#346538]" />
+                    )}
+                    {current && (
+                      <span className="animate-soft-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[#1f6c9f]" />
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] leading-snug text-[#787774]">
+                    {step.detail}
+                  </p>
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      )}
+
       {/* Active Task & Approval Gate */}
-      {activeTask && (
+      {activeTask && !busy && (
         <section className="animate-enter space-y-4">
           <div className="surface-card flex flex-wrap items-center justify-between gap-4 p-5">
             <div className="space-y-1">
@@ -292,6 +433,9 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
                 </Badge>
                 {activeTask.model_id && (
                   <Badge tone="neutral">{String(activeTask.model_id)}</Badge>
+                )}
+                {lastDurationSec !== null && (
+                  <Badge tone="green">Done in {lastDurationSec.toFixed(1)}s</Badge>
                 )}
               </div>
               <p className="text-[12px] text-[#787774]">
