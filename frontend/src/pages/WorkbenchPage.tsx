@@ -16,24 +16,20 @@ import {
   RefreshIcon,
 } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
-import {
-  approveTask,
-  createTask,
-  getTaskEvents,
-  runWorker,
-} from "../services/api";
 import type {
+  AppView,
   Session,
   TaskEvent,
   TaskMode,
   TaskResponse,
-  WorkerPayload,
-  WorkerResponse,
 } from "../types/api";
 
 interface WorkbenchPageProps {
   session: Session;
   onRefreshNetwork: () => void;
+  onNavigate?: (view: AppView) => void;
+  prefillPrompt?: string | null;
+  onConsumePrefill?: () => void;
 }
 
 const MODES: Array<{ value: TaskMode; label: string }> = [
@@ -42,40 +38,37 @@ const MODES: Array<{ value: TaskMode; label: string }> = [
   { value: "sandbox_auto", label: "Sandbox Auto" },
 ];
 
-const WORKER_PRESETS: Array<{
-  id: WorkerPayload["worker"];
+import { approveTask, createTask, getTaskEvents } from "../services/api";
+
+const WORKSPACE_SHORTCUTS: Array<{
+  view: AppView;
   title: string;
   subtitle: string;
-  action: string;
-  params: Record<string, unknown>;
+  tag: string;
 }> = [
   {
-    id: "ocr",
-    title: "Document OCR",
-    subtitle: "glm-ocr:q8_0 · Tables & P&IDs",
-    action: "validate_upload",
-    params: { filename: "inspection.pdf", size_bytes: 2048 },
+    view: "knowledge",
+    title: "Knowledge Base",
+    subtitle: "Upload SOPs & search local RAG",
+    tag: "RAG",
   },
   {
-    id: "rag",
-    title: "Local RAG",
-    subtitle: "nomic-embed-text · 768-dim",
-    action: "hybrid_search",
-    params: { query: "valve pressure spec", top_k: 5 },
-  },
-  {
-    id: "sandbox",
+    view: "sandbox",
     title: "Code Sandbox",
-    subtitle: "Isolated · --network none",
-    action: "scan_ast",
-    params: { code: "x = 42 * 2\nprint(x)" },
+    subtitle: "Run isolated Python (--network none)",
+    tag: "PYTHON",
   },
   {
-    id: "deliverables",
+    view: "sandbox",
     title: "Deliverables",
-    subtitle: "Sealed .docx / .xlsx export",
-    action: "check_qa",
-    params: { values: [120, 240, 360] },
+    subtitle: "Generate sealed .docx notes",
+    tag: "DOCX",
+  },
+  {
+    view: "models",
+    title: "Models & Hardware",
+    subtitle: "qwen3.5 · glm-ocr · gemma4",
+    tag: "OLLAMA",
   },
 ];
 
@@ -185,7 +178,13 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps) {
+export function WorkbenchPage({
+  session,
+  onRefreshNetwork,
+  onNavigate,
+  prefillPrompt,
+  onConsumePrefill,
+}: WorkbenchPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -226,8 +225,13 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
   const [events, setEvents] = useState<TaskEvent[]>([]);
   const [responseView, setResponseView] = useState<"preview" | "raw">("preview");
   const [copiedReply, setCopiedReply] = useState(false);
-  const [workerBusy, setWorkerBusy] = useState<string | null>(null);
-  const [workerResult, setWorkerResult] = useState<WorkerResponse | null>(null);
+
+  useEffect(() => {
+    if (prefillPrompt) {
+      setPrompt(prefillPrompt);
+      onConsumePrefill?.();
+    }
+  }, [prefillPrompt, onConsumePrefill]);
 
   async function addImageFiles(files: FileList | File[]) {
     const list = Array.from(files).filter(isSupportedImageFile);
@@ -358,25 +362,6 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
       onRefreshNetwork();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to refresh events.");
-    }
-  }
-
-  async function handleRunWorker(preset: (typeof WORKER_PRESETS)[number]) {
-    if (isReviewer || workerBusy) return;
-    setError("");
-    setWorkerBusy(preset.id);
-    try {
-      const res = await runWorker(session.token, {
-        worker: preset.id,
-        action: preset.action,
-        params: preset.params,
-      });
-      setWorkerResult(res);
-      onRefreshNetwork();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Worker call failed.");
-    } finally {
-      setWorkerBusy(null);
     }
   }
 
@@ -786,65 +771,39 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
         </section>
       )}
 
-      {/* Specialist Workers — Flat Bento Grid */}
+      {/* Workspace Tools — Direct Navigation */}
       <section className="animate-enter stagger-2 space-y-4">
         <div className="flex items-baseline justify-between">
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.06em] text-[#787774]">
-            Specialist Workers
+            Workspace Spaces
           </h2>
           <span className="text-[12px] text-[#9b9a97]">
-            Direct local RPC bridges
+            Full local suite
           </span>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {WORKER_PRESETS.map((preset) => {
-            const running = workerBusy === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                disabled={isReviewer || Boolean(workerBusy)}
-                onClick={() => void handleRunWorker(preset)}
-                className="surface-card surface-card-interactive btn-press flex flex-col items-start justify-between p-4 text-left disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                <div className="space-y-1">
-                  <div className="text-[13px] font-medium text-[#111111]">
-                    {preset.title}
-                  </div>
-                  <div className="text-[11px] text-[#787774]">
-                    {preset.subtitle}
-                  </div>
+          {WORKSPACE_SHORTCUTS.map((card) => (
+            <button
+              key={card.title}
+              type="button"
+              onClick={() => onNavigate?.(card.view)}
+              className="surface-card surface-card-interactive btn-press flex flex-col items-start justify-between p-4 text-left"
+            >
+              <div className="space-y-1">
+                <div className="text-[13px] font-medium text-[#111111]">
+                  {card.title}
                 </div>
-                <div className="mt-4">
-                  <Badge tone={running ? "blue" : "neutral"}>
-                    {running ? "Running" : preset.action}
-                  </Badge>
+                <div className="text-[11px] text-[#787774]">
+                  {card.subtitle}
                 </div>
-              </button>
-            );
-          })}
+              </div>
+              <div className="mt-4">
+                <Badge tone="neutral">{card.tag}</Badge>
+              </div>
+            </button>
+          ))}
         </div>
-
-        {workerResult && (
-          <div className="surface-card p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <Badge tone="green">
-                Worker Result · {workerResult.worker || "rpc"}
-              </Badge>
-              <button
-                type="button"
-                onClick={() => setWorkerResult(null)}
-                className="btn-press btn-ghost px-2 py-0.5 text-[11px]"
-              >
-                Dismiss
-              </button>
-            </div>
-            <pre className="font-mono-data overflow-x-auto rounded-md bg-[#f4f3ef] p-3 text-[11px] leading-relaxed text-[#2f3437]">
-              {JSON.stringify(workerResult, null, 2)}
-            </pre>
-          </div>
-        )}
       </section>
     </div>
   );

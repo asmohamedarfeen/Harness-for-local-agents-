@@ -168,38 +168,77 @@ export function AuditPage({ session }: AuditPageProps) {
                   </td>
                 </tr>
               ) : (
-                filteredEvents.map((evt, idx) => (
-                  <tr
-                    key={`${evt.hash || idx}-${idx}`}
-                    className="hover:bg-[#fbfbfa]"
-                  >
-                    <td className="px-4 py-3 font-medium text-[#111111]">
-                      {String(evt.event_type || evt.action || "event")}
-                    </td>
-                    <td className="font-mono-data px-4 py-3 text-[12px] text-[#2f3437]">
-                      {String(evt.actor || "—")}
-                    </td>
-                    <td className="px-4 py-3">
-                      <Badge tone="neutral">{String(evt.role || "system")}</Badge>
-                    </td>
-                    <td className="px-4 py-3">
-                      <Badge
-                        tone={
-                          evt.decision === "allow" || evt.decision === "approved"
-                            ? "green"
-                            : evt.decision === "deny"
-                              ? "red"
-                              : "neutral"
-                        }
+                filteredEvents.map((evt, idx) => {
+                  let parsedPayload: Record<string, unknown> = {};
+                  if (typeof evt.payload === "string") {
+                    try {
+                      parsedPayload = JSON.parse(evt.payload) as Record<string, unknown>;
+                    } catch {
+                      parsedPayload = {};
+                    }
+                  } else if (evt.payload && typeof evt.payload === "object") {
+                    parsedPayload = evt.payload as Record<string, unknown>;
+                  }
+                  const actor = String(evt.actor || parsedPayload.actor || "—");
+                  const role = String(evt.role || parsedPayload.role || "system");
+                  const decision = String(
+                    evt.decision ||
+                      parsedPayload.status ||
+                      parsedPayload.policy_rule ||
+                      "logged",
+                  );
+                  const detailTag = parsedPayload.worker
+                    ? `${String(parsedPayload.worker)}:${String(parsedPayload.action || "")}`
+                    : parsedPayload.model_id
+                      ? String(parsedPayload.model_id)
+                      : "";
+                  const eventHash = String(evt.event_hash || evt.hash || "");
+
+                  return (
+                    <tr
+                      key={`${eventHash || idx}-${idx}`}
+                      className="hover:bg-[#fbfbfa]"
+                    >
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-[#111111]">
+                          {String(evt.event_type || evt.action || "event")}
+                        </div>
+                        {detailTag && (
+                          <div className="font-mono-data text-[11px] text-[#9b9a97]">
+                            {detailTag}
+                          </div>
+                        )}
+                      </td>
+                      <td className="font-mono-data px-4 py-3 text-[12px] text-[#2f3437]">
+                        {actor}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge tone="neutral">{role}</Badge>
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge
+                          tone={
+                            decision === "ok" ||
+                            decision === "allow" ||
+                            decision === "approved"
+                              ? "green"
+                              : decision === "error" || decision === "deny"
+                                ? "red"
+                                : "neutral"
+                          }
+                        >
+                          {decision}
+                        </Badge>
+                      </td>
+                      <td
+                        className="font-mono-data px-4 py-3 text-[11px] text-[#787774]"
+                        title={eventHash}
                       >
-                        {String(evt.decision || "logged")}
-                      </Badge>
-                    </td>
-                    <td className="font-mono-data px-4 py-3 text-[11px] text-[#787774]">
-                      {evt.hash ? `${String(evt.hash).slice(0, 14)}...` : "—"}
-                    </td>
-                  </tr>
-                ))
+                        {eventHash ? `${eventHash.slice(0, 14)}...` : "—"}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppView } from "../types/api";
 import {
   AuditIcon,
+  KnowledgeIcon,
   LogoutIcon,
   ModelsIcon,
   RefreshIcon,
+  SandboxIcon,
   SearchIcon,
   WorkbenchIcon,
 } from "./Icons";
@@ -48,9 +50,25 @@ export function CommandPalette({
         action: () => onNavigate("workbench"),
       },
       {
+        id: "nav-knowledge",
+        label: "Go to Knowledge Base (RAG)",
+        hint: "2",
+        group: "Navigate",
+        icon: KnowledgeIcon,
+        action: () => onNavigate("knowledge"),
+      },
+      {
+        id: "nav-sandbox",
+        label: "Go to Sandbox & Deliverables",
+        hint: "3",
+        group: "Navigate",
+        icon: SandboxIcon,
+        action: () => onNavigate("sandbox"),
+      },
+      {
         id: "nav-models",
         label: "Go to Models & Hardware",
-        hint: "2",
+        hint: "4",
         group: "Navigate",
         icon: ModelsIcon,
         action: () => onNavigate("models"),
@@ -58,7 +76,7 @@ export function CommandPalette({
       {
         id: "nav-audit",
         label: "Go to Audit Ledger",
-        hint: "3",
+        hint: "5",
         group: "Navigate",
         icon: AuditIcon,
         action: () => onNavigate("audit"),

@@ -3,9 +3,11 @@ import { Badge } from "../components/Badge";
 import { EgressBadge } from "../components/EgressBadge";
 import {
   AuditIcon,
+  KnowledgeIcon,
   LogoutIcon,
   MarkIcon,
   ModelsIcon,
+  SandboxIcon,
   SearchIcon,
   SidebarIcon,
   WorkbenchIcon,
@@ -30,8 +32,10 @@ const NAV_ITEMS: Array<{
   shortcut: string;
 }> = [
   { id: "workbench", label: "Workbench", icon: WorkbenchIcon, shortcut: "1" },
-  { id: "models", label: "Models", icon: ModelsIcon, shortcut: "2" },
-  { id: "audit", label: "Audit", icon: AuditIcon, shortcut: "3" },
+  { id: "knowledge", label: "Knowledge", icon: KnowledgeIcon, shortcut: "2" },
+  { id: "sandbox", label: "Sandbox", icon: SandboxIcon, shortcut: "3" },
+  { id: "models", label: "Models", icon: ModelsIcon, shortcut: "4" },
+  { id: "audit", label: "Audit", icon: AuditIcon, shortcut: "5" },
 ];
 
 export function AppLayout({
@@ -193,9 +197,13 @@ export function AppLayout({
             <span className="capitalize text-[#111111] font-medium">
               {activeView === "models"
                 ? "Models & Hardware"
-                : activeView === "audit"
-                  ? "Audit Ledger"
-                  : "Workbench"}
+                : activeView === "knowledge"
+                  ? "Knowledge Base"
+                  : activeView === "sandbox"
+                    ? "Sandbox & Deliverables"
+                    : activeView === "audit"
+                      ? "Audit Ledger"
+                      : "Workbench"}
             </span>
             <span className="text-[#d8d7d2]">/</span>
             <span className="font-mono-data hidden sm:inline">{session.apiBaseUrl}</span>

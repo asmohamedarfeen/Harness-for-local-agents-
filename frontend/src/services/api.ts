@@ -215,6 +215,10 @@ export function runWorker(
   return request<WorkerResponse>("/api/workers/run", {
     method: "POST",
     token,
-    body: payload,
+    body: {
+      worker: payload.worker,
+      action: payload.action,
+      args: payload.args,
+    },
   });
 }

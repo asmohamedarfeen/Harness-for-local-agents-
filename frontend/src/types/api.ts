@@ -1,6 +1,6 @@
 export type UserRole = "engineer" | "admin" | "reviewer";
 
-export type AppView = "workbench" | "models" | "audit";
+export type AppView = "workbench" | "knowledge" | "sandbox" | "models" | "audit";
 
 export type TaskMode = "request_review" | "plan" | "sandbox_auto";
 
@@ -87,7 +87,26 @@ export interface AuditResponse {
 export interface WorkerPayload {
   worker: "ocr" | "rag" | "sandbox" | "deliverables";
   action: string;
-  params: Record<string, unknown>;
+  args: Record<string, unknown>;
+}
+
+export interface RagChunk {
+  chunk_id: string;
+  document_id: string;
+  page_no?: number;
+  text?: string;
+  content?: string;
+  tags?: string[];
+  score?: number;
+  [key: string]: unknown;
+}
+
+export interface KnowledgeDoc {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  addedAt: string;
+  chunks: RagChunk[];
 }
 
 export interface WorkerResponse {

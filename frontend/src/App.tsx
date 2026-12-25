@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { AppLayout } from "./layouts/AppLayout";
 import { AuditPage } from "./pages/AuditPage";
+import { KnowledgePage } from "./pages/KnowledgePage";
 import { LoginPage } from "./pages/LoginPage";
 import { ModelsPage } from "./pages/ModelsPage";
+import { SandboxPage } from "./pages/SandboxPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
 import { getHealth, getNetworkStatus, setApiBaseUrl } from "./services/api";
 import type { AppView, NetworkStatus, Session } from "./types/api";
@@ -31,6 +33,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
   const [profileId, setProfileId] = useState("metal-24gb");
+  const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -65,8 +68,10 @@ export function App() {
         target?.isContentEditable;
       if (inInput) return;
       if (e.key === "1") setActiveView("workbench");
-      if (e.key === "2") setActiveView("models");
-      if (e.key === "3") setActiveView("audit");
+      if (e.key === "2") setActiveView("knowledge");
+      if (e.key === "3") setActiveView("sandbox");
+      if (e.key === "4") setActiveView("models");
+      if (e.key === "5") setActiveView("audit");
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -82,7 +87,13 @@ export function App() {
     setSession(null);
     setNetworkStatus(null);
     setPaletteOpen(false);
+    setPrefillPrompt(null);
     window.sessionStorage.removeItem(SESSION_KEY);
+  }
+
+  function handleAskWorkbench(prompt: string) {
+    setPrefillPrompt(prompt);
+    setActiveView("workbench");
   }
 
   if (!session) {
@@ -104,8 +115,18 @@ export function App() {
           <WorkbenchPage
             session={session}
             onRefreshNetwork={() => void refreshStatus()}
+            onNavigate={setActiveView}
+            prefillPrompt={prefillPrompt}
+            onConsumePrefill={() => setPrefillPrompt(null)}
           />
         )}
+        {activeView === "knowledge" && (
+          <KnowledgePage
+            session={session}
+            onAskWorkbench={handleAskWorkbench}
+          />
+        )}
+        {activeView === "sandbox" && <SandboxPage session={session} />}
         {activeView === "models" && <ModelsPage />}
         {activeView === "audit" && <AuditPage session={session} />}
       </AppLayout>

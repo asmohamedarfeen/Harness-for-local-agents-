@@ -125,3 +125,21 @@ export function ImageIcon({ className = "w-3.5 h-3.5" }: IconProps) {
     </svg>
   );
 }
+
+export function KnowledgeIcon({ className = "w-4 h-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={className}>
+      <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5v-16z" />
+      <path d="M8 7h8M8 11h6" />
+    </svg>
+  );
+}
+
+export function SandboxIcon({ className = "w-4 h-4" }: IconProps) {
+  return (
+    <svg {...baseProps} className={className}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M8 9.5l3 2.5-3 2.5M13 14.5h3.5" />
+    </svg>
+  );
+}
