@@ -124,6 +124,73 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, LcError> {
     Ok(out)
 }
 
+/// Encodes raw bytes to standard Base64 with `=` padding.
+pub fn base64_encode_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decodes standard Base64 (ignoring ASCII whitespace).
+pub fn base64_decode_standard(input: &str) -> Result<Vec<u8>, LcError> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut i = 0;
+    while i < clean.len() {
+        let a = val(clean[i]).ok_or_else(|| LcError::InvalidInput("invalid base64 char".into()))?;
+        let b = if i + 1 < clean.len() {
+            val(clean[i + 1]).ok_or_else(|| LcError::InvalidInput("invalid base64 char".into()))?
+        } else {
+            break;
+        };
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if i + 2 < clean.len() {
+            let c = val(clean[i + 2])
+                .ok_or_else(|| LcError::InvalidInput("invalid base64 char".into()))?;
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            if i + 3 < clean.len() {
+                let d = val(clean[i + 3])
+                    .ok_or_else(|| LcError::InvalidInput("invalid base64 char".into()))?;
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
 /// Converts a [`Role`] to its canonical lowercase wire name.
 pub fn role_to_str(role: Role) -> &'static str {
     match role {

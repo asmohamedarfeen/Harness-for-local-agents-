@@ -142,6 +142,20 @@ interface AttachedImage {
   sizeBytes: number;
   dataUrl: string;
   base64: string;
+  isHeic: boolean;
+}
+
+function isSupportedImageFile(file: File): boolean {
+  if (file.type.startsWith("image/")) return true;
+  return /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name);
+}
+
+function isHeicFile(file: File): boolean {
+  return (
+    file.type === "image/heic" ||
+    file.type === "image/heif" ||
+    /\.(heic|heif)$/i.test(file.name)
+  );
 }
 
 function fileToAttachedImage(file: File): Promise<AttachedImage> {
@@ -158,6 +172,7 @@ function fileToAttachedImage(file: File): Promise<AttachedImage> {
         sizeBytes: file.size,
         dataUrl,
         base64,
+        isHeic: isHeicFile(file),
       });
     };
     reader.readAsDataURL(file);
@@ -215,7 +230,7 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
   const [workerResult, setWorkerResult] = useState<WorkerResponse | null>(null);
 
   async function addImageFiles(files: FileList | File[]) {
-    const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    const list = Array.from(files).filter(isSupportedImageFile);
     if (list.length === 0) return;
     setError("");
     const oversized = list.find((f) => f.size > 8 * 1024 * 1024);
@@ -418,7 +433,7 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept="image/*,.heic,.heif"
           multiple
           aria-label="Upload image"
           className="hidden"
@@ -437,17 +452,24 @@ export function WorkbenchPage({ session, onRefreshNetwork }: WorkbenchPageProps)
                 key={img.id}
                 className="flex items-center gap-2.5 rounded-lg border border-[#eaeaea] bg-white p-1.5 pr-2.5"
               >
-                <img
-                  src={img.dataUrl}
-                  alt={img.name}
-                  className="h-10 w-10 rounded object-cover"
-                />
+                {img.isHeic ? (
+                  <div className="flex h-10 w-10 items-center justify-center rounded border border-[#eaeaea] bg-[#f4f3ef] font-mono-data text-[10px] font-semibold text-[#55544f]">
+                    HEIC
+                  </div>
+                ) : (
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name}
+                    className="h-10 w-10 rounded object-cover"
+                  />
+                )}
                 <div className="min-w-0">
                   <div className="max-w-[140px] truncate text-[12px] font-medium text-[#111111]">
                     {img.name}
                   </div>
                   <div className="font-mono-data text-[10px] text-[#9b9a97]">
                     {formatBytes(img.sizeBytes)}
+                    {img.isHeic ? " · auto-PNG" : ""}
                   </div>
                 </div>
                 <button

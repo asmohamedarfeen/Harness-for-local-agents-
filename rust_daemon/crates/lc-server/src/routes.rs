@@ -12,8 +12,9 @@ use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, ModelRole, TaskHints};
 
 use crate::auth::{
-    extract_json_bool, extract_json_string, extract_json_string_array, extract_json_u64,
-    issue_jwt, role_from_str, role_to_str, verify_jwt, JwtClaims,
+    base64_decode_standard, base64_encode_standard, extract_json_bool, extract_json_string,
+    extract_json_string_array, extract_json_u64, issue_jwt, role_from_str, role_to_str,
+    verify_jwt, JwtClaims,
 };
 use crate::AppState;
 
@@ -385,6 +386,73 @@ fn is_live_llm_enabled() -> bool {
     )
 }
 
+fn is_heif_or_heic(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let brand = &bytes[8..12];
+    matches!(
+        brand,
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs" | b"mif1" | b"msf1"
+    )
+}
+
+fn normalize_image_for_ollama(b64: &str) -> Result<String, String> {
+    let raw = match base64_decode_standard(b64) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(b64.to_string()),
+    };
+    if !is_heif_or_heic(&raw) {
+        return Ok(b64.to_string());
+    }
+
+    let tmp_dir = std::env::temp_dir();
+    let stamp = current_unix_ms();
+    let in_path = tmp_dir.join(format!("lc_input_{stamp}.heic"));
+    let out_path = tmp_dir.join(format!("lc_output_{stamp}.png"));
+    std::fs::write(&in_path, &raw)
+        .map_err(|e| format!("failed staging HEIC image: {e}"))?;
+
+    let status = if std::path::Path::new("/usr/bin/sips").exists() {
+        Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&in_path)
+            .args(["--out"])
+            .arg(&out_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    } else if Command::new("magick").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+        Command::new("magick")
+            .arg(&in_path)
+            .arg(&out_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    } else {
+        Command::new("heif-convert")
+            .arg(&in_path)
+            .arg(&out_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+
+    let _ = std::fs::remove_file(&in_path);
+    match status {
+        Ok(s) if s.success() && out_path.exists() => {
+            let png_bytes = std::fs::read(&out_path)
+                .map_err(|e| format!("failed reading converted PNG: {e}"))?;
+            let _ = std::fs::remove_file(&out_path);
+            Ok(base64_encode_standard(&png_bytes))
+        }
+        _ => {
+            let _ = std::fs::remove_file(&out_path);
+            Err("HEIC/HEIF conversion failed. Install sips (macOS), ImageMagick, or libheif.".into())
+        }
+    }
+}
+
 fn call_local_ollama(
     model_id: &str,
     prompt: &str,
@@ -404,10 +472,15 @@ fn call_local_ollama(
         return Err(format!("Blocked non-loopback Ollama host: {host}"));
     }
 
-    let images_field = if images.is_empty() {
+    let mut normalized_images = Vec::with_capacity(images.len());
+    for img in images {
+        normalized_images.push(normalize_image_for_ollama(img)?);
+    }
+
+    let images_field = if normalized_images.is_empty() {
         String::new()
     } else {
-        let joined = images
+        let joined = normalized_images
             .iter()
             .map(|b64| format!("\"{}\"", escape_json(b64)))
             .collect::<Vec<_>>()
