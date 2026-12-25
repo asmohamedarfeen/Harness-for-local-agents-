@@ -108,6 +108,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     setError("");
     setBusy(true);
     try {
+      const parsedOverlap = Number(overlap);
       const res = await runWorker(session.token, {
         worker: "ocr",
         action: "plan_pid_tiles",
@@ -115,7 +116,10 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
           image_width: Number(imgWidth) || 4096,
           image_height: Number(imgHeight) || 2896,
           tile_size: Number(tileSize) || 1024,
-          overlap_ratio: Number(overlap) || 0.15,
+          overlap_ratio:
+            overlap.trim() !== "" && Number.isFinite(parsedOverlap)
+              ? parsedOverlap
+              : 0.15,
         },
       });
       setTilePlan((res.result ?? res) as typeof tilePlan);
@@ -131,12 +135,16 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     setError("");
     setBusy(true);
     try {
+      const parsedConf = Number(routeConf);
       const res = await runWorker(session.token, {
         worker: "ocr",
         action: "route_page",
         args: {
           has_selectable_text: routeSelectable,
-          avg_confidence: Number(routeConf) || 0.72,
+          avg_confidence:
+            routeConf.trim() !== "" && Number.isFinite(parsedConf)
+              ? parsedConf
+              : 0.72,
           has_complex_table: routeTable,
           threshold: 0.8,
         },
@@ -247,7 +255,10 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
             </button>
             {tilePlan && (
               <div className="space-y-2 rounded-md bg-[#f4f3ef] p-4">
-                <Badge tone="green">{tilePlan.count ?? 0} overlapping tiles</Badge>
+                <Badge tone="green">
+                  {tilePlan.count ?? 0} overlapping{" "}
+                  {(tilePlan.count ?? 0) === 1 ? "tile" : "tiles"}
+                </Badge>
                 <div className="font-mono-data max-h-40 overflow-y-auto text-[11px] text-[#2f3437]">
                   {(tilePlan.tiles ?? []).slice(0, 16).map((t, i) => (
                     <div key={i}>

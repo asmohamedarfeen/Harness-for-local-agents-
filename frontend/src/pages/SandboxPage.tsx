@@ -381,13 +381,18 @@ export function SandboxPage({ session }: SandboxPageProps) {
                   </div>
                 )}
 
-                {Array.isArray(payload.violations) && payload.violations.length > 0 && (
-                  <ul className="space-y-1 rounded-md bg-[#fdebeb] p-3 text-[12px] text-[#9f2f2d]">
-                    {payload.violations.map((v, i) => (
-                      <li key={i}>• {v}</li>
-                    ))}
-                  </ul>
-                )}
+                {Array.isArray(payload.violations) &&
+                  payload.violations.length > 0 &&
+                  !(
+                    typeof payload.stderr === "string" &&
+                    payload.stderr.includes("Script rejected by safety policy")
+                  ) && (
+                    <ul className="space-y-1 rounded-md bg-[#fdebeb] p-3 text-[12px] text-[#9f2f2d]">
+                      {payload.violations.map((v, i) => (
+                        <li key={i}>• {v}</li>
+                      ))}
+                    </ul>
+                  )}
               </div>
             );
           })()}

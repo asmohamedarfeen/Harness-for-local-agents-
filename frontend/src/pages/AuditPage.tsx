@@ -176,8 +176,24 @@ export function AuditPage({ session }: AuditPageProps) {
             Chain Integrity
           </div>
           <div className="mt-2">
-            <Badge tone={data ? (data.valid ? "green" : "red") : "neutral"}>
-              {data ? (data.valid ? "Verified" : "Integrity Error") : "Loading"}
+            <Badge
+              tone={
+                data
+                  ? data.valid
+                    ? "green"
+                    : "red"
+                  : error
+                    ? "yellow"
+                    : "neutral"
+              }
+            >
+              {data
+                ? data.valid
+                  ? "Verified"
+                  : "Integrity Error"
+                : error
+                  ? "Restricted"
+                  : "Loading"}
             </Badge>
           </div>
         </div>
