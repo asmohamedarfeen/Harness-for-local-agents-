@@ -4,6 +4,15 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-25
+
+### Added
+- **Phase 2 â€” Stage 6 (`P2.6`): Enterprise Security & Sovereignty Compliance Report:**
+  - Added `GET /api/compliance/report` in `lc-server` (Admin/Reviewer RBAC enforced: `401` unauthenticated, `403` Engineer) returning a SHA-256 sealed JSON proof of `zero_egress`, `external_calls`, `audit_chain_valid`, and `audit_head_hash`.
+  - Added one-click **Compliance Report** export button in `frontend/src/pages/AuditPage.tsx`.
+  - Added `scripts/verify_hook_trust.sh` and `.agents/hook-trust.sha256` checksum manifest for script integrity verification.
+  - Added Rust security regression test `test_compliance_report_rbac_and_seal`.
+
 ## [1.6.0] - 2026-12-25
 
 ### Added

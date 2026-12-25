@@ -441,6 +441,69 @@ mod tests {
     }
 
     #[test]
+    fn test_compliance_report_rbac_and_seal() {
+        let state = Arc::new(Mutex::new(AppState::new(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+        )));
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let eng_tok = issue_jwt(
+            &JwtClaims {
+                sub: "bob".into(),
+                role: Role::Engineer,
+                exp_unix_s: now_s + 3600,
+            },
+            TEST_JWT_SECRET,
+        )
+        .unwrap();
+        let adm_tok = issue_jwt(
+            &JwtClaims {
+                sub: "alice".into(),
+                role: Role::Admin,
+                exp_unix_s: now_s + 3600,
+            },
+            TEST_JWT_SECRET,
+        )
+        .unwrap();
+
+        // Unauthenticated -> 401
+        let unauth = HttpRequest {
+            method: "GET".into(),
+            path: "/api/compliance/report".into(),
+            query: String::new(),
+            headers: vec![],
+            body: String::new(),
+        };
+        assert_eq!(route_request(&state, &unauth).status, 401);
+
+        // Engineer -> 403
+        let eng = HttpRequest {
+            method: "GET".into(),
+            path: "/api/compliance/report".into(),
+            query: String::new(),
+            headers: vec![("Authorization".into(), format!("Bearer {eng_tok}"))],
+            body: String::new(),
+        };
+        assert_eq!(route_request(&state, &eng).status, 403);
+
+        // Admin -> 200 with zero_egress & report_sha256
+        let adm = HttpRequest {
+            method: "GET".into(),
+            path: "/api/compliance/report".into(),
+            query: String::new(),
+            headers: vec![("Authorization".into(), format!("Bearer {adm_tok}"))],
+            body: String::new(),
+        };
+        let resp = route_request(&state, &adm);
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.contains("\"zero_egress\":true"));
+        assert!(resp.body.contains("\"report_sha256\""));
+    }
+
+    #[test]
     fn test_worker_rpc_bridge_and_rbac() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let addr = listener.local_addr().expect("local addr");

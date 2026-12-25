@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "../components/Badge";
 import { DownloadIcon, RefreshIcon, SearchIcon } from "../components/Icons";
-import { getAuditEvents } from "../services/api";
+import { getAuditEvents, getComplianceReport } from "../services/api";
 import type { AuditEvent, AuditResponse, Session } from "../types/api";
 
 interface AuditPageProps {
@@ -78,6 +78,35 @@ export function AuditPage({ session }: AuditPageProps) {
           >
             <RefreshIcon className="h-3.5 w-3.5" />
             Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void getComplianceReport(session.token)
+                .then((report) => {
+                  const blob = new Blob([JSON.stringify(report, null, 2)], {
+                    type: "application/json;charset=utf-8",
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = `localcodex-sovereignty-report-${Date.now()}.json`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  URL.revokeObjectURL(url);
+                })
+                .catch((err) =>
+                  setError(
+                    err instanceof Error
+                      ? err.message
+                      : "Failed to export compliance report.",
+                  ),
+                );
+            }}
+            className="btn-press btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium"
+          >
+            Compliance Report
           </button>
           <button
             type="button"

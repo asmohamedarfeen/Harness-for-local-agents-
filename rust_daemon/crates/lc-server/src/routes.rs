@@ -348,6 +348,7 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("POST", "/api/tasks") => handle_create_task(&mut guard, req, now_s, now_ms),
         ("POST", "/api/workers/run") => handle_run_worker(&mut guard, req, now_s, now_ms),
         ("GET", "/api/audit/events") => handle_get_audit_events(&guard, req, now_s),
+        ("GET", "/api/compliance/report") => handle_compliance_report(&guard, req, now_s),
         ("GET", "/api/network/status") => {
             let ext = guard.egress.external_calls();
             let allowed = guard.egress.allowed_local_calls();
@@ -1317,6 +1318,35 @@ fn handle_download_artifact(state: &AppState, req: &HttpRequest, now_s: u64) -> 
         .unwrap_or_else(|| "artifact".into());
     let sha = sha256_hex(&bytes);
     HttpResponse::binary(200, artifact_content_type(&name), bytes, &name, &sha)
+}
+
+fn handle_compliance_report(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Engineer {
+        return HttpResponse::error_json(403, "compliance report requires admin or reviewer role");
+    }
+    let ext = state.egress.external_calls();
+    let allowed = state.egress.allowed_local_calls();
+    let blocked = state.egress.blocked_attempts();
+    let zero_egress = ext == 0;
+    let chain_valid = state.audit.verify_all().is_ok();
+    let count = state.audit.records().len();
+    let head_hash = state.audit.head_hash();
+    let ts = format_iso8601_utc(now_s);
+    let core = format!(
+        "{{\"generated_at\":\"{ts}\",\"generated_by\":\"{}\",\"role\":\"{}\",\"profile_id\":\"{}\",\"backend\":\"{}\",\"zero_egress\":{zero_egress},\"external_calls\":{ext},\"allowed_local_calls\":{allowed},\"blocked_attempts\":{blocked},\"audit_chain_valid\":{chain_valid},\"audit_event_count\":{count},\"audit_head_hash\":\"{}\"}}",
+        escape_json(&claims.sub),
+        role_to_str(claims.role),
+        escape_json(&state.router.profile().profile_id),
+        escape_json(&state.router.profile().backend),
+        escape_json(head_hash)
+    );
+    let seal = sha256_hex(core.as_bytes());
+    let body = format!("{{\"report\":{core},\"report_sha256\":\"{seal}\"}}");
+    HttpResponse::json(200, body)
 }
 
 fn handle_cancel_task(

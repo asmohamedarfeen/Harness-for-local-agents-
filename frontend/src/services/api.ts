@@ -210,6 +210,12 @@ export function getAuditEvents(token: string): Promise<AuditResponse> {
   return request<AuditResponse>("/api/audit/events", { method: "GET", token });
 }
 
+export function getComplianceReport(
+  token: string,
+): Promise<{ report: Record<string, unknown>; report_sha256: string }> {
+  return request("/api/compliance/report", { method: "GET", token });
+}
+
 export function runWorker(
   token: string,
   payload: WorkerPayload,
