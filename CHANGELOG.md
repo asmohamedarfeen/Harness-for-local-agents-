@@ -4,6 +4,17 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-25
+
+### Added
+- **Stage 4 — Python Specialist Workers & Rust↔Python RPC Bridge (`backend/` + `lc-server`):** Pure Python stdlib implementations with optional runtime hooks for heavy libs:
+  - `backend/ocr/`: `tiler.py` (overlapping P&ID tile splitter & tag deduplicator), magic-byte MIME/size validation, VLM escalation (`<0.80`), and `dispatch_ocr_action`.
+  - `backend/rag/`: Table/tag-preserving semantic chunker, BM25 lexical scoring (exact tag boost), cosine similarity, Reciprocal Rank Fusion (RRF), and `dispatch_rag_action`.
+  - `backend/sandbox/`: AST safety scanner, hardened Docker `--network none` command builder, isolated `sys.executable -I` calculation runner, and `dispatch_sandbox_action`.
+  - `backend/deliverables/`: Pure-stdlib OOXML `.docx` approval note & live-formula `.xlsx` workbook builders, formula error QA (`#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`/`#NUM!`), LibreOffice detection, SHA-256 sealing, and `dispatch_deliverables_action`.
+  - `backend/worker_runner.py` & `lc-server` `POST /api/workers/run` (RBAC + `lc-policy` + `lc-audit` gated JSON stdin/stdout RPC matching `contracts/workers/worker_rpc.schema.json`).
+- **Docs:** Added `docs/progress/progress.3-2026-12-25-1130.md` and `docs/plans/2026-12-25-stage-4-python-workers.md`.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

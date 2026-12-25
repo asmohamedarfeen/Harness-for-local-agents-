@@ -29,6 +29,7 @@ Harness-for-local-agents-/
 │   ├── events/                       # stream_event.schema.json (Draft 2020-12)
 │   └── workers/                      # worker_rpc.schema.json (Draft 2020-12)
 ├── backend/                          # Specialist Python workers (v0.1.0 control-plane stubs retained until R2 parity)
+│   ├── worker_runner.py              # (R3) JSON stdin/stdout RPC dispatcher matching worker_rpc.schema.json
 │   ├── __init__.py
 │   ├── main.py                       # Entrypoint & AppContext wiring (config, logger, tracer, router)
 │   ├── core/                         # Shared infrastructure (config, errors, logging, debug tracing)

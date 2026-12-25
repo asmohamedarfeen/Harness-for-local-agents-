@@ -17,3 +17,7 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `aa2789a` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | chore(release): bump version to 0.3.0 and update ledger |
 | `a3831e2` | 2026-12-25 | `feat/stage-3-cli` | `0.3.0` | docs(stage-3): add progress.2 log and Stage 3 CLI plan |
 | `a1fc4b3` | 2026-12-25 | `feat/stage-3-cli` | `0.4.0` | feat(cli): add pure-std lc-cli thin client for lc-server |
+| `8f14e8b` | 2026-12-25 | `feat/stage-3-cli` | `0.4.0` | chore(release): bump version to 0.4.0 and update ledger |
+| `e0096e0` | 2026-12-25 | `feat/stage-4-python-workers` | `0.4.0` | docs(stage-4): add progress.3 log and Stage 4 Python workers plan |
+| `2871f52` | 2026-12-25 | `feat/stage-4-python-workers` | `0.5.0` | feat(workers): add ocr/tiler, rag RRF, sandbox runner, and OOXML deliverables |
+| `2f4331e` | 2026-12-25 | `feat/stage-4-python-workers` | `0.5.0` | feat(rpc): add worker_runner.py and lc-server POST /api/workers/run bridge |
