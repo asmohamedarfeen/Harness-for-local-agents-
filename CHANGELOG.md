@@ -4,6 +4,15 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-25
+
+### Added
+- **Stage 6 â€” Model Optimizer, Load Balancer & Air-Gapped Deploy (`v1.0.0` MVP Complete):**
+  - `lc-router::balancer`: Deterministic FNV-1a sticky-session APC prefix-cache routing, health tracking with automatic failover/recovery, `PriorityQueue` (`Interactive` ahead of `Batch`), and `validate_local_url` enforcement on every replica.
+  - `deploy/compose/`: Air-gapped Docker Compose profiles (`compose.yml`, `compose.mac-metal.yml`, `compose.linux-cuda.yml`) with `internal: true`, hardened `network_mode: "none"` sandbox worker, offline env flags, and zero hardcoded secrets.
+  - `deploy/scripts/backup_local.sh`: Local tar archive backup + SHA-256 manifest generator (macOS `shasum` / Linux `sha256sum`).
+- **Docs:** Added `docs/progress/progress.5-2026-12-25-1145.md` and `docs/plans/2026-12-25-stage-6-optimizer-load-balancer.md`.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

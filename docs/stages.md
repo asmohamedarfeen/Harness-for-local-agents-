@@ -218,5 +218,5 @@ flowchart LR
 - [x] **Stage 3** — `lc-cli` thin terminal test harness (`stream-json`)
 - [x] **Stage 4** — Python specialist workers (`ocr`, `rag`, `sandbox`, `deliverables`) + retire duplicate Python control-plane stubs
 - [x] **Stage 5** — Offline React Web UI Workbench + Live Zero-Egress Proof + Wi-Fi OFF demo
-- [ ] **Stage 6** — Model Optimizer, multi-replica Load Balancer & CUDA scale-up
+- [x] **Stage 6** — Model Optimizer, multi-replica Load Balancer & CUDA scale-up
 - [ ] **Phase 2** — `.pptx`, LDAP/SSO, microVM sandbox, Redis option, eval suite

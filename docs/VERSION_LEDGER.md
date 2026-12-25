@@ -24,3 +24,7 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `a47a243` | 2026-12-25 | `feat/stage-4-python-workers` | `0.5.0` | chore(release): bump version to 0.5.0 and update ledger |
 | `fce219b` | 2026-12-25 | `feat/stage-5-web-ui` | `0.5.0` | docs(stage-5): add progress.4 log and lock Option A offline Web UI plan |
 | `728bbc1` | 2026-12-25 | `feat/stage-5-web-ui` | `0.6.0` | feat(frontend): add zero-download offline ES-module workbench UI (Stage 5) |
+| `79d34d8` | 2026-12-25 | `feat/stage-5-web-ui` | `0.6.0` | chore(release): bump version to 0.6.0 and update ledger |
+| `c0dc849` | 2026-12-25 | `feat/stage-6-optimizer-lb` | `0.6.0` | docs(stage-6): add progress.5 log and Stage 6 optimizer/LB plan |
+| `a658855` | 2026-12-25 | `feat/stage-6-optimizer-lb` | `1.0.0` | feat(balancer): add sticky APC routing, failover, and priority queue to lc-router |
+| `34e791c` | 2026-12-25 | `feat/stage-6-optimizer-lb` | `1.0.0` | chore(deploy): add air-gapped compose profiles and local backup script |
