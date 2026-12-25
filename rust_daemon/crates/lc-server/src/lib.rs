@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod auth;
+pub mod memory;
 pub mod routes;
 
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,11 @@ pub use agent::{handle_agent_run, parse_tool_call, ParsedToolCall};
 pub use auth::{
     base64url_decode, base64url_encode, constant_time_eq, extract_json_bool, extract_json_string,
     extract_json_u64, hmac_sha256, issue_jwt, role_from_str, role_to_str, verify_jwt, JwtClaims,
+};
+pub use memory::{
+    compact_conversation_messages, compute_utilization_pct, derive_title, estimate_messages_tokens,
+    format_pinned_facts_system, normalize_category, sanitize_id, tier_str, CompactionReport,
+    ConversationMeta, MemoryFact, MemoryStore, StoredConversation, MAX_FACT_CHARS, MAX_TITLE_CHARS,
 };
 pub use routes::{
     format_iso8601_utc, handle_stream_chat, parse_http_request, route_request, HttpRequest,
@@ -44,14 +50,54 @@ pub struct AppState {
     pub jwt_secret: Vec<u8>,
     pub tasks: Vec<TaskRecord>,
     pub conversations: HashMap<String, Vec<ChatMessage>>,
+    pub conversation_meta: HashMap<String, ConversationMeta>,
+    pub memory_facts: Vec<MemoryFact>,
+    pub memory_store: MemoryStore,
+    pub next_fact_seq: u64,
+    pub default_budget_tokens: usize,
     pub cancelled_tasks: HashSet<String>,
     pub undo_paths: HashMap<String, Vec<PathBuf>>,
     pub next_task_seq: u64,
 }
 
+fn derive_budget_tokens(profile: &HardwareProfile) -> usize {
+    profile
+        .model_for(lc_router::ModelRole::Planner)
+        .or_else(|| profile.model_for(lc_router::ModelRole::Coder))
+        .and_then(|spec| spec.context_limit)
+        .map(|c| c as usize)
+        .filter(|&c| c > 0)
+        .unwrap_or(16_384)
+}
+
+fn next_fact_seq_from(facts: &[MemoryFact]) -> u64 {
+    facts
+        .iter()
+        .filter_map(|f| {
+            f.id.rsplit(['-', '_'])
+                .next()
+                .and_then(|suffix| suffix.parse::<u64>().ok())
+        })
+        .max()
+        .map(|m| m.saturating_add(1))
+        .unwrap_or(1)
+}
+
+/// Combines optional `[PINNED_MEMORY]` and `[CHECKPOINT_SUMMARY]` blocks for system injection.
+pub fn format_memory_system_prefix(pinned: Option<&str>, summary: &str) -> Option<String> {
+    let summary_trimmed = summary.trim();
+    match (pinned, summary_trimmed.is_empty()) {
+        (Some(p), false) => Some(format!("{p}\n\n[CHECKPOINT_SUMMARY]\n{summary_trimmed}")),
+        (Some(p), true) => Some(p.to_string()),
+        (None, false) => Some(format!("[CHECKPOINT_SUMMARY]\n{summary_trimmed}")),
+        (None, true) => None,
+    }
+}
+
 impl AppState {
-    /// Creates a new [`AppState`] initialized with `profile` and `jwt_secret`.
+    /// Creates a new in-memory [`AppState`] initialized with `profile` and `jwt_secret`.
     pub fn new(profile: HardwareProfile, jwt_secret: Vec<u8>) -> Self {
+        let default_budget_tokens = derive_budget_tokens(&profile);
         Self {
             router: ModelRouter::new(profile),
             audit: AuditChain::new(),
@@ -59,10 +105,261 @@ impl AppState {
             jwt_secret,
             tasks: Vec::new(),
             conversations: HashMap::new(),
+            conversation_meta: HashMap::new(),
+            memory_facts: Vec::new(),
+            memory_store: MemoryStore::in_memory(),
+            next_fact_seq: 1,
+            default_budget_tokens,
             cancelled_tasks: HashSet::new(),
             undo_paths: HashMap::new(),
             next_task_seq: 1,
         }
+    }
+
+    /// Creates a persistent [`AppState`] backed by `dir`, loading stored conversations and facts.
+    pub fn with_memory_dir(profile: HardwareProfile, jwt_secret: Vec<u8>, dir: PathBuf) -> Self {
+        let mut state = Self::new(profile, jwt_secret);
+        let store = match MemoryStore::open(dir.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "WARN: failed opening memory dir '{}': {e}; continuing in-memory",
+                    dir.display()
+                );
+                return state;
+            }
+        };
+        let (loaded_convs, loaded_facts) = store.load_all();
+        for (id, conv) in loaded_convs {
+            state.conversation_meta.insert(id.clone(), conv.meta);
+            state.conversations.insert(id, conv.messages);
+        }
+        state.next_fact_seq = next_fact_seq_from(&loaded_facts);
+        state.memory_facts = loaded_facts;
+        state.memory_store = store;
+        state
+    }
+
+    /// Builds compacted conversation history, updated summary, pinned facts block, and report.
+    pub fn build_context_for_prompt(
+        &self,
+        conversation_id: &str,
+        _new_prompt: &str,
+        keep_tail: usize,
+    ) -> (Vec<ChatMessage>, String, Option<String>, CompactionReport) {
+        let history = self
+            .conversations
+            .get(conversation_id)
+            .cloned()
+            .unwrap_or_default();
+        let existing_summary = self
+            .conversation_meta
+            .get(conversation_id)
+            .map(|m| m.summary.as_str())
+            .unwrap_or("");
+        let (kept, updated_summary, report) = compact_conversation_messages(
+            &history,
+            existing_summary,
+            self.default_budget_tokens,
+            keep_tail,
+        );
+        let pinned = format_pinned_facts_system(&self.memory_facts);
+        (kept, updated_summary, pinned, report)
+    }
+
+    /// Appends a completed user/assistant turn and atomically persists the conversation.
+    pub fn record_exchange(
+        &mut self,
+        conversation_id: &str,
+        user_prompt: &str,
+        assistant_reply: &str,
+        summary: Option<&str>,
+        compaction_tier: Option<&str>,
+        now_ms: u64,
+    ) -> Result<StoredConversation, LcError> {
+        let safe_id = sanitize_id(conversation_id)?;
+        let entry = self.conversations.entry(safe_id.clone()).or_default();
+        entry.push(ChatMessage {
+            role: "user".into(),
+            content: user_prompt.to_string(),
+        });
+        entry.push(ChatMessage {
+            role: "assistant".into(),
+            content: assistant_reply.to_string(),
+        });
+        let messages = entry.clone();
+
+        let meta = self
+            .conversation_meta
+            .entry(safe_id.clone())
+            .or_insert_with(|| ConversationMeta {
+                id: safe_id.clone(),
+                title: derive_title(&messages),
+                summary: String::new(),
+                compaction_tier: "none".into(),
+                updated_at_ms: now_ms,
+                created_at_ms: now_ms,
+            });
+        if meta.title.trim().is_empty() || meta.title == "New chat" {
+            meta.title = derive_title(&messages);
+        }
+        if let Some(s) = summary {
+            meta.summary = s.to_string();
+        }
+        if let Some(t) = compaction_tier {
+            meta.compaction_tier = t.to_string();
+        }
+        meta.updated_at_ms = now_ms;
+
+        let stored = StoredConversation {
+            meta: meta.clone(),
+            messages,
+        };
+        self.memory_store.save_conversation(&stored)?;
+        Ok(stored)
+    }
+
+    /// Runs 3-tier compaction over a stored conversation and persists the compacted state.
+    pub fn compact_conversation_by_id(
+        &mut self,
+        conversation_id: &str,
+        keep_tail: usize,
+        now_ms: u64,
+    ) -> Result<(StoredConversation, CompactionReport), LcError> {
+        let safe_id = sanitize_id(conversation_id)?;
+        let messages = match self.conversations.get(&safe_id) {
+            Some(m) => m.clone(),
+            None => return Err(LcError::InvalidInput("conversation not found".into())),
+        };
+        let existing_summary = self
+            .conversation_meta
+            .get(&safe_id)
+            .map(|m| m.summary.clone())
+            .unwrap_or_default();
+
+        let (kept, updated_summary, report) = compact_conversation_messages(
+            &messages,
+            &existing_summary,
+            self.default_budget_tokens,
+            keep_tail,
+        );
+
+        self.conversations.insert(safe_id.clone(), kept.clone());
+        let meta = self
+            .conversation_meta
+            .entry(safe_id.clone())
+            .or_insert_with(|| ConversationMeta {
+                id: safe_id.clone(),
+                title: derive_title(&kept),
+                summary: String::new(),
+                compaction_tier: "none".into(),
+                updated_at_ms: now_ms,
+                created_at_ms: now_ms,
+            });
+        meta.summary = updated_summary;
+        meta.compaction_tier = report.tier.clone();
+        meta.updated_at_ms = now_ms;
+
+        let stored = StoredConversation {
+            meta: meta.clone(),
+            messages: kept,
+        };
+        self.memory_store.save_conversation(&stored)?;
+        Ok((stored, report))
+    }
+
+    /// Renames a stored conversation and persists the updated metadata.
+    pub fn rename_conversation(
+        &mut self,
+        conversation_id: &str,
+        title: &str,
+        now_ms: u64,
+    ) -> Result<Option<ConversationMeta>, LcError> {
+        let safe_id = sanitize_id(conversation_id)?;
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(LcError::InvalidInput("title must not be empty".into()));
+        }
+        let messages = match self.conversations.get(&safe_id) {
+            Some(m) => m.clone(),
+            None => return Ok(None),
+        };
+        let clean_title: String = trimmed
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(MAX_TITLE_CHARS)
+            .collect();
+        let meta = self
+            .conversation_meta
+            .entry(safe_id.clone())
+            .or_insert_with(|| ConversationMeta {
+                id: safe_id.clone(),
+                title: clean_title.clone(),
+                summary: String::new(),
+                compaction_tier: "none".into(),
+                updated_at_ms: now_ms,
+                created_at_ms: now_ms,
+            });
+        meta.title = clean_title;
+        meta.updated_at_ms = now_ms;
+
+        let stored = StoredConversation {
+            meta: meta.clone(),
+            messages,
+        };
+        self.memory_store.save_conversation(&stored)?;
+        Ok(Some(meta.clone()))
+    }
+
+    /// Deletes a conversation from RAM and disk. Returns `true` if it existed.
+    pub fn delete_conversation_by_id(&mut self, conversation_id: &str) -> Result<bool, LcError> {
+        let safe_id = sanitize_id(conversation_id)?;
+        let existed_msgs = self.conversations.remove(&safe_id).is_some();
+        let existed_meta = self.conversation_meta.remove(&safe_id).is_some();
+        self.memory_store.delete_conversation(&safe_id)?;
+        Ok(existed_msgs || existed_meta)
+    }
+
+    /// Validates, appends, and atomically persists a pinned memory fact.
+    pub fn add_memory_fact(
+        &mut self,
+        content: &str,
+        category: Option<&str>,
+        now_ms: u64,
+    ) -> Result<MemoryFact, LcError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(LcError::InvalidInput("fact content must not be empty".into()));
+        }
+        if trimmed.chars().count() > MAX_FACT_CHARS {
+            return Err(LcError::InvalidInput(format!(
+                "fact content exceeds maximum length of {MAX_FACT_CHARS} chars"
+            )));
+        }
+        let cat = normalize_category(category)?;
+        let seq = self.next_fact_seq;
+        self.next_fact_seq = self.next_fact_seq.saturating_add(1);
+        let fact = MemoryFact {
+            id: format!("fact-{seq}"),
+            content: trimmed.to_string(),
+            category: cat,
+            created_at_ms: now_ms,
+        };
+        self.memory_facts.push(fact.clone());
+        self.memory_store.save_facts(&self.memory_facts)?;
+        Ok(fact)
+    }
+
+    /// Deletes a pinned memory fact by ID and persists the remaining facts.
+    pub fn delete_memory_fact(&mut self, fact_id: &str) -> Result<bool, LcError> {
+        let safe_id = sanitize_id(fact_id)?;
+        let before = self.memory_facts.len();
+        self.memory_facts.retain(|f| f.id != safe_id);
+        let deleted = self.memory_facts.len() < before;
+        if deleted {
+            self.memory_store.save_facts(&self.memory_facts)?;
+        }
+        Ok(deleted)
     }
 }
 
@@ -596,5 +893,211 @@ mod tests {
             .records()
             .iter()
             .any(|rec| rec.event_type == "worker_dispatched"));
+    }
+
+    #[test]
+    fn test_memory_and_conversation_routes_rbac_and_sse() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mem_dir = std::env::temp_dir().join(format!(
+            "lc_srv_mem_route_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let state = Arc::new(Mutex::new(AppState::with_memory_dir(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+            mem_dir.clone(),
+        )));
+
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let eng_tok = issue_jwt(
+            &JwtClaims {
+                sub: "eng".into(),
+                role: Role::Engineer,
+                exp_unix_s: now_s + 3600,
+            },
+            TEST_JWT_SECRET,
+        )
+        .unwrap();
+        let rev_tok = issue_jwt(
+            &JwtClaims {
+                sub: "rev".into(),
+                role: Role::Reviewer,
+                exp_unix_s: now_s + 3600,
+            },
+            TEST_JWT_SECRET,
+        )
+        .unwrap();
+
+        let make_req = |method: &str, path: &str, tok: Option<&str>, body: &str| HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: match tok {
+                Some(t) => vec![
+                    ("Authorization".into(), format!("Bearer {t}")),
+                    ("Origin".into(), "http://127.0.0.1:5173".into()),
+                ],
+                None => vec![("Origin".into(), "http://127.0.0.1:5173".into())],
+            },
+            body: body.into(),
+        };
+
+        // CORS preflight advertises DELETE
+        let pre = route_request(&state, &make_req("OPTIONS", "/api/conversations/c1", None, ""));
+        assert_eq!(pre.status, 204);
+        let pre_wire = String::from_utf8(pre.to_http_bytes()).unwrap();
+        assert!(pre_wire.contains("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS"));
+
+        // Unauthenticated -> 401
+        assert_eq!(route_request(&state, &make_req("GET", "/api/conversations", None, "")).status, 401);
+        assert_eq!(route_request(&state, &make_req("GET", "/api/memory/facts", None, "")).status, 401);
+        assert_eq!(route_request(&state, &make_req("GET", "/api/memory/stats", None, "")).status, 401);
+
+        // Reviewer can read, but gets 403 on all write/compact/delete routes
+        assert_eq!(route_request(&state, &make_req("GET", "/api/conversations", Some(&rev_tok), "")).status, 200);
+        assert_eq!(route_request(&state, &make_req("GET", "/api/memory/facts", Some(&rev_tok), "")).status, 200);
+        assert_eq!(route_request(&state, &make_req("GET", "/api/memory/stats", Some(&rev_tok), "")).status, 200);
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req("POST", "/api/memory/facts", Some(&rev_tok), "{\"content\":\"x\"}")
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            route_request(&state, &make_req("DELETE", "/api/memory/facts/fact-1", Some(&rev_tok), "")).status,
+            403
+        );
+        assert_eq!(
+            route_request(&state, &make_req("POST", "/api/conversations/c1/rename", Some(&rev_tok), "{\"title\":\"t\"}")).status,
+            403
+        );
+        assert_eq!(
+            route_request(&state, &make_req("POST", "/api/conversations/c1/compact", Some(&rev_tok), "")).status,
+            403
+        );
+        assert_eq!(
+            route_request(&state, &make_req("DELETE", "/api/conversations/c1", Some(&rev_tok), "")).status,
+            403
+        );
+
+        // Add pinned fact as engineer
+        let add_fact = route_request(
+            &state,
+            &make_req(
+                "POST",
+                "/api/memory/facts",
+                Some(&eng_tok),
+                "{\"content\":\"CDU-2 heater tag is H-201\",\"category\":\"equipment\"}",
+            ),
+        );
+        assert_eq!(add_fact.status, 201);
+        let fact_id = extract_json_string(&add_fact.body, "id").expect("fact id");
+        assert_eq!(extract_json_string(&add_fact.body, "category").as_deref(), Some("equipment"));
+
+        // Stream chat emits memory_status with pinned_facts_count: 1 and persists exchange
+        let mut chat_sse = Vec::new();
+        handle_stream_chat(
+            &state,
+            &make_req(
+                "POST",
+                "/api/chat/stream",
+                Some(&eng_tok),
+                "{\"prompt\":\"Inspect H-201 burner\",\"conversation_id\":\"conv-mem-1\"}",
+            ),
+            &mut chat_sse,
+        );
+        let chat_out = String::from_utf8(chat_sse).unwrap();
+        assert!(chat_out.contains("\"event\":\"memory_status\""));
+        assert!(chat_out.contains("\"pinned_facts_count\":1"));
+        assert!(chat_out.contains("\"conversation_id\":\"conv-mem-1\""));
+
+        // Agent run emits memory_status and persists exchange
+        let mut agent_sse = Vec::new();
+        handle_agent_run(
+            &state,
+            &make_req(
+                "POST",
+                "/api/agent/run",
+                Some(&eng_tok),
+                "{\"prompt\":\"Verify safety checklist\",\"conversation_id\":\"agent-mem-1\"}",
+            ),
+            &mut agent_sse,
+        );
+        let agent_out = String::from_utf8(agent_sse).unwrap();
+        assert!(agent_out.contains("\"event\":\"memory_status\""));
+        assert!(agent_out.contains("\"pinned_facts_count\":1"));
+        assert!(agent_out.contains("\"conversation_id\":\"agent-mem-1\""));
+
+        // List / Get / Rename / Compact / Stats
+        let list_resp = route_request(&state, &make_req("GET", "/api/conversations", Some(&eng_tok), ""));
+        assert_eq!(list_resp.status, 200);
+        assert!(list_resp.body.contains("conv-mem-1"));
+        assert!(list_resp.body.contains("agent-mem-1"));
+
+        let get_resp = route_request(&state, &make_req("GET", "/api/conversations/conv-mem-1", Some(&eng_tok), ""));
+        assert_eq!(get_resp.status, 200);
+        assert!(get_resp.body.contains("Inspect H-201 burner"));
+
+        assert_eq!(
+            route_request(&state, &make_req("GET", "/api/conversations/missing-id", Some(&eng_tok), "")).status,
+            404
+        );
+        assert_eq!(
+            route_request(&state, &make_req("GET", "/api/conversations/bad..id", Some(&eng_tok), "")).status,
+            400
+        );
+
+        let ren_resp = route_request(
+            &state,
+            &make_req("POST", "/api/conversations/conv-mem-1/rename", Some(&eng_tok), "{\"title\":\"H-201 Check\"}"),
+        );
+        assert_eq!(ren_resp.status, 200);
+        assert!(ren_resp.body.contains("\"title\":\"H-201 Check\""));
+
+        let cmp_resp = route_request(
+            &state,
+            &make_req("POST", "/api/conversations/conv-mem-1/compact", Some(&eng_tok), ""),
+        );
+        assert_eq!(cmp_resp.status, 200);
+        assert!(cmp_resp.body.contains("\"tier\":\"none\""));
+
+        let stats_resp = route_request(&state, &make_req("GET", "/api/memory/stats", Some(&eng_tok), ""));
+        assert_eq!(stats_resp.status, 200);
+        assert_eq!(extract_json_u64(&stats_resp.body, "conversation_count"), Some(2));
+        assert_eq!(extract_json_u64(&stats_resp.body, "fact_count"), Some(1));
+        assert!(extract_json_u64(&stats_resp.body, "disk_bytes").unwrap_or(0) > 0);
+
+        // Reload fresh AppState from same dir -> verify persistence
+        let reloaded = AppState::with_memory_dir(metal_profile(), TEST_JWT_SECRET.to_vec(), mem_dir.clone());
+        assert_eq!(reloaded.conversations.len(), 2);
+        assert_eq!(reloaded.conversation_meta.get("conv-mem-1").unwrap().title, "H-201 Check");
+        assert_eq!(reloaded.memory_facts.len(), 1);
+        assert_eq!(reloaded.next_fact_seq, 2);
+
+        // Delete conversation (DELETE) & fact (POST /delete)
+        let del_conv = route_request(&state, &make_req("DELETE", "/api/conversations/conv-mem-1", Some(&eng_tok), ""));
+        assert_eq!(del_conv.status, 200);
+        assert!(del_conv.body.contains("\"deleted\":true"));
+
+        let del_conv2 = route_request(&state, &make_req("POST", "/api/conversations/agent-mem-1/delete", Some(&eng_tok), ""));
+        assert_eq!(del_conv2.status, 200);
+        assert!(del_conv2.body.contains("\"deleted\":true"));
+
+        let del_fact = route_request(
+            &state,
+            &make_req("POST", &format!("/api/memory/facts/{fact_id}/delete"), Some(&eng_tok), ""),
+        );
+        assert_eq!(del_fact.status, 200);
+        assert!(del_fact.body.contains("\"deleted\":true"));
+
+        let _ = std::fs::remove_dir_all(&mem_dir);
     }
 }

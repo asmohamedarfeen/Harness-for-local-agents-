@@ -18,7 +18,10 @@ use crate::auth::{
     extract_json_string_array, extract_json_u64, issue_jwt, role_from_str, role_to_str,
     verify_jwt, JwtClaims,
 };
-use crate::{AppState, ChatMessage};
+use crate::{
+    compute_utilization_pct, derive_title, estimate_messages_tokens, format_memory_system_prefix,
+    sanitize_id, AppState,
+};
 
 /// Parsed HTTP/1.1 request.
 #[derive(Debug, Clone)]
@@ -145,7 +148,7 @@ impl HttpResponse {
     pub fn to_http_bytes(&self) -> Vec<u8> {
         let cors_headers = match &self.cors_origin {
             Some(origin) => format!(
-                "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Expose-Headers: X-Content-SHA256, Content-Disposition\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"
+                "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Expose-Headers: X-Content-SHA256, Content-Disposition\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"
             ),
             None => String::new(),
         };
@@ -343,6 +346,38 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         }
         ("POST", "/api/auth/login") => handle_login(&guard, req, now_s),
         ("GET", "/api/models") => HttpResponse::json(200, guard.router.status_json()),
+        ("GET", "/api/conversations") => handle_list_conversations(&guard, req, now_s),
+        ("GET", "/api/memory/facts") => handle_list_memory_facts(&guard, req, now_s),
+        ("POST", "/api/memory/facts") => handle_add_memory_fact(&mut guard, req, now_s, now_ms),
+        ("GET", "/api/memory/stats") => handle_memory_stats(&guard, req, now_s),
+        ("POST", path) if path.starts_with("/api/conversations/") && path.ends_with("/rename") => {
+            let conv_id = &path["/api/conversations/".len()..path.len() - "/rename".len()];
+            handle_rename_conversation(&mut guard, req, conv_id, now_s, now_ms)
+        }
+        ("POST", path) if path.starts_with("/api/conversations/") && path.ends_with("/compact") => {
+            let conv_id = &path["/api/conversations/".len()..path.len() - "/compact".len()];
+            handle_compact_conversation(&mut guard, req, conv_id, now_s, now_ms)
+        }
+        ("POST", path) if path.starts_with("/api/conversations/") && path.ends_with("/delete") => {
+            let conv_id = &path["/api/conversations/".len()..path.len() - "/delete".len()];
+            handle_delete_conversation(&mut guard, req, conv_id, now_s)
+        }
+        ("DELETE", path) if path.starts_with("/api/conversations/") => {
+            let conv_id = &path["/api/conversations/".len()..];
+            handle_delete_conversation(&mut guard, req, conv_id, now_s)
+        }
+        ("GET", path) if path.starts_with("/api/conversations/") => {
+            let conv_id = &path["/api/conversations/".len()..];
+            handle_get_conversation(&guard, req, conv_id, now_s)
+        }
+        ("POST", path) if path.starts_with("/api/memory/facts/") && path.ends_with("/delete") => {
+            let fact_id = &path["/api/memory/facts/".len()..path.len() - "/delete".len()];
+            handle_delete_memory_fact(&mut guard, req, fact_id, now_s)
+        }
+        ("DELETE", path) if path.starts_with("/api/memory/facts/") => {
+            let fact_id = &path["/api/memory/facts/".len()..];
+            handle_delete_memory_fact(&mut guard, req, fact_id, now_s)
+        }
         ("GET", "/api/artifacts") => handle_list_artifacts(&guard, req, now_s),
         ("GET", "/api/artifacts/download") => handle_download_artifact(&guard, req, now_s),
         ("POST", "/api/tasks") => handle_create_task(&mut guard, req, now_s, now_ms),
@@ -1271,6 +1306,297 @@ fn artifact_content_type(name: &str) -> &'static str {
     }
 }
 
+fn handle_list_conversations(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    let budget = state.default_budget_tokens;
+    let mut rows: Vec<(u64, String)> = state
+        .conversations
+        .iter()
+        .map(|(id, msgs)| {
+            let approx_tokens = estimate_messages_tokens(msgs);
+            let utilization_pct = compute_utilization_pct(approx_tokens, budget);
+            let meta = state.conversation_meta.get(id);
+            let title = meta
+                .map(|m| m.title.clone())
+                .unwrap_or_else(|| derive_title(msgs));
+            let tier = meta
+                .map(|m| m.compaction_tier.as_str())
+                .unwrap_or("none");
+            let updated = meta.map(|m| m.updated_at_ms).unwrap_or(0);
+            let created = meta.map(|m| m.created_at_ms).unwrap_or(updated);
+            let json = format!(
+                "{{\"id\":\"{}\",\"title\":\"{}\",\"message_count\":{},\"approx_tokens\":{approx_tokens},\"budget_tokens\":{budget},\"utilization_pct\":{utilization_pct},\"compaction_tier\":\"{}\",\"updated_at_ms\":{updated},\"created_at_ms\":{created}}}",
+                escape_json(id),
+                escape_json(&title),
+                msgs.len(),
+                escape_json(tier)
+            );
+            (updated, json)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let items: Vec<String> = rows.into_iter().map(|(_, j)| j).collect();
+    HttpResponse::json(200, format!("{{\"conversations\":[{}]}}", items.join(",")))
+}
+
+fn handle_get_conversation(
+    state: &AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    let id = match sanitize_id(raw_id) {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    let msgs = match state.conversations.get(&id) {
+        Some(m) => m,
+        None => return HttpResponse::error_json(404, "conversation not found"),
+    };
+    let budget = state.default_budget_tokens;
+    let approx_tokens = estimate_messages_tokens(msgs);
+    let utilization_pct = compute_utilization_pct(approx_tokens, budget);
+    let meta = state.conversation_meta.get(&id);
+    let title = meta
+        .map(|m| m.title.clone())
+        .unwrap_or_else(|| derive_title(msgs));
+    let summary = meta.map(|m| m.summary.as_str()).unwrap_or("");
+    let tier = meta.map(|m| m.compaction_tier.as_str()).unwrap_or("none");
+    let updated = meta.map(|m| m.updated_at_ms).unwrap_or(0);
+    let created = meta.map(|m| m.created_at_ms).unwrap_or(updated);
+    let msgs_json: Vec<String> = msgs
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                escape_json(&m.role),
+                escape_json(&m.content)
+            )
+        })
+        .collect();
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"id\":\"{}\",\"title\":\"{}\",\"summary\":\"{}\",\"messages\":[{}],\"approx_tokens\":{approx_tokens},\"budget_tokens\":{budget},\"utilization_pct\":{utilization_pct},\"compaction_tier\":\"{}\",\"updated_at_ms\":{updated},\"created_at_ms\":{created}}}",
+            escape_json(&id),
+            escape_json(&title),
+            escape_json(summary),
+            msgs_json.join(","),
+            escape_json(tier)
+        ),
+    )
+}
+
+fn handle_rename_conversation(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot rename conversations");
+    }
+    let id = match sanitize_id(raw_id) {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    let title = match extract_json_string(&req.body, "title") {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => return HttpResponse::error_json(400, "missing or empty 'title'"),
+    };
+    match state.rename_conversation(&id, &title, now_ms) {
+        Ok(Some(meta)) => HttpResponse::json(
+            200,
+            format!(
+                "{{\"id\":\"{}\",\"title\":\"{}\"}}",
+                escape_json(&meta.id),
+                escape_json(&meta.title)
+            ),
+        ),
+        Ok(None) => HttpResponse::error_json(404, "conversation not found"),
+        Err(e) => HttpResponse::error_json(400, &e.to_string()),
+    }
+}
+
+fn handle_compact_conversation(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot compact conversations");
+    }
+    let id = match sanitize_id(raw_id) {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    if !state.conversations.contains_key(&id) {
+        return HttpResponse::error_json(404, "conversation not found");
+    }
+    match state.compact_conversation_by_id(&id, 6, now_ms) {
+        Ok((stored, rep)) => HttpResponse::json(
+            200,
+            format!(
+                "{{\"id\":\"{}\",\"tier\":\"{}\",\"tokens_before\":{},\"tokens_after\":{},\"budget_tokens\":{},\"utilization_pct\":{},\"compacted\":{},\"summary_required\":{},\"messages_before\":{},\"messages_after\":{},\"summary\":\"{}\"}}",
+                escape_json(&stored.meta.id),
+                escape_json(&rep.tier),
+                rep.tokens_before,
+                rep.tokens_after,
+                rep.budget_tokens,
+                rep.utilization_pct,
+                rep.compacted,
+                rep.summary_required,
+                rep.messages_before,
+                rep.messages_after,
+                escape_json(&stored.meta.summary)
+            ),
+        ),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
+    }
+}
+
+fn handle_delete_conversation(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot delete conversations");
+    }
+    let id = match sanitize_id(raw_id) {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    match state.delete_conversation_by_id(&id) {
+        Ok(deleted) => HttpResponse::json(
+            200,
+            format!("{{\"id\":\"{}\",\"deleted\":{deleted}}}", escape_json(&id)),
+        ),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
+    }
+}
+
+fn handle_list_memory_facts(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    let items: Vec<String> = state
+        .memory_facts
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"id\":\"{}\",\"content\":\"{}\",\"category\":\"{}\",\"created_at_ms\":{}}}",
+                escape_json(&f.id),
+                escape_json(&f.content),
+                escape_json(&f.category),
+                f.created_at_ms
+            )
+        })
+        .collect();
+    HttpResponse::json(200, format!("{{\"facts\":[{}]}}", items.join(",")))
+}
+
+fn handle_add_memory_fact(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot add memory facts");
+    }
+    let content = match extract_json_string(&req.body, "content") {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => return HttpResponse::error_json(400, "missing or empty 'content'"),
+    };
+    let category = extract_json_string(&req.body, "category");
+    match state.add_memory_fact(&content, category.as_deref(), now_ms) {
+        Ok(f) => HttpResponse::json(
+            201,
+            format!(
+                "{{\"id\":\"{}\",\"content\":\"{}\",\"category\":\"{}\",\"created_at_ms\":{}}}",
+                escape_json(&f.id),
+                escape_json(&f.content),
+                escape_json(&f.category),
+                f.created_at_ms
+            ),
+        ),
+        Err(e) => HttpResponse::error_json(400, &e.to_string()),
+    }
+}
+
+fn handle_delete_memory_fact(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot delete memory facts");
+    }
+    let id = match sanitize_id(raw_id) {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    match state.delete_memory_fact(&id) {
+        Ok(deleted) => HttpResponse::json(
+            200,
+            format!("{{\"id\":\"{}\",\"deleted\":{deleted}}}", escape_json(&id)),
+        ),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
+    }
+}
+
+fn handle_memory_stats(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    if let Err(resp) = require_auth(state, req, now_s) {
+        return resp;
+    }
+    let conversation_count = state.conversations.len();
+    let message_count: usize = state.conversations.values().map(|m| m.len()).sum();
+    let total_tokens: usize = state
+        .conversations
+        .values()
+        .fold(0usize, |acc, m| acc.saturating_add(estimate_messages_tokens(m)));
+    let fact_count = state.memory_facts.len();
+    let disk_bytes = state.memory_store.disk_bytes();
+    let budget_tokens = state.default_budget_tokens;
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"conversation_count\":{conversation_count},\"message_count\":{message_count},\"total_tokens\":{total_tokens},\"fact_count\":{fact_count},\"disk_bytes\":{disk_bytes},\"budget_tokens\":{budget_tokens}}}"
+        ),
+    )
+}
+
 fn handle_list_artifacts(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
     if let Err(resp) = require_auth(state, req, now_s) {
         return resp;
@@ -1417,7 +1743,22 @@ pub fn handle_stream_chat(
     let now_s = current_unix_s();
     let now_ms = current_unix_ms();
 
-    let (task_id, trace_id, model_id, role_str, vram_gb, prompt, images, conversation_id, history, claims) = {
+    let (
+        task_id,
+        trace_id,
+        model_id,
+        role_str,
+        vram_gb,
+        prompt,
+        images,
+        conversation_id,
+        history,
+        updated_summary,
+        pinned_system,
+        pinned_facts_count,
+        mem_report,
+        claims,
+    ) = {
         let mut guard = match state.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -1456,9 +1797,21 @@ pub fn handle_stream_chat(
         let images = extract_json_string_array(&req.body, "images");
         let has_image_or_pdf =
             extract_json_bool(&req.body, "has_image_or_pdf").unwrap_or(false) || !images.is_empty();
-        let conversation_id = extract_json_string(&req.body, "conversation_id")
+        let conversation_id = match extract_json_string(&req.body, "conversation_id")
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("conv-{}", guard.next_task_seq));
+        {
+            Some(raw_id) => match sanitize_id(raw_id.trim()) {
+                Ok(safe) => safe,
+                Err(e) => {
+                    let resp = HttpResponse::error_json(400, &e.to_string())
+                        .with_cors_origin(cors_origin);
+                    let _ = out.write_all(&resp.to_http_bytes());
+                    let _ = out.flush();
+                    return;
+                }
+            },
+            None => format!("conv-{}", guard.next_task_seq),
+        };
 
         let hints = TaskHints {
             prompt: prompt.clone(),
@@ -1488,11 +1841,9 @@ pub fn handle_stream_chat(
             .and_then(|s| s.vram_gb)
             .unwrap_or(0.0);
 
-        let history = guard
-            .conversations
-            .get(&conversation_id)
-            .cloned()
-            .unwrap_or_default();
+        let (history, updated_summary, pinned_system, mem_report) =
+            guard.build_context_for_prompt(&conversation_id, &prompt, 6);
+        let pinned_facts_count = guard.memory_facts.len();
 
         let ctx = TraceContext::new(&trace_id, &task_id);
         let audit_payload = format!(
@@ -1515,6 +1866,10 @@ pub fn handle_stream_chat(
             images,
             conversation_id,
             history,
+            updated_summary,
+            pinned_system,
+            pinned_facts_count,
+            mem_report,
             claims,
         )
     };
@@ -1522,7 +1877,7 @@ pub fn handle_stream_chat(
     let _ = claims;
     let cors_headers = match &cors_origin {
         Some(origin) => format!(
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n"
         ),
         None => String::new(),
     };
@@ -1545,6 +1900,26 @@ pub fn handle_stream_chat(
             escape_json(&role_str),
             escape_json(&model_id),
             escape_json(&conversation_id)
+        ),
+    ) {
+        return;
+    }
+    if !write_sse_chunk(
+        out,
+        &trace_id,
+        &task_id,
+        &ts,
+        "memory_status",
+        &format!(
+            "{{\"conversation_id\":\"{}\",\"tokens_before\":{},\"tokens_after\":{},\"budget_tokens\":{},\"utilization_pct\":{},\"tier\":\"{}\",\"compacted\":{},\"pinned_facts_count\":{}}}",
+            escape_json(&conversation_id),
+            mem_report.tokens_before,
+            mem_report.tokens_after,
+            mem_report.budget_tokens,
+            mem_report.utilization_pct,
+            escape_json(&mem_report.tier),
+            mem_report.compacted,
+            pinned_facts_count
         ),
     ) {
         return;
@@ -1589,16 +1964,22 @@ pub fn handle_stream_chat(
                 &format!("{{\"error\":\"{}\"}}", escape_json(&e)),
             );
         } else {
-            let mut msg_items: Vec<String> = history
-                .iter()
-                .map(|m| {
-                    format!(
-                        "{{\"role\":\"{}\",\"content\":\"{}\"}}",
-                        escape_json(&m.role),
-                        escape_json(&m.content)
-                    )
-                })
-                .collect();
+            let mut msg_items: Vec<String> = Vec::with_capacity(history.len() + 2);
+            if let Some(sys_prefix) =
+                format_memory_system_prefix(pinned_system.as_deref(), &updated_summary)
+            {
+                msg_items.push(format!(
+                    "{{\"role\":\"system\",\"content\":\"{}\"}}",
+                    escape_json(&sys_prefix)
+                ));
+            }
+            for m in &history {
+                msg_items.push(format!(
+                    "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                    escape_json(&m.role),
+                    escape_json(&m.content)
+                ));
+            }
             let user_images = if normalized_images.is_empty() {
                 String::new()
             } else {
@@ -1752,15 +2133,14 @@ pub fn handle_stream_chat(
     if let Ok(mut guard) = state.lock() {
         guard.cancelled_tasks.remove(&task_id);
         if !full_reply.is_empty() && !cancelled {
-            let entry = guard.conversations.entry(conversation_id.clone()).or_default();
-            entry.push(ChatMessage {
-                role: "user".into(),
-                content: prompt,
-            });
-            entry.push(ChatMessage {
-                role: "assistant".into(),
-                content: full_reply.clone(),
-            });
+            let _ = guard.record_exchange(
+                &conversation_id,
+                &prompt,
+                &full_reply,
+                Some(&updated_summary),
+                Some(&mem_report.tier),
+                current_unix_ms(),
+            );
         }
         let ext = guard.egress.external_calls();
         let allowed = guard.egress.allowed_local_calls();

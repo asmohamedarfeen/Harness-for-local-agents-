@@ -8,7 +8,7 @@ import { ModelsPage } from "./pages/ModelsPage";
 import { OcrPage } from "./pages/OcrPage";
 import { SandboxPage } from "./pages/SandboxPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
-import { getHealth, getNetworkStatus, setApiBaseUrl } from "./services/api";
+import { getHealth, getNetworkStatus, setApiBaseUrl, setUnauthorizedHandler } from "./services/api";
 import type { AppView, NetworkStatus, Session } from "./types/api";
 
 const SESSION_KEY = "localcodex.session";
@@ -85,13 +85,18 @@ export function App() {
     setActiveView("workbench");
   }
 
-  function handleSignOut() {
+  const handleSignOut = useCallback(() => {
     setSession(null);
     setNetworkStatus(null);
     setPaletteOpen(false);
     setPrefillPrompt(null);
     window.sessionStorage.removeItem(SESSION_KEY);
-  }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(handleSignOut);
+    return () => setUnauthorizedHandler(null);
+  }, [handleSignOut]);
 
   function handleAskWorkbench(prompt: string) {
     setPrefillPrompt(prompt);

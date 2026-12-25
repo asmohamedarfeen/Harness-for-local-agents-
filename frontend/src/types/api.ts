@@ -172,3 +172,71 @@ export interface LocalModelSpec {
   isHeavy: boolean;
   purpose: string;
 }
+
+export type MemoryFactCategory = "fact" | "preference" | "equipment" | "rule";
+
+export interface MemoryStatusEvent {
+  conversation_id: string;
+  tokens_before: number;
+  tokens_after: number;
+  budget_tokens: number;
+  utilization_pct: number;
+  tier: string;
+  compacted: boolean;
+  pinned_facts_count: number;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  message_count: number;
+  approx_tokens: number;
+  budget_tokens: number;
+  utilization_pct: number;
+  compaction_tier: string;
+  updated_at_ms: number;
+  created_at_ms: number;
+}
+
+export interface ConversationDetail {
+  id: string;
+  title: string;
+  summary: string;
+  messages: Array<{ role: string; content: string }>;
+  approx_tokens: number;
+  budget_tokens: number;
+  utilization_pct: number;
+  compaction_tier: string;
+  updated_at_ms: number;
+  created_at_ms: number;
+}
+
+export interface CompactionResult {
+  id: string;
+  tier: string;
+  tokens_before: number;
+  tokens_after: number;
+  budget_tokens: number;
+  utilization_pct: number;
+  compacted: boolean;
+  summary_required: boolean;
+  messages_before: number;
+  messages_after: number;
+  summary: string;
+}
+
+export interface MemoryFact {
+  id: string;
+  content: string;
+  category: MemoryFactCategory;
+  created_at_ms: number;
+}
+
+export interface MemoryStats {
+  conversation_count: number;
+  message_count: number;
+  total_tokens: number;
+  fact_count: number;
+  disk_bytes: number;
+  budget_tokens: number;
+}

@@ -73,6 +73,28 @@ function basename(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+function memoryBarColor(pct: number): string {
+  if (pct >= 82) return "bg-[#dc2626]";
+  if (pct >= 70) return "bg-[#d97706]";
+  if (pct >= 55) return "bg-[#2563eb]";
+  return "bg-[#16a34a]";
+}
+
+function formatTierShort(tier: string): string | null {
+  if (!tier || tier === "none") return null;
+  if (tier.startsWith("tier1")) return "tier1";
+  if (tier.startsWith("tier2")) return "tier2";
+  if (tier.startsWith("tier3")) return "tier3";
+  return tier;
+}
+
+function tierBadgeTone(tier: string): BadgeTone {
+  if (tier.startsWith("tier3")) return "red";
+  if (tier.startsWith("tier2")) return "yellow";
+  if (tier.startsWith("tier1")) return "blue";
+  return "neutral";
+}
+
 function safeJson(value: unknown): string {
   try {
     return JSON.stringify(value, null, 2);
@@ -447,7 +469,10 @@ export function RunTracePanel({
       trace.stage === "thinking");
 
   const hasFooter =
-    Boolean(trace.error) || trace.filesWritten.length > 0 || Boolean(trace.egress);
+    Boolean(trace.error) ||
+    trace.filesWritten.length > 0 ||
+    Boolean(trace.egress) ||
+    Boolean(trace.memory);
 
   return (
     <aside
@@ -846,6 +871,51 @@ export function RunTracePanel({
               ))}
             </div>
           )}
+
+          {trace.memory &&
+            (() => {
+              const mem = trace.memory;
+              const pctRaw = Number.isFinite(mem.utilization_pct) ? mem.utilization_pct : 0;
+              const pctClamped = Math.max(0, Math.min(100, pctRaw));
+              const pctLabel = Number.isInteger(pctRaw) ? String(pctRaw) : pctRaw.toFixed(1);
+              const tierShort = formatTierShort(mem.tier);
+              return (
+                <div className="space-y-1.5" aria-label="Context memory usage">
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="font-medium uppercase tracking-[0.04em] text-[#71717a]">
+                      Context Memory
+                    </span>
+                    <span className="font-mono-data tabular-nums text-[#27272a]">
+                      {mem.tokens_after}/{mem.budget_tokens} tok ({pctLabel}%)
+                    </span>
+                  </div>
+                  <div className="h-[4px] w-full overflow-hidden rounded-full bg-[#e4e4e7]">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${memoryBarColor(pctRaw)}`}
+                      style={{
+                        width: `${Math.max(mem.tokens_after > 0 ? 2 : 0, pctClamped)}%`,
+                      }}
+                    />
+                  </div>
+                  {(tierShort || mem.pinned_facts_count > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {tierShort && (
+                        <Badge tone={tierBadgeTone(mem.tier)} size="sm">
+                          <span className="font-mono-data">{tierShort}</span>
+                        </Badge>
+                      )}
+                      {mem.pinned_facts_count > 0 && (
+                        <Badge tone="neutral" size="sm">
+                          <span className="font-mono-data">
+                            {mem.pinned_facts_count} pinned
+                          </span>
+                        </Badge>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
           {trace.egress && (
             <div className="flex items-center gap-1.5 flex-wrap">

@@ -4,6 +4,20 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-25
+
+### Added
+- **Full-Stack Sovereign Memory Management (`v2.4.0`):**
+  - Added pure-Rust `std` persistent memory engine (`rust_daemon/crates/lc-server/src/memory.rs`) with atomic disk writes (`data/memory/conversations/<safe_id>.json` + `data/memory/facts.json`, Windows-safe `.tmp` â†’ `rename`, strict path-traversal `sanitize_id`, corrupt-file skipping, and zero external crates).
+  - Wired `lc_agent::compactor::compact_context` (55% / 70% / 82% 3-tier thresholds) into both `/api/chat/stream` and `/api/agent/run`, deterministically checkpointing dropped Tier 2/3 turns into `summary` and emitting live SSE `memory_status` telemetry.
+  - Added cross-session **Pinned Memory Facts** (`[PINNED_MEMORY]`) injected into both chat and agent prompts, plus Agent Mode multi-turn `conversation_id` continuity.
+  - Added 10 RBAC-protected REST endpoints (`GET /api/conversations`, `GET /api/conversations/{id}`, `POST .../rename`, `POST .../compact`, `POST .../delete` & `DELETE`, `GET/POST /api/memory/facts`, `POST/DELETE .../facts/{id}`, `GET /api/memory/stats`) with CORS `DELETE` support and `403` read-only enforcement for `Reviewer`.
+  - Added `frontend/src/components/MemoryDrawer.tsx` (`Chats` history with search, inline rename, token mini-bar, compact, two-click delete + `Pinned Facts` manager + live disk/token stats footer) and wired reload-safe conversation restore, live **Context Budget** bar, manual `Compact` button, collapsible checkpoint summary banner, and `RunTracePanel` **Context Memory** row into `WorkbenchPage.tsx`.
+  - Added 5 unit tests in `memory.rs` + end-to-end RBAC/SSE/persistence test in `lib.rs` (**74/74 workspace tests passing**).
+
+### Fixed
+- Refreshed live `Context Budget` and `RunTracePanel` token counts directly from `getConversation` on `task_completed` so new turns reflect accurate post-save token utilization immediately without requiring a page reload.
+
 ## [2.3.0] - 2026-12-25
 
 ### Added

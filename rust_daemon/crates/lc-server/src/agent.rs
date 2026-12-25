@@ -21,7 +21,7 @@ use crate::routes::{
     is_live_llm_enabled, require_auth, resolve_repo_root, write_sse_chunk, HttpRequest,
     HttpResponse,
 };
-use crate::{AppState, ChatMessage};
+use crate::{format_memory_system_prefix, sanitize_id, AppState, ChatMessage};
 
 const MAX_AGENT_TURNS: u32 = 6;
 
@@ -229,7 +229,21 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
     let now_s = current_unix_s();
     let now_ms = current_unix_ms();
 
-    let (task_id, trace_id, model_id, role_str, user_role, prompt, mode) = {
+    let (
+        task_id,
+        trace_id,
+        model_id,
+        role_str,
+        user_role,
+        prompt,
+        mode,
+        conversation_id,
+        compacted_history,
+        updated_summary,
+        pinned_system,
+        pinned_facts_count,
+        mem_report,
+    ) = {
         let mut guard = match state.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -261,6 +275,20 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
                 return;
             }
         };
+        let conversation_id = match extract_json_string(&req.body, "conversation_id")
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(raw_id) => match sanitize_id(raw_id.trim()) {
+                Ok(safe) => safe,
+                Err(e) => {
+                    let resp = HttpResponse::error_json(400, &e.to_string())
+                        .with_cors_origin(cors_origin);
+                    let _ = out.write_all(&resp.to_http_bytes());
+                    return;
+                }
+            },
+            None => format!("agent-conv-{}", guard.next_task_seq),
+        };
         let mode_str = extract_json_string(&req.body, "mode").unwrap_or_else(|| "sandbox_auto".into());
         let mode = match mode_str.as_str() {
             "plan" => PermissionMode::Plan,
@@ -287,25 +315,45 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         guard.next_task_seq += 1;
         let task_id = format!("agent-{seq}");
         let trace_id = format!("tr-agent-{seq}");
+
+        let (compacted_history, updated_summary, pinned_system, mem_report) =
+            guard.build_context_for_prompt(&conversation_id, &prompt, 6);
+        let pinned_facts_count = guard.memory_facts.len();
+
         let ctx = TraceContext::new(&trace_id, &task_id);
         guard.audit.append(
             &ctx,
             now_ms,
             "agent_started",
             format!(
-                "{{\"actor\":\"{}\",\"role\":\"{}\",\"model\":\"{}\",\"mode\":\"{}\"}}",
+                "{{\"actor\":\"{}\",\"role\":\"{}\",\"model\":\"{}\",\"mode\":\"{}\",\"conversation_id\":\"{}\"}}",
                 escape_json(&claims.sub),
                 role_to_str(claims.role),
                 escape_json(&plan.model_id),
-                escape_json(&mode_str)
+                escape_json(&mode_str),
+                escape_json(&conversation_id)
             ),
         );
-        (task_id, trace_id, plan.model_id, model_role.as_str().to_string(), claims.role, prompt, mode)
+        (
+            task_id,
+            trace_id,
+            plan.model_id,
+            model_role.as_str().to_string(),
+            claims.role,
+            prompt,
+            mode,
+            conversation_id,
+            compacted_history,
+            updated_summary,
+            pinned_system,
+            pinned_facts_count,
+            mem_report,
+        )
     };
 
     let cors_headers = match &cors_origin {
         Some(origin) => format!(
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n"
         ),
         None => String::new(),
     };
@@ -324,40 +372,65 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         &ts,
         "model_selected",
         &format!(
-            "{{\"role\":\"{}\",\"model\":\"{}\",\"agent_mode\":true}}",
+            "{{\"role\":\"{}\",\"model\":\"{}\",\"agent_mode\":true,\"conversation_id\":\"{}\"}}",
             escape_json(&role_str),
-            escape_json(&model_id)
+            escape_json(&model_id),
+            escape_json(&conversation_id)
+        ),
+    );
+    let _ = write_sse_chunk(
+        out,
+        &trace_id,
+        &task_id,
+        &ts,
+        "memory_status",
+        &format!(
+            "{{\"conversation_id\":\"{}\",\"tokens_before\":{},\"tokens_after\":{},\"budget_tokens\":{},\"utilization_pct\":{},\"tier\":\"{}\",\"compacted\":{},\"pinned_facts_count\":{}}}",
+            escape_json(&conversation_id),
+            mem_report.tokens_before,
+            mem_report.tokens_after,
+            mem_report.budget_tokens,
+            mem_report.utilization_pct,
+            escape_json(&mem_report.tier),
+            mem_report.compacted,
+            pinned_facts_count
         ),
     );
 
-    let mut messages = vec![
-        ChatMessage {
-            role: "system".into(),
-            content: AGENT_SYSTEM_PROMPT.into(),
-        },
-        ChatMessage {
-            role: "user".into(),
-            content: prompt.clone(),
-        },
-    ];
+    let system_prompt = match format_memory_system_prefix(pinned_system.as_deref(), &updated_summary) {
+        Some(prefix) => format!("{AGENT_SYSTEM_PROMPT}\n\n{prefix}"),
+        None => AGENT_SYSTEM_PROMPT.to_string(),
+    };
+    let mut messages = vec![ChatMessage {
+        role: "system".into(),
+        content: system_prompt,
+    }];
+    messages.extend(compacted_history);
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: prompt.clone(),
+    });
     let mut guard_loop = AgentLoopGuard::new(MAX_AGENT_TURNS);
     let mut created_artifacts: Vec<PathBuf> = Vec::new();
     let mut tool_calls_count: usize = 0;
+    let mut final_reply = String::new();
+    let mut cancelled = false;
 
     if !is_live_llm_enabled() {
-        let final_text = format!("[dry-run agent model={model_id}] {prompt}");
+        final_reply = format!("[dry-run agent model={model_id}] {prompt}");
         let _ = write_sse_chunk(
             out,
             &trace_id,
             &task_id,
             &ts,
             "token_delta",
-            &format!("{{\"delta\":\"{}\"}}", escape_json(&final_text)),
+            &format!("{{\"delta\":\"{}\"}}", escape_json(&final_reply)),
         );
     } else {
         for turn in 1..=MAX_AGENT_TURNS {
             if let Ok(st) = state.lock() {
                 if st.cancelled_tasks.contains(&task_id) {
+                    cancelled = true;
                     break;
                 }
             }
@@ -492,14 +565,14 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
                     content: format!("Tool `{}` result: {result_json}\nNow continue or provide the final answer to the user in plain Markdown.", call.tool),
                 });
             } else {
-                let final_text = reply;
+                final_reply = reply;
                 let _ = write_sse_chunk(
                     out,
                     &trace_id,
                     &task_id,
                     &ts,
                     "token_delta",
-                    &format!("{{\"delta\":\"{}\"}}", escape_json(&final_text)),
+                    &format!("{{\"delta\":\"{}\"}}", escape_json(&final_reply)),
                 );
                 break;
             }
@@ -510,6 +583,16 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         st.cancelled_tasks.remove(&task_id);
         if !created_artifacts.is_empty() {
             st.undo_paths.insert(task_id.clone(), created_artifacts);
+        }
+        if !final_reply.is_empty() && !cancelled {
+            let _ = st.record_exchange(
+                &conversation_id,
+                &prompt,
+                &final_reply,
+                Some(&updated_summary),
+                Some(&mem_report.tier),
+                current_unix_ms(),
+            );
         }
         let ext = st.egress.external_calls();
         let allowed = st.egress.allowed_local_calls();
@@ -533,9 +616,10 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         &ts,
         "task_completed",
         &format!(
-            "{{\"model\":\"{}\",\"tool_calls\":{tool_calls_count},\"task_id\":\"{}\"}}",
+            "{{\"model\":\"{}\",\"tool_calls\":{tool_calls_count},\"task_id\":\"{}\",\"conversation_id\":\"{}\"}}",
             escape_json(&model_id),
-            escape_json(&task_id)
+            escape_json(&task_id),
+            escape_json(&conversation_id)
         ),
     );
 }
