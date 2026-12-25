@@ -86,6 +86,18 @@ interface RequestOptions {
   rawText?: boolean;
 }
 
+let onUnauthorized: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
+function handleUnauthorizedIfNeeded(status: number, hadToken: boolean): void {
+  if (status === 401 && hadToken && onUnauthorized) {
+    onUnauthorized();
+  }
+}
+
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const { method = "GET", token = null, body = null, rawText = false } = opts;
   const headers: Record<string, string> = {};
@@ -121,6 +133,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     } catch {
       // keep HTTP status fallback
     }
+    handleUnauthorizedIfNeeded(response.status, Boolean(token));
     const err = new Error(detail) as Error & { status?: number };
     err.status = response.status;
     throw err;
@@ -266,6 +279,7 @@ export async function downloadArtifact(
     },
   );
   if (!response.ok) {
+    handleUnauthorizedIfNeeded(response.status, Boolean(token));
     throw new Error(`Download failed (HTTP ${response.status})`);
   }
   const blob = await response.blob();
@@ -318,6 +332,7 @@ export async function streamAgentRun(
   });
 
   if (!response.ok || !response.body) {
+    handleUnauthorizedIfNeeded(response.status, Boolean(token));
     let detail = `HTTP ${response.status}`;
     try {
       const text = await response.text();
@@ -379,6 +394,7 @@ export async function streamChat(
   });
 
   if (!response.ok || !response.body) {
+    handleUnauthorizedIfNeeded(response.status, Boolean(token));
     let detail = `HTTP ${response.status}`;
     try {
       const text = await response.text();
