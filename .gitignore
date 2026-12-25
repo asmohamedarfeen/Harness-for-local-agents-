@@ -35,6 +35,10 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
+# Rust
+rust_daemon/target/
+target/
+
 # Sovereign Runtime Artifacts, Audit Rollouts & Shadow Checkpoints
 artifacts/
 audit/rollouts/

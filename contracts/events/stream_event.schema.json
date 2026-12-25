@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "localcodex/contracts/events/stream_event.schema.json",
+  "title": "LocalCodex StreamEvent",
+  "description": "Typed stream-json event envelope shared across Rust daemon, CLI, and TypeScript Web UI.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "trace_id",
+    "task_id",
+    "timestamp",
+    "event",
+    "payload"
+  ],
+  "properties": {
+    "trace_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Correlation identifier across daemon, router, and worker calls."
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identifier of the task emitting this stream event."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "minLength": 1,
+      "description": "ISO-8601 UTC timestamp when the event was emitted."
+    },
+    "event": {
+      "type": "string",
+      "enum": [
+        "model_selected",
+        "thought_delta",
+        "tool_call",
+        "permission_ask",
+        "tool_result",
+        "artifact_ready",
+        "egress_snapshot",
+        "task_completed"
+      ]
+    },
+    "payload": {
+      "type": "object",
+      "oneOf": [
+        { "$ref": "#/$defs/ModelSelectedPayload" },
+        { "$ref": "#/$defs/ThoughtDeltaPayload" },
+        { "$ref": "#/$defs/ToolCallPayload" },
+        { "$ref": "#/$defs/PermissionAskPayload" },
+        { "$ref": "#/$defs/ToolResultPayload" },
+        { "$ref": "#/$defs/ArtifactReadyPayload" },
+        { "$ref": "#/$defs/EgressSnapshotPayload" },
+        { "$ref": "#/$defs/TaskCompletedPayload" }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "event": { "const": "model_selected" },
+        "payload": { "$ref": "#/$defs/ModelSelectedPayload" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "thought_delta" },
+        "payload": { "$ref": "#/$defs/ThoughtDeltaPayload" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "tool_call" },
+        "payload": { "$ref": "#/$defs/ToolCallPayload" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "permission_ask" },
+        "payload": { "$ref": "#/$defs/PermissionAskPayload" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "tool_result" },
+        "payload": { "$ref": "#/$defs/ToolResultPayload" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "artifact_ready" },
+        "payload": { "$ref": "#/$defs/ArtifactReadyPayload" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "egress_snapshot" },
+        "payload": { "$ref": "#/$defs/EgressSnapshotPayload" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "task_completed" },
+        "payload": { "$ref": "#/$defs/TaskCompletedPayload" }
+      }
+    }
+  ],
+  "$defs": {
+    "ModelSelectedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "model", "vram_gb"],
+      "properties": {
+        "role": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "vram_gb": { "type": "number", "minimum": 0 }
+      }
+    },
+    "ThoughtDeltaPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turn", "text"],
+      "properties": {
+        "turn": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" }
+      }
+    },
+    "ToolCallPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["call_id", "tool", "mode"],
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1 },
+        "tool": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string", "minLength": 1 }
+      }
+    },
+    "PermissionAskPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["call_id", "tool", "reason"],
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1 },
+        "tool": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ToolResultPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["call_id", "status", "summary"],
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string" },
+        "artifact_ref": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ArtifactReadyPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id", "filename", "qa_verified", "sha256"],
+      "properties": {
+        "artifact_id": { "type": "string", "minLength": 1 },
+        "filename": { "type": "string", "minLength": 1 },
+        "qa_verified": { "type": "boolean" },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "EgressSnapshotPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["external_calls", "allowed_local_calls", "blocked_attempts"],
+      "properties": {
+        "external_calls": { "type": "integer", "minimum": 0 },
+        "allowed_local_calls": { "type": "integer", "minimum": 0 },
+        "blocked_attempts": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TaskCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turns", "elapsed_ms", "audit_hash"],
+      "properties": {
+        "turns": { "type": "integer", "minimum": 0 },
+        "elapsed_ms": { "type": "integer", "minimum": 0 },
+        "audit_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}
