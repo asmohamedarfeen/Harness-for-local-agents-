@@ -1,0 +1,225 @@
+"""Unit tests for zero-egress sandbox runner and OOXML deliverable builders."""
+
+from __future__ import annotations
+
+import re
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from backend.deliverables.service import (
+    FORMULA_ERROR_TOKENS,
+    build_docx_approval_note,
+    build_xlsx_workbook,
+    check_xlsx_formulas,
+    dispatch_deliverables_action,
+    libreoffice_available,
+    sha256_file,
+)
+from backend.sandbox.service import (
+    build_docker_sandbox_cmd,
+    check_script_safety,
+    dispatch_sandbox_action,
+    run_python_calc,
+)
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class TestSandboxService(unittest.TestCase):
+    """Tests for Docker command hardening, static safety scanning, and isolated calc execution."""
+
+    def test_build_docker_sandbox_cmd_enforces_hardening_flags(self) -> None:
+        cmd = build_docker_sandbox_cmd(
+            script_path="/tmp/calc.py",
+            image="localcodex-sandbox:local",
+            memory_mb=1024,
+            cpus=1.5,
+            pids_limit=64,
+        )
+        self.assertEqual(cmd[0:2], ["docker", "run"])
+        for flag, value in (
+            ("--network", "none"),
+            ("--cap-drop", "ALL"),
+            ("--security-opt", "no-new-privileges"),
+            ("--memory", "1024m"),
+            ("--cpus", "1.5"),
+            ("--pids-limit", "64"),
+        ):
+            idx = cmd.index(flag)
+            self.assertEqual(cmd[idx + 1], value)
+        self.assertIn("--read-only", cmd)
+
+    def test_check_script_safety_blocks_forbidden_imports_and_calls(self) -> None:
+        for bad_code, expected in (
+            ("import socket\n", "socket"),
+            ("import requests\nrequests.get('http://example.com')\n", "requests"),
+            ("import os\nos.system('id')\n", "os.system"),
+            ("import shutil\nshutil.rmtree('/tmp/x')\n", "shutil.rmtree"),
+            ("import urllib.request\n", "urllib"),
+            ("import http.client\n", "http.client"),
+            ("import httpx\n", "httpx"),
+            ("import subprocess\n", "subprocess"),
+        ):
+            safe, violations = check_script_safety(bad_code)
+            self.assertFalse(safe, f"Expected unsafe for: {bad_code!r}")
+            self.assertTrue(any(expected in v for v in violations), violations)
+
+    def test_run_python_calc_executes_engineering_math(self) -> None:
+        code = (
+            "p = 15.0\n"
+            "r = 500.0\n"
+            "s = 138.0\n"
+            "e = 0.85\n"
+            "t_mm = (p * r) / (s * e - 0.6 * p)\n"
+            "print(f'{t_mm:.2f}')\n"
+        )
+        res = run_python_calc(code, timeout_s=5.0)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["rejected"])
+        self.assertFalse(res["timed_out"])
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["stdout"].strip(), "69.25")
+        self.assertGreaterEqual(res["duration_ms"], 0.0)
+
+    def test_run_python_calc_times_out_cleanly(self) -> None:
+        res = run_python_calc("import time\ntime.sleep(5)\n", timeout_s=0.15)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["timed_out"])
+        self.assertIsNone(res["exit_code"])
+
+    def test_run_python_calc_rejects_unsafe_script_without_executing(self) -> None:
+        res = run_python_calc("import socket\nprint('should_not_run')\n", timeout_s=5.0)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["rejected"])
+        self.assertEqual(res["stdout"], "")
+        self.assertIsNone(res["exit_code"])
+        self.assertTrue(any("socket" in v for v in res["violations"]))
+
+    def test_dispatch_sandbox_action(self) -> None:
+        safety = dispatch_sandbox_action("check_safety", {"code": "x = 1 + 1"})
+        self.assertTrue(safety["safe"])
+        self.assertEqual(safety["violations"], [])
+
+        cmd_res = dispatch_sandbox_action("docker_cmd", {"script_path": "/tmp/s.py"})
+        self.assertIn("none", cmd_res["command"])
+
+        calc_res = dispatch_sandbox_action("run_calc", {"code": "print(6 * 7)"})
+        self.assertTrue(calc_res["ok"])
+        self.assertEqual(calc_res["stdout"].strip(), "42")
+
+        with self.assertRaises(ValueError):
+            dispatch_sandbox_action("unknown_action", {})
+
+
+class TestDeliverablesService(unittest.TestCase):
+    """Tests for pure-stdlib DOCX/XLSX OOXML generation, formula QA, and SHA-256 sealing."""
+
+    def test_build_docx_approval_note_creates_valid_escaped_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "note.docx"
+            result = build_docx_approval_note(
+                output_path=out,
+                title="CDU-1 Line <A> & <B> Approval",
+                summary="Wall thickness < min & requires remediation.",
+                findings=[{"title": "TML-12", "severity": "HIGH", "detail": "3.2mm < 4.0mm"}],
+                references=["API-570 §7.1", "P&ID-CDU1-04"],
+                recommendation="Schedule turnaround repair.",
+            )
+            self.assertEqual(result["format"], "docx")
+            self.assertTrue(result["qa_verified"])
+            self.assertRegex(result["sha256"], SHA256_HEX_RE)
+            self.assertEqual(result["sha256"], sha256_file(out))
+
+            with zipfile.ZipFile(out, "r") as zf:
+                names = set(zf.namelist())
+                self.assertTrue({"[Content_Types].xml", "_rels/.rels", "word/document.xml"} <= names)
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+                self.assertIn("CDU-1 Line &lt;A&gt; &amp; &lt;B&gt; Approval", doc_xml)
+                self.assertIn("3.2mm &lt; 4.0mm", doc_xml)
+                self.assertIn("P&amp;ID-CDU1-04", doc_xml)
+
+    def test_build_xlsx_workbook_preserves_live_formula_and_passes_qa(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "corrosion.xlsx"
+            result = build_xlsx_workbook(
+                output_path=out,
+                sheet_name="Summary",
+                rows=[
+                    ["Item", "Loss (mm)"],
+                    ["TML-01", 1.2],
+                    ["TML-02", 0.8],
+                    ["Total", None],
+                ],
+                formulas={"B4": "SUM(B2:B3)"},
+            )
+            self.assertEqual(result["format"], "xlsx")
+            self.assertTrue(result["qa_verified"])
+            self.assertEqual(result["formula_count"], 1)
+            self.assertEqual(result["formula_errors"], [])
+            self.assertRegex(result["sha256"], SHA256_HEX_RE)
+
+            with zipfile.ZipFile(out, "r") as zf:
+                sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                self.assertIn("<f>SUM(B2:B3)</f>", sheet_xml)
+
+            qa = check_xlsx_formulas(out)
+            self.assertTrue(qa["qa_verified"])
+            self.assertEqual(qa["formula_count"], 1)
+
+    def test_build_xlsx_workbook_flags_formula_error_tokens(self) -> None:
+        self.assertIn("#DIV/0!", FORMULA_ERROR_TOKENS)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "broken.xlsx"
+            result = build_xlsx_workbook(
+                output_path=out,
+                sheet_name="Errors",
+                rows=[["Label", "Value"], ["Bad", 10]],
+                formulas={"B3": "#DIV/0!"},
+            )
+            self.assertFalse(result["qa_verified"])
+            self.assertEqual(result["formula_count"], 1)
+            self.assertEqual(result["formula_errors"][0]["token"], "#DIV/0!")
+
+    def test_libreoffice_available_returns_bool(self) -> None:
+        self.assertIsInstance(libreoffice_available(), bool)
+
+    def test_dispatch_deliverables_action(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docx_path = Path(tmpdir) / "approval.docx"
+            xlsx_path = Path(tmpdir) / "calc.xlsx"
+
+            docx_res = dispatch_deliverables_action(
+                "create_approval_note",
+                {
+                    "output_path": str(docx_path),
+                    "title": "Pump Seal Note",
+                    "summary": "Inspection complete.",
+                    "findings": [{"title": "Leak", "detail": "None"}],
+                },
+            )
+            self.assertTrue(docx_res["qa_verified"])
+            self.assertTrue(docx_path.exists())
+
+            xlsx_res = dispatch_deliverables_action(
+                "create_workbook",
+                {
+                    "output_path": str(xlsx_path),
+                    "sheet_name": "Rates",
+                    "rows": [["K", "V"], ["A", 2], ["B", 3]],
+                    "formulas": {"B4": "=SUM(B2:B3)"},
+                },
+            )
+            self.assertTrue(xlsx_res["qa_verified"])
+
+            verify_res = dispatch_deliverables_action("verify_workbook", {"path": str(xlsx_path)})
+            self.assertTrue(verify_res["qa_verified"])
+            self.assertEqual(verify_res["formula_count"], 1)
+
+            with self.assertRaises(ValueError):
+                dispatch_deliverables_action("unknown_action", {})
+
+
+if __name__ == "__main__":
+    unittest.main()

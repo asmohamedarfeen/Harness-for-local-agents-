@@ -2,10 +2,147 @@
 
 from __future__ import annotations
 
+import base64
 import logging
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
 
 from backend.ocr.repository import OcrRepository
 from backend.ocr.schemas import OcrExtractionBundle, OcrInspectRequest, PidTileSpec
+from backend.ocr.tiler import TagDetection, compute_overlapping_tiles, deduplicate_tags
+
+_MAGIC_SIGNATURES: tuple[tuple[bytes, str, frozenset[str]], ...] = (
+    (b"%PDF-", "application/pdf", frozenset({".pdf"})),
+    (b"\x89PNG\r\n\x1a\n", "image/png", frozenset({".png"})),
+    (b"\xff\xd8\xff", "image/jpeg", frozenset({".jpg", ".jpeg"})),
+    (b"II*\x00", "image/tiff", frozenset({".tif", ".tiff"})),
+    (b"MM\x00*", "image/tiff", frozenset({".tif", ".tiff"})),
+)
+
+
+def validate_upload_header(
+    data: bytes,
+    filename: str,
+    max_bytes: int = 50 * 1024 * 1024,
+) -> str:
+    """Validate uploaded file bytes against supported magic-byte signatures.
+
+    Supports PDF, PNG, JPEG, and TIFF headers. Rejects empty payloads,
+    oversized payloads, unknown signatures, and extension mismatches.
+
+    Returns:
+        Detected MIME type string.
+
+    Raises:
+        ValueError: If validation fails.
+    """
+    if not data:
+        raise ValueError("Uploaded file is empty")
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"Uploaded file size {len(data)} bytes exceeds limit of {max_bytes} bytes"
+        )
+
+    detected_mime: str | None = None
+    allowed_exts: frozenset[str] = frozenset()
+    for magic, mime, exts in _MAGIC_SIGNATURES:
+        if data.startswith(magic):
+            detected_mime = mime
+            allowed_exts = exts
+            break
+
+    if detected_mime is None:
+        raise ValueError(f"Unsupported or unrecognized file header for '{filename}'")
+
+    ext = Path(filename).suffix.lower()
+    if ext and ext not in allowed_exts:
+        raise ValueError(
+            f"Extension '{ext}' does not match detected content type '{detected_mime}'"
+        )
+
+    return detected_mime
+
+
+def should_escalate_to_vlm(
+    avg_confidence: float,
+    is_handwritten: bool = False,
+    has_complex_table: bool = False,
+    threshold: float = 0.80,
+) -> bool:
+    """Return True when a page should be routed to the local Vision-Language Model."""
+    return is_handwritten or has_complex_table or avg_confidence < threshold
+
+
+def dispatch_ocr_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch stateless pure-stdlib OCR actions for the worker runner."""
+    if action == "plan_pid_tiles":
+        tiles = compute_overlapping_tiles(
+            image_width=int(args["image_width"]),
+            image_height=int(args["image_height"]),
+            tile_size=int(args.get("tile_size", 1024)),
+            overlap_ratio=float(args.get("overlap_ratio", 0.15)),
+        )
+        return {
+            "tiles": [asdict(tile) for tile in tiles],
+            "count": len(tiles),
+        }
+
+    if action == "deduplicate_tags":
+        raw_detections = args.get("detections", [])
+        detections = [
+            TagDetection(
+                tag=str(item["tag"]),
+                tile_id=str(item["tile_id"]),
+                x=float(item.get("x", 0.0)),
+                y=float(item.get("y", 0.0)),
+                confidence=float(item.get("confidence", 0.0)),
+            )
+            for item in raw_detections
+        ]
+        deduped = deduplicate_tags(detections)
+        return {
+            "tags": deduped,
+            "count": len(deduped),
+        }
+
+    if action == "route_page":
+        has_selectable_text = bool(args.get("has_selectable_text", False))
+        avg_confidence = float(args.get("avg_confidence", 1.0))
+        is_handwritten = bool(args.get("is_handwritten", False))
+        has_complex_table = bool(args.get("has_complex_table", False))
+        threshold = float(args.get("threshold", 0.80))
+
+        escalate = should_escalate_to_vlm(
+            avg_confidence=avg_confidence,
+            is_handwritten=is_handwritten,
+            has_complex_table=has_complex_table,
+            threshold=threshold,
+        )
+        if has_selectable_text and not escalate:
+            engine = "digital"
+        elif escalate:
+            engine = "vlm"
+        else:
+            engine = "ocr"
+        return {
+            "engine": engine,
+            "escalate_vlm": escalate,
+        }
+
+    if action == "validate_magic":
+        header_b64 = str(args["header_b64"])
+        filename = str(args["filename"])
+        max_bytes = int(args.get("max_bytes", 50 * 1024 * 1024))
+        raw = base64.b64decode(header_b64, validate=True)
+        mime_type = validate_upload_header(raw, filename, max_bytes=max_bytes)
+        return {
+            "valid": True,
+            "mime_type": mime_type,
+            "filename": filename,
+        }
+
+    raise ValueError(f"Unsupported OCR action: {action!r}")
 
 
 class OcrService:
