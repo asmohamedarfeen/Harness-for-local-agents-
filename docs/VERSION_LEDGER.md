@@ -10,3 +10,7 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `f243291` | 2026-12-25 | `docs/stages-roadmap` | `0.1.0` | docs(stages): add build roadmap and Stage 0/1 implementation plan |
 | `688ddf1` | 2026-12-25 | `feat/stage-0-1-contracts-and-rust-r1` | `0.2.0` | feat(contracts): add stream-json and worker RPC schemas (Stage 0) |
 | `c948330` | 2026-12-25 | `feat/stage-0-1-contracts-and-rust-r1` | `0.2.0` | feat(r1): add pure-std rust_daemon workspace with core, sovereignty, audit, and policy crates |
+| `4b14cb7` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.2.0` | docs(stage-2): add progress.1 log and Stage 2 implementation plan |
+| `0757510` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | feat(router): add lc-router with profile loader, role classifier, and VRAM swap lock |
+| `be0882a` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | feat(agent): add lc-agent loop engine, state machine, and 3-tier local compactor |
+| `c056ad3` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | feat(server): add lc-server loopback daemon with HMAC-SHA256 JWT, RBAC, and SSE |

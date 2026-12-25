@@ -4,6 +4,15 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Stage 2 — Rust R2 Manager Daemon, Model Router & Agent Loop (`rust_daemon/`):** Built 100% pure Rust `std` (Option B — zero external downloads, clean upgrade path to `axum`/`tokio` later):
+  - `lc-router`: Full YAML loader for all 4 hardware profiles (`metal-24gb`, `cuda-24gb`, `cuda-48gb`, `cuda-80gb`), deterministic task→role classifier, VRAM swap lock (`single_active_heavy` vs `concurrent_resident`), and local-only `/v1/chat/completions` HTTP/1.1 client with `supports_tools: false` structured-JSON fallback and `EgressCounter` enforcement.
+  - `lc-agent`: 11-state task state machine, static-first prompt assembler, 3-tier local context compactor (55% / 70% / 82%), 6 eager core tools + lazy MCP catalog + `partition_batch`, 20-turn cap, 3x repeated-error circuit breaker, and `lc-policy` + `lc-audit` harness evaluation.
+  - `lc-server`: Runnable loopback-only (`127.0.0.1`) HTTP/1.1 + SSE daemon with pure-Rust RFC 2104 HMAC-SHA256 JWT (`LC_JWT_SECRET` from env, fail-closed), RBAC-enforced endpoints (`/api/health`, `/api/auth/login`, `/api/models`, `/api/tasks`, `/api/tasks/{id}/approve`, `/api/tasks/{id}/events`, `/api/audit/events`, `/api/network/status`), and ephemeral loopback integration tests.
+- **Docs:** Added `docs/progress/` (`progress.1-2026-12-25-1116.md`) and `docs/plans/2026-12-25-stage-2-daemon-router-agent.md`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
