@@ -1,0 +1,9 @@
+[package]
+name = "lc-audit"
+version = "0.1.0"
+edition = "2021"
+description = "Tamper-evident SHA-256 hash-chained JSONL audit log for LocalCodex."
+
+[dependencies]
+lc-core = { path = "../lc-core" }
+lc-sovereignty = { path = "../lc-sovereignty" }
