@@ -215,7 +215,7 @@ flowchart LR
 - [x] **Stage 0** — Lock Structure 2+ & `contracts/` JSON schemas
 - [x] **Stage 1** — `rust_daemon/` R1 pure `std` crates (`lc-core`, `lc-sovereignty`, `lc-audit`, `lc-policy`)
 - [x] **Stage 2** — `lc-server`, `lc-router`, `lc-agent` + Metal/CUDA YAML auto-selection
-- [ ] **Stage 3** — `lc-cli` thin terminal test harness (`stream-json`)
+- [x] **Stage 3** — `lc-cli` thin terminal test harness (`stream-json`)
 - [ ] **Stage 4** — Python specialist workers (`ocr`, `rag`, `sandbox`, `deliverables`) + retire duplicate Python control-plane stubs
 - [ ] **Stage 5** — Offline React Web UI Workbench + Live Zero-Egress Proof + Wi-Fi OFF demo
 - [ ] **Stage 6** — Model Optimizer, multi-replica Load Balancer & CUDA scale-up

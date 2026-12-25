@@ -14,3 +14,6 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `0757510` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | feat(router): add lc-router with profile loader, role classifier, and VRAM swap lock |
 | `be0882a` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | feat(agent): add lc-agent loop engine, state machine, and 3-tier local compactor |
 | `c056ad3` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | feat(server): add lc-server loopback daemon with HMAC-SHA256 JWT, RBAC, and SSE |
+| `aa2789a` | 2026-12-25 | `feat/stage-2-daemon-router-agent` | `0.3.0` | chore(release): bump version to 0.3.0 and update ledger |
+| `a3831e2` | 2026-12-25 | `feat/stage-3-cli` | `0.3.0` | docs(stage-3): add progress.2 log and Stage 3 CLI plan |
+| `a1fc4b3` | 2026-12-25 | `feat/stage-3-cli` | `0.4.0` | feat(cli): add pure-std lc-cli thin client for lc-server |

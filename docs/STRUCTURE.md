@@ -22,7 +22,8 @@ Harness-for-local-agents-/
 │       ├── lc-policy/                # (R1) 6-stage deny-first policy gate mirroring config/policy.yaml
 │       ├── lc-router/                # (R2) Profile loader, role classifier, VRAM swap lock, local HTTP client
 │       ├── lc-agent/                 # (R2) Task state machine, 3-tier compactor, eager/lazy tools, loop guard
-│       └── lc-server/                # (R2) Loopback HTTP/1.1 + SSE daemon, HMAC-SHA256 JWT, RBAC routes
+│       ├── lc-server/                # (R2) Loopback HTTP/1.1 + SSE daemon, HMAC-SHA256 JWT, RBAC routes
+│       └── lc-cli/                   # (R3) Thin static CLI speaking stream-json to lc-server
 ├── contracts/                        # SINGLE SOURCE OF TRUTH (Rust <-> Python <-> TypeScript)
 │   ├── README.md
 │   ├── events/                       # stream_event.schema.json (Draft 2020-12)

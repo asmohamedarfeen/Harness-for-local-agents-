@@ -4,6 +4,13 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-25
+
+### Added
+- **Stage 3 â€” Thin Local CLI (`rust_daemon/crates/lc-cli`):** Pure Rust `std` static CLI speaking strictly to `lc-server` over loopback HTTP/1.1 + SSE (`stream-json`) with `lc_sovereignty::validate_local_url` enforcement before every socket open.
+  - Subcommands: `health`, `login`, `models`, `run`, `approve`, `audit`, `egress` (+ `--url`, `--json` flags).
+- **Docs:** Added `docs/progress/progress.2-2026-12-25-1125.md` and `docs/plans/2026-12-25-stage-3-cli.md`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
