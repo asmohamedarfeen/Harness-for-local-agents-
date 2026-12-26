@@ -321,7 +321,7 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         let pinned_facts_count = guard.memory_facts.len();
 
         let ctx = TraceContext::new(&trace_id, &task_id);
-        guard.audit.append(
+        guard.append_audit(
             &ctx,
             now_ms,
             "agent_started",

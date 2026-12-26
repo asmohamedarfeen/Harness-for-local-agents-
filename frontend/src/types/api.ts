@@ -17,11 +17,20 @@ export interface LoginResponse {
   username: string;
 }
 
+export interface AuthMeResponse {
+  username: string;
+  role: UserRole;
+  exp_unix_s?: number;
+}
+
 export interface HealthResponse {
   status: string;
   version: string;
   profile_id: string;
   external_calls: number;
+  dev_auth?: boolean;
+  audit_persisted?: boolean;
+  audit_count?: number;
 }
 
 export interface NetworkStatus {

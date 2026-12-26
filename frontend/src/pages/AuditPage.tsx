@@ -11,8 +11,8 @@ import {
   SearchIcon,
   ShieldIcon,
 } from "../components/Icons";
-import { getAuditEvents, getComplianceReport } from "../services/api";
-import type { AuditEvent, AuditResponse, Session } from "../types/api";
+import { getAuditEvents, getComplianceReport, getHealth } from "../services/api";
+import type { AuditEvent, AuditResponse, HealthResponse, Session } from "../types/api";
 
 interface AuditPageProps {
   session: Session;
@@ -135,6 +135,7 @@ function renderJsonNode(value: unknown, indent = 0): ReactNode {
 
 export function AuditPage({ session }: AuditPageProps) {
   const [data, setData] = useState<AuditResponse | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
   const [report, setReport] = useState<{ report: Record<string, unknown>; report_sha256: string } | null>(null);
   const [reportRaw, setReportRaw] = useState(false);
   const [query, setQuery] = useState("");
@@ -149,7 +150,12 @@ export function AuditPage({ session }: AuditPageProps) {
     setError("");
     setLoading(true);
     try {
-      setData(await getAuditEvents(session.token));
+      const [auditRes, healthRes] = await Promise.all([
+        getAuditEvents(session.token),
+        getHealth().catch(() => null),
+      ]);
+      setData(auditRes);
+      if (healthRes) setHealth(healthRes);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to load audit ledger.");
     } finally {
@@ -234,29 +240,36 @@ export function AuditPage({ session }: AuditPageProps) {
 
       {/* Sharp 3-cell Integrity Bar */}
       <section className="surface-card grid grid-cols-1 divide-y divide-[#e4e4e7] sm:grid-cols-3 sm:divide-x sm:divide-y-0">
-        <div className="flex items-center justify-between px-4 py-3">
+        <div className="flex items-center justify-between gap-2 px-4 py-3">
           <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[#71717a]">Chain</span>
-          {data ? (
-            data.valid ? (
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 text-[11px] font-semibold text-[#166534]">
-                <span className="animate-soft-pulse h-1.5 w-1.5 rounded-full bg-[#166534]" />
-                Verified
-              </span>
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            {health?.audit_persisted && (
+              <Badge tone="neutral" className="font-mono-data px-1.5 py-0.5 text-[10px]">
+                Persisted · JSONL
+              </Badge>
+            )}
+            {data ? (
+              data.valid ? (
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 text-[11px] font-semibold text-[#166534]">
+                  <span className="animate-soft-pulse h-1.5 w-1.5 rounded-full bg-[#166534]" />
+                  Verified
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2 py-0.5 text-[11px] font-semibold text-[#991b1b]">
+                  <span className="animate-soft-pulse h-1.5 w-1.5 rounded-full bg-[#991b1b]" />
+                  Invalid
+                </span>
+              )
+            ) : error ? (
+              <Badge tone="yellow" dot>Restricted</Badge>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2 py-0.5 text-[11px] font-semibold text-[#991b1b]">
-                <span className="animate-soft-pulse h-1.5 w-1.5 rounded-full bg-[#991b1b]" />
-                Invalid
-              </span>
-            )
-          ) : error ? (
-            <Badge tone="yellow" dot>Restricted</Badge>
-          ) : (
-            <Badge tone="neutral" dot>Loading</Badge>
-          )}
+              <Badge tone="neutral" dot>Loading</Badge>
+            )}
+          </div>
         </div>
         <div className="flex items-center justify-between px-4 py-3">
           <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[#71717a]">Events</span>
-          <span className="font-mono-data text-[14px] font-semibold text-[#09090b]">{data?.count ?? 0}</span>
+          <span className="font-mono-data text-[14px] font-semibold text-[#09090b]">{data?.count ?? health?.audit_count ?? 0}</span>
         </div>
         <div className="flex items-center justify-between gap-2 px-4 py-3">
           <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[#71717a]">Head Hash</span>

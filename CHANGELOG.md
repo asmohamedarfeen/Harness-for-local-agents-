@@ -4,6 +4,18 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 1 (`P3.1`): Hardened Auth & Persistent Audit Chain (`v2.5.0`):**
+  - Added pure-Rust `std` **PBKDF2-HMAC-SHA256** (100,000 iterations, random 16-byte OS salt, constant-time compare), `UserStore` (`data/auth/users.json`, atomic `.tmp` → `rename`), and `RevocationList` (`data/auth/revoked_jtis.json`) in `rust_daemon/crates/lc-server/src/auth.rs`.
+  - Extended `JwtClaims` with `jti` (`issue_jwt` auto-generates random 16-byte hex `jti`); `require_auth` now rejects revoked tokens with `401`.
+  - Changed `lc-server` default auth mode to **`LC_DEV_AUTH=0`** (password required, caller-supplied `role` ignored, server-bound role enforced). Initial admin bootstrap via `LC_ADMIN_USER` / `LC_ADMIN_PASSWORD`. Explicit `LC_DEV_AUTH=1` enables quick role pills for local dev.
+  - Added `POST /api/auth/logout`, `GET /api/auth/me`, and `POST /api/auth/users` (`admin`-only); exposed `dev_auth`, `audit_persisted`, and `audit_count` on `GET /api/health`.
+  - Added `AuditChain::load_or_create`, `append_single_to_file` (`flush` + `sync_all`), and `append_persisted` in `rust_daemon/crates/lc-audit/src/lib.rs`, wired into `AppState::with_stage1_storage` (`data/audit/audit.jsonl`) with fail-closed startup verification.
+  - Updated `LoginPage.tsx` (password form + conditional dev quick pills), `AppLayout.tsx` (server-side logout revocation), `AuditPage.tsx` (`Persisted · JSONL` badge), `api.ts`, and `types/api.ts`.
+  - Added **10 new Rust tests** (3 in `lc-audit`, 7 in `lc-server` including end-to-end restart survival and 1-byte tamper fail-closed verification); **84/84 Rust workspace tests passing**.
+
 ## [2.4.0] - 2026-12-25
 
 ### Added

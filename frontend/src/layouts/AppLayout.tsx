@@ -16,6 +16,7 @@ import {
   SidebarIcon,
   WorkbenchIcon,
 } from "../components/Icons";
+import { logout } from "../services/api";
 import type { AppView, NetworkStatus, Session } from "../types/api";
 
 interface AppLayoutProps {
@@ -269,7 +270,9 @@ export function AppLayout({
             )}
             <button
               type="button"
-              onClick={onSignOut}
+              onClick={() => {
+                void logout(session.token).finally(() => onSignOut());
+              }}
               title="Sign out"
               aria-label="Sign out"
               className="btn-press btn-ghost flex h-7 w-7 shrink-0 items-center justify-center"

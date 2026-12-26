@@ -25,6 +25,7 @@ const ROLE_OPTIONS: Array<{
 
 export function LoginPage({ onLogin }: LoginPageProps) {
   const [username, setUsername] = useState("operator");
+  const [password, setPassword] = useState("");
   const [role, setRole] = useState<UserRole>("admin");
   const [apiUrl, setApiUrl] = useState(getApiBaseUrl());
   const [daemonState, setDaemonState] = useState<
@@ -71,9 +72,15 @@ export function LoginPage({ onLogin }: LoginPageProps) {
 
     const cleanUser = username.trim();
     const cleanUrl = apiUrl.trim();
+    const isDevAuth = health?.dev_auth === true;
+    const effectiveRole: UserRole = isDevAuth ? role : "engineer";
 
     if (!cleanUser) {
       setError("Enter a username.");
+      return;
+    }
+    if (!isDevAuth && !password) {
+      setError("Enter your password.");
       return;
     }
     if (!isLoopbackOrPrivateUrl(cleanUrl)) {
@@ -84,10 +91,10 @@ export function LoginPage({ onLogin }: LoginPageProps) {
     setSubmitting(true);
     try {
       setApiBaseUrl(cleanUrl);
-      const data = await login(cleanUser, role);
+      const data = await login(cleanUser, effectiveRole, password || undefined);
       onLogin({
         username: data.username || cleanUser,
-        role: data.role || role,
+        role: data.role || effectiveRole,
         token: data.token,
         apiBaseUrl: cleanUrl.replace(/\/+$/, ""),
       });
@@ -100,6 +107,7 @@ export function LoginPage({ onLogin }: LoginPageProps) {
     }
   }
 
+  const isDevAuth = health?.dev_auth === true;
   const activeRole = ROLE_OPTIONS.find((opt) => opt.value === role);
 
   return (
@@ -187,41 +195,72 @@ export function LoginPage({ onLogin }: LoginPageProps) {
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[12px] font-medium text-[#27272a]">
-                  Role
-                </span>
-                {activeRole && (
+                <label
+                  htmlFor="login-password"
+                  className="block text-[12px] font-medium text-[#27272a]"
+                >
+                  Password
+                </label>
+                {isDevAuth ? (
                   <span className="font-mono-data text-[10.5px] text-[#71717a]">
-                    {activeRole.hint}
+                    optional in dev mode
+                  </span>
+                ) : (
+                  <span className="font-mono-data inline-flex items-center gap-1 rounded-full border border-[#e4e4e7] bg-[#f4f4f5] px-2 py-[1px] text-[10px] font-medium text-[#52525b]">
+                    Password auth enforced
                   </span>
                 )}
               </div>
-              <div
-                className="surface-inset grid grid-cols-3 gap-1 p-1"
-                role="radiogroup"
-                aria-label="Role"
-              >
-                {ROLE_OPTIONS.map((opt) => {
-                  const selected = role === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      onClick={() => setRole(opt.value)}
-                      className={`btn-press rounded-[6px] py-1.5 text-[12px] font-medium transition-all ${
-                        selected
-                          ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08),0_0_0_1px_rgba(9,9,11,0.05)]"
-                          : "text-[#52525b] hover:text-[#09090b]"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
+              <input
+                id="login-password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={isDevAuth ? "Optional" : "Enter password"}
+                className="input-archival w-full px-3 py-2 text-[13px]"
+              />
             </div>
+
+            {isDevAuth && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-medium text-[#27272a]">
+                    Role
+                  </span>
+                  {activeRole && (
+                    <span className="font-mono-data text-[10.5px] text-[#71717a]">
+                      {activeRole.hint} · passwordless dev
+                    </span>
+                  )}
+                </div>
+                <div
+                  className="surface-inset grid grid-cols-3 gap-1 p-1"
+                  role="radiogroup"
+                  aria-label="Role"
+                >
+                  {ROLE_OPTIONS.map((opt) => {
+                    const selected = role === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => setRole(opt.value)}
+                        className={`btn-press rounded-[6px] py-1.5 text-[12px] font-medium transition-all ${
+                          selected
+                            ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08),0_0_0_1px_rgba(9,9,11,0.05)]"
+                            : "text-[#52525b] hover:text-[#09090b]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">

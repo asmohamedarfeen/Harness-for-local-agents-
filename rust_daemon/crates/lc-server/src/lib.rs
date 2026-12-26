@@ -22,7 +22,9 @@ use lc_sovereignty::EgressCounter;
 pub use agent::{handle_agent_run, parse_tool_call, ParsedToolCall};
 pub use auth::{
     base64url_decode, base64url_encode, constant_time_eq, extract_json_bool, extract_json_string,
-    extract_json_u64, hmac_sha256, issue_jwt, role_from_str, role_to_str, verify_jwt, JwtClaims,
+    extract_json_u64, hash_password, hmac_sha256, issue_jwt, issue_jwt_with_jti,
+    pbkdf2_hmac_sha256, role_from_str, role_to_str, verify_jwt, verify_password, JwtClaims,
+    RevocationList, StoredUser, UserStore,
 };
 pub use memory::{
     compact_conversation_messages, compute_utilization_pct, derive_title, estimate_messages_tokens,
@@ -46,6 +48,10 @@ pub struct ChatMessage {
 pub struct AppState {
     pub router: ModelRouter,
     pub audit: AuditChain,
+    pub audit_path: Option<PathBuf>,
+    pub user_store: UserStore,
+    pub revocations: RevocationList,
+    pub dev_auth: bool,
     pub egress: EgressCounter,
     pub jwt_secret: Vec<u8>,
     pub tasks: Vec<TaskRecord>,
@@ -96,11 +102,17 @@ pub fn format_memory_system_prefix(pinned: Option<&str>, summary: &str) -> Optio
 
 impl AppState {
     /// Creates a new in-memory [`AppState`] initialized with `profile` and `jwt_secret`.
+    /// Note: defaults `dev_auth: true` for isolated in-memory unit tests; `main.rs` explicitly
+    /// enforces `LC_DEV_AUTH=0` default via [`Self::with_stage1_storage`].
     pub fn new(profile: HardwareProfile, jwt_secret: Vec<u8>) -> Self {
         let default_budget_tokens = derive_budget_tokens(&profile);
         Self {
             router: ModelRouter::new(profile),
             audit: AuditChain::new(),
+            audit_path: None,
+            user_store: UserStore::in_memory(),
+            revocations: RevocationList::in_memory(),
+            dev_auth: true,
             egress: EgressCounter::new(),
             jwt_secret,
             tasks: Vec::new(),
@@ -113,6 +125,51 @@ impl AppState {
             cancelled_tasks: HashSet::new(),
             undo_paths: HashMap::new(),
             next_task_seq: 1,
+        }
+    }
+
+    /// Creates a persistent [`AppState`] with durable audit JSONL, user store, JWT revocation
+    /// list, and memory store. Fails closed if the audit chain is tampered or malformed.
+    pub fn with_stage1_storage(
+        profile: HardwareProfile,
+        jwt_secret: Vec<u8>,
+        memory_dir: PathBuf,
+        audit_path: PathBuf,
+        auth_dir: PathBuf,
+        dev_auth: bool,
+    ) -> Result<Self, LcError> {
+        let audit = AuditChain::load_or_create(&audit_path)?;
+        let user_store = UserStore::load_or_create(auth_dir.join("users.json"))?;
+        let revocations = RevocationList::load_or_create(auth_dir.join("revoked_jtis.json"))?;
+        let mut state = Self::with_memory_dir(profile, jwt_secret, memory_dir);
+        state.audit = audit;
+        state.audit_path = Some(audit_path);
+        state.user_store = user_store;
+        state.revocations = revocations;
+        state.dev_auth = dev_auth;
+        Ok(state)
+    }
+
+    /// Appends an audit event in memory and flushes it atomically to JSONL when configured.
+    pub fn append_audit(
+        &mut self,
+        ctx: &lc_core::TraceContext,
+        timestamp_ms: u64,
+        event_type: impl Into<String>,
+        payload: impl Into<String>,
+    ) {
+        if let Some(path) = self.audit_path.clone() {
+            if let Err(e) = self
+                .audit
+                .append_persisted(ctx, timestamp_ms, event_type, payload, &path)
+            {
+                eprintln!(
+                    "ERROR: failed persisting audit record to '{}': {e}",
+                    path.display()
+                );
+            }
+        } else {
+            self.audit.append(ctx, timestamp_ms, event_type, payload);
         }
     }
 
@@ -504,14 +561,13 @@ mod tests {
 
     #[test]
     fn test_jwt_issue_verify_and_rejections() {
-        let claims = JwtClaims {
-            sub: "alice".into(),
-            role: Role::Admin,
-            exp_unix_s: 2_000_000_000,
-        };
+        let claims = JwtClaims::new("alice", Role::Admin, 2_000_000_000);
         let token = issue_jwt(&claims, TEST_JWT_SECRET).expect("issue valid jwt");
         let verified = verify_jwt(&token, TEST_JWT_SECRET, 1_999_999_000).expect("verify ok");
-        assert_eq!(verified, claims);
+        assert_eq!(verified.sub, claims.sub);
+        assert_eq!(verified.role, claims.role);
+        assert_eq!(verified.exp_unix_s, claims.exp_unix_s);
+        assert!(!verified.jti.is_empty());
 
         // Empty secret rejected.
         assert!(matches!(
@@ -705,11 +761,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let tok = issue_jwt(
-            &JwtClaims {
-                sub: "alice".into(),
-                role: Role::Admin,
-                exp_unix_s: now_s + 3600,
-            },
+            &JwtClaims::new("alice", Role::Admin, now_s + 3600),
             TEST_JWT_SECRET,
         )
         .expect("issue jwt");
@@ -748,20 +800,12 @@ mod tests {
             .unwrap()
             .as_secs();
         let eng_tok = issue_jwt(
-            &JwtClaims {
-                sub: "bob".into(),
-                role: Role::Engineer,
-                exp_unix_s: now_s + 3600,
-            },
+            &JwtClaims::new("bob", Role::Engineer, now_s + 3600),
             TEST_JWT_SECRET,
         )
         .unwrap();
         let adm_tok = issue_jwt(
-            &JwtClaims {
-                sub: "alice".into(),
-                role: Role::Admin,
-                exp_unix_s: now_s + 3600,
-            },
+            &JwtClaims::new("alice", Role::Admin, now_s + 3600),
             TEST_JWT_SECRET,
         )
         .unwrap();
@@ -916,20 +960,12 @@ mod tests {
             .unwrap()
             .as_secs();
         let eng_tok = issue_jwt(
-            &JwtClaims {
-                sub: "eng".into(),
-                role: Role::Engineer,
-                exp_unix_s: now_s + 3600,
-            },
+            &JwtClaims::new("eng", Role::Engineer, now_s + 3600),
             TEST_JWT_SECRET,
         )
         .unwrap();
         let rev_tok = issue_jwt(
-            &JwtClaims {
-                sub: "rev".into(),
-                role: Role::Reviewer,
-                exp_unix_s: now_s + 3600,
-            },
+            &JwtClaims::new("rev", Role::Reviewer, now_s + 3600),
             TEST_JWT_SECRET,
         )
         .unwrap();
@@ -1099,5 +1135,179 @@ mod tests {
         assert!(del_fact.body.contains("\"deleted\":true"));
 
         let _ = std::fs::remove_dir_all(&mem_dir);
+    }
+
+    #[test]
+    fn test_stage1_hardened_auth_revocation_and_persistent_audit() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("lc_stage1_{}_{nanos}", std::process::id()));
+        let mem_dir = root.join("memory");
+        let auth_dir = root.join("auth");
+        let audit_path = root.join("audit").join("audit.jsonl");
+
+        let mut app = AppState::with_stage1_storage(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+            mem_dir.clone(),
+            audit_path.clone(),
+            auth_dir.clone(),
+            false,
+        )
+        .expect("init stage1 storage");
+        app.user_store
+            .upsert_user("alice", Role::Admin, "AdminPass#123", 100)
+            .expect("seed admin");
+        app.user_store
+            .upsert_user("bob", Role::Engineer, "EngPass#123", 100)
+            .expect("seed engineer");
+        let state = Arc::new(Mutex::new(app));
+
+        let make_req = |method: &str, path: &str, tok: Option<&str>, body: &str| HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: tok
+                .map(|t| vec![("Authorization".into(), format!("Bearer {t}"))])
+                .unwrap_or_default(),
+            body: body.into(),
+        };
+
+        // Health reports hardened auth and persisted audit.
+        let health = route_request(&state, &make_req("GET", "/api/health", None, ""));
+        assert_eq!(health.status, 200);
+        assert!(health.body.contains("\"dev_auth\":false"));
+        assert!(health.body.contains("\"audit_persisted\":true"));
+
+        // Passwordless & wrong-password login fail with 401.
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req("POST", "/api/auth/login", None, r#"{"username":"alice","role":"admin"}"#)
+            )
+            .status,
+            401
+        );
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req(
+                    "POST",
+                    "/api/auth/login",
+                    None,
+                    r#"{"username":"alice","password":"wrong","role":"admin"}"#
+                )
+            )
+            .status,
+            401
+        );
+
+        // Engineer supplying role="admin" still receives server-bound role="engineer".
+        let bob_login = route_request(
+            &state,
+            &make_req(
+                "POST",
+                "/api/auth/login",
+                None,
+                r#"{"username":"bob","password":"EngPass#123","role":"admin"}"#,
+            ),
+        );
+        assert_eq!(bob_login.status, 200);
+        assert!(bob_login.body.contains("\"role\":\"engineer\""));
+        let bob_tok = extract_json_string(&bob_login.body, "token").unwrap();
+
+        // Non-admin cannot create users -> 403.
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req(
+                    "POST",
+                    "/api/auth/users",
+                    Some(&bob_tok),
+                    r#"{"username":"eve","password":"EvePass#123","role":"admin"}"#
+                )
+            )
+            .status,
+            403
+        );
+
+        // Admin login + create reviewer user -> 201.
+        let alice_login = route_request(
+            &state,
+            &make_req(
+                "POST",
+                "/api/auth/login",
+                None,
+                r#"{"username":"alice","password":"AdminPass#123"}"#,
+            ),
+        );
+        assert_eq!(alice_login.status, 200);
+        let alice_tok = extract_json_string(&alice_login.body, "token").unwrap();
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req(
+                    "POST",
+                    "/api/auth/users",
+                    Some(&alice_tok),
+                    r#"{"username":"carol","password":"CarolPass#123","role":"reviewer"}"#
+                )
+            )
+            .status,
+            201
+        );
+
+        // Logout revokes token jti -> /api/auth/me returns 401.
+        assert_eq!(
+            route_request(&state, &make_req("GET", "/api/auth/me", Some(&bob_tok), "")).status,
+            200
+        );
+        assert_eq!(
+            route_request(&state, &make_req("POST", "/api/auth/logout", Some(&bob_tok), ""))
+                .status,
+            200
+        );
+        assert_eq!(
+            route_request(&state, &make_req("GET", "/api/auth/me", Some(&bob_tok), "")).status,
+            401
+        );
+
+        let expected_events = state.lock().unwrap().audit.records().len();
+        assert!(expected_events >= 5);
+        drop(state);
+
+        // Restart from disk: audit chain & revocations survive.
+        let restarted = AppState::with_stage1_storage(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+            mem_dir,
+            audit_path.clone(),
+            auth_dir,
+            false,
+        )
+        .expect("reload stage1 storage");
+        assert_eq!(restarted.audit.records().len(), expected_events);
+        assert!(restarted.audit.verify_all().is_ok());
+        let bob_claims = verify_jwt(&bob_tok, TEST_JWT_SECRET, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).unwrap();
+        assert!(restarted.revocations.is_revoked(&bob_claims.jti));
+
+        // Flip 1 byte in audit.jsonl -> fail closed on reload.
+        let raw = std::fs::read_to_string(&audit_path).unwrap();
+        let tampered = raw.replacen("auth_login_ok", "auth_login_xx", 1);
+        std::fs::write(&audit_path, tampered).unwrap();
+        let err = AppState::with_stage1_storage(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+            root.join("memory2"),
+            audit_path,
+            root.join("auth2"),
+            false,
+        )
+        .expect_err("tampered audit must fail closed");
+        assert!(matches!(err, LcError::AuditTampered(_)));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
