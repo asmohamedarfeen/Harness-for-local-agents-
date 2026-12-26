@@ -1,275 +1,148 @@
-# LocalCodex — Sovereign On-Premise Agentic AI Workbench
+# LocalCodex — Sovereign On-Premise Agentic AI Workbench (`v3.0.0`)
 
 LocalCodex is the reference implementation for **MRPL Problem Statement 26117**:
-a sovereign, on-premise agentic AI workbench for confidential industrial work.
-It combines a Rust control plane, isolated Python specialist workers, an
-offline-first browser workbench, hardware-specific model profiles, and
-deny-first policy/audit controls.
+a sovereign, air-gapped, on-premise agentic AI workbench for confidential
+industrial engineering and operations. It combines a pure-Rust control plane
+(`lc-server`), isolated Python specialist workers, a React + TypeScript + Vite +
+Tailwind v4 browser workbench, hardware-aware local model profiles, and
+deny-first security, policy, and tamper-evident audit controls.
 
-The current MVP is designed for **loopback-only local operation**. It does not
-require a cloud account, CDN, Google Fonts, npm packages, or an external API.
+> **Zero External Dependencies:** LocalCodex runs 100% on loopback (`127.0.0.1`)
+> or an internal air-gapped Compose network with zero cloud APIs, zero external
+> CDNs, zero Google Fonts, and zero hidden telemetry (`external_calls == 0`).
 
-## What the project contains
+---
 
-| Area | Purpose |
-| --- | --- |
-| `rust_daemon/` | Pure-Rust HTTP/1.1 + SSE daemon, local CLI, model router, agent state machine, policy, audit chain, and sovereignty checks |
-| `frontend/` | Zero-build, native ES-module browser UI with REST/SSE clients |
-| `backend/` | Python OCR, RAG, sandbox, and deliverable specialist workers |
-| `contracts/` | Shared JSON schemas for stream events and worker RPC |
-| `config/` | Hardware profiles, model registry, and deny-first policy |
-| `testing/` | Rust, Python, contract, and frontend-offline tests |
-| `deploy/` | Air-gapped Docker Compose profiles and backup script |
-| `ARCHITECTURE.md` | Detailed system architecture and hardware topology |
+## Architecture (Hybrid Structure 2+)
 
-The primary runtime is `lc-server`, a loopback-only daemon that exposes:
+| Layer | Location | Runtime / Role |
+| :--- | :--- | :--- |
+| **Control Plane Daemon** | `rust_daemon/crates/lc-server/` | Pure-Rust HTTP/1.1 + SSE daemon on `http://127.0.0.1:8080` with loopback CORS, PBKDF2 auth, RBAC, persistent audit, memory manager, model router, and SSE streaming |
+| **Rust Workspace Crates** | `rust_daemon/crates/` | `lc-core`, `lc-sovereignty`, `lc-audit`, `lc-policy`, `lc-router`, `lc-agent`, `lc-server`, `lc-cli` (pure `std`, offline builds) |
+| **Browser Workbench** | `frontend/` | React 19 + TypeScript + Vite 6 + Tailwind CSS v4 SPA served on `http://127.0.0.1:3000` (6 workspaces + `⌘K` / `Ctrl+K` Command Palette) |
+| **Specialist Workers** | `backend/` (`worker_runner.py`) | Isolated JSON-RPC (`stdin`/`stdout`) Python workers: `ocr`, `rag`, `sandbox`, `deliverables` |
+| **Local Inference** | Ollama (`http://127.0.0.1:11434`) / vLLM V1 | Live local models: `qwen3.5:9b`, `qwen3.5:4b`, `glm-ocr:q8_0`, `nomic-embed-text`, optional Mac `gemma4:26b`, plus Linux CUDA `vLLM V1` profiles |
+| **Contracts & Config** | `contracts/`, `config/` | Shared JSON Schemas (`stream_event`, `worker_rpc`), hardware profiles (`config/profiles/`), deny-first policy (`config/policy.yaml`), corporate deliverable templates (`config/templates/`) |
+| **Storage & Deployment** | `data/`, `db/`, `deploy/` | Persistent JSONL audit, salted PBKDF2 auth store, atomic conversation memory, SQLite RAG + optional `pgvector` schema, and air-gapped Docker Compose profiles |
 
-- `GET /api/health`
-- `POST /api/auth/login`
-- `GET /api/models`
-- `POST /api/tasks`
-- `POST /api/tasks/{id}/approve`
-- `GET /api/tasks/{id}/events`
-- `POST /api/workers/run`
-- `GET /api/audit/events`
-- `GET /api/network/status`
+---
 
-Authentication is local HMAC-SHA256 JWT with `admin`, `engineer`, and
-`reviewer` roles. The server requires `LC_JWT_SECRET` and fails closed when it
-is missing.
+## Key Capabilities (`v3.0.0`)
 
-## Prerequisites
+- **Hardened Authentication & RBAC (`LC_DEV_AUTH=0` default):** Pure-Rust PBKDF2-HMAC-SHA256 (`100,000` iterations, 16-byte OS salt) user store in `data/auth/users.json`, initial admin bootstrap via `LC_ADMIN_USER` / `LC_ADMIN_PASSWORD`, server-enforced roles (`admin`, `engineer`, `reviewer`), and revocable HS256 JWTs (`jti` persisted in `data/auth/revoked_jtis.json`). Explicit `--dev-auth` (`LC_DEV_AUTH=1`) enables quick role login for local development only.
+- **Persistent Tamper-Evident Audit & Compliance:** Every login, task, approval, tool execution, and policy decision is SHA-256 hash-chained and fsynced to `data/audit/audit.jsonl`. Startup replays and verifies the full chain (failing closed on tampering), and `GET /api/compliance/report` exports a SHA-256 sealed compliance certificate.
+- **Live SSE Streaming & `RunTracePanel`:** Real-time token streaming (`POST /api/chat/stream`) and autonomous multi-turn tool loop (`POST /api/agent/run`) with cancellation, artifact download (`X-Content-SHA256`), undo, `<think>` parsing, tool duration bars, and live `egress_snapshot` proof.
+- **Persistent Memory & 3-Tier Compactor:** Atomic disk persistence (`data/memory/conversations/`, `data/memory/facts.json`) with deterministic 3-tier context compaction (`55%` / `70%` / `82%`), manual `Compact`, and cross-session `[PINNED_MEMORY]` facts.
+- **Docker `--network none` Sandbox & `.shadow_git/` Rollback:** Executes untrusted Python scripts inside `--network none --cap-drop ALL --read-only --security-opt no-new-privileges` containers (supporting `LC_DOCKER_RUNTIME=runsc` for gVisor), enforces strict AST safety rules, reports honest `isolation_mode` (`docker_isolated`, `subprocess_restricted`, or `blocked`), and supports `.shadow_git/` workspace checkpoints and rollback without touching user `.git/`.
+- **Streaming Multi-Page PDF & Tiled P&ID OCR:** Cross-platform HEIC/HEIF → PNG conversion (`/usr/bin/sips` / `magick` / `heif-convert`), page-by-page PDF streaming (`inspect_pdf`), overlapping P&ID crop tiling with `max_tiles` OOM guard, equipment tag deduplication, and automatic low-confidence VLM escalation (`glm-ocr:q8_0` → `qwen3.5:9b`).
+- **Hybrid Vector RAG (`SQLite` + optional `pgvector`):** Pure-stdlib SQLite store (`data/localcodex.db`) combining BM25 lexical scoring with 768-dim `nomic-embed-text` cosine similarity via Reciprocal Rank Fusion (RRF), plus production PostgreSQL 16 + `pgvector` HNSW schema (`db/schema/pgvector_v1.sql`).
+- **Deliverables Suite & Honest LibreOffice QA:** Pure-stdlib OOXML generators for `.docx` Approval Notes, live-formula `.xlsx` Engineering Sheets, and `.pptx` Board Decks backed by corporate templates (`config/templates/`) and SHA-256 sealing, plus headless LibreOffice formula recalculation and PDF verification (`libreoffice_verified` vs honest `structural_only` fallback).
 
-For the native source workflow:
+---
 
-- Rust and Cargo
-- Python 3.11 or newer (for Python workers and tests)
-- A modern browser (only for the browser UI)
+## Hardware Profiles & Model Stack
 
-No npm install or frontend build is required. The browser UI uses native JavaScript
-modules and system fonts.
+| Profile | Target Hardware | Swap Policy | Core Local Models |
+| :--- | :--- | :--- | :--- |
+| `metal-24gb` | Apple Silicon M4 Pro (24 GB) | `single_active_heavy` | `qwen3.5:9b`, `qwen3.5:4b`, `glm-ocr:q8_0`, `nomic-embed-text`, optional `gemma4:26b` |
+| `cuda-8gb` | Windows NVIDIA RTX 4060 (8 GB) | `single_active_heavy` | `qwen3.5:9b` (`num_ctx <= 12288`), `qwen3.5:4b`, `glm-ocr:q8_0`, `nomic-embed-text` |
+| `cuda-24gb` | Single 24 GB NVIDIA GPU | `single_active_heavy` | Local OpenAI-compatible / Ollama / vLLM endpoints |
+| `cuda-48gb` | NVIDIA L40S / RTX 6000 Ada (48 GB) | `concurrent_resident` | `vLLM V1` (`Qwen/Qwen3-32B-AWQ`, `Qwen2.5-VL-7B`, `Qwen2.5-7B`, `BAAI/bge-m3`) |
+| `cuda-80gb` | NVIDIA A100 / H100 (80 GB) | `concurrent_resident` | `vLLM V1` (`Qwen/Qwen3-32B-FP8`, `Qwen2.5-VL-7B-FP8`, `Qwen2.5-7B-FP8`, `BAAI/bge-m3`) |
 
-## Run the complete source workflow
+---
 
-The following flow starts the daemon, authenticates through the local CLI,
-creates a task, approves it, and reads the tamper-evident audit chain.
+## Quick Start
 
-### 1. Start the daemon
-
-From the repository root, open a terminal and run:
-
-**macOS / Linux**
+### 1. Pull Local Models (Ollama)
 
 ```bash
-cd rust_daemon
-LC_JWT_SECRET='replace-with-a-long-random-development-secret' cargo run --bin lc-server
+ollama pull qwen3.5:9b
+ollama pull qwen3.5:4b
+ollama pull glm-ocr:q8_0
+ollama pull nomic-embed-text
+
+# Optional heavy tier on Mac M4 24 GB only:
+ollama pull gemma4:26b
 ```
 
-**Windows PowerShell**
+### 2. Launch with One Command
+
+**macOS / Linux (`metal-24gb` default):**
+
+```bash
+# Hardened mode (bootstraps initial admin account on first start):
+LC_ADMIN_USER=admin LC_ADMIN_PASSWORD='change-me-local-admin' ./scripts/start_local.sh
+
+# Local dev convenience (enables LC_DEV_AUTH=1 quick role login) + force UI rebuild:
+./scripts/start_local.sh --dev-auth --rebuild
+```
+
+**Windows PowerShell (`cuda-8gb` default):**
 
 ```powershell
-cd rust_daemon
-$env:LC_JWT_SECRET = "replace-with-a-long-random-development-secret"
-cargo run --bin lc-server
+# Hardened mode:
+$env:LC_ADMIN_USER = "admin"
+$env:LC_ADMIN_PASSWORD = "change-me-local-admin"
+.\scripts\start_local.ps1
+
+# Local dev convenience + force UI rebuild:
+.\scripts\start_local.ps1 --dev-auth --rebuild
 ```
 
-The server listens on `http://127.0.0.1:8080`. It auto-detects a hardware
-profile unless `HARDWARE_PROFILE` is set. Examples:
+Open **http://127.0.0.1:3000** in your browser. Press `Ctrl+C` to stop all local services cleanly.
+
+For manual two-terminal startup, environment variables, and storage paths, see [docs/RUN_LOCAL.md](docs/RUN_LOCAL.md).
+
+---
+
+## API Summary (`lc-server` on `127.0.0.1:8080`)
+
+| Area | Endpoints |
+| :--- | :--- |
+| **Health & Network** | `GET /api/health`, `GET /api/network/status`, `GET /api/models` |
+| **Auth & Users** | `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/users` (`admin`) |
+| **Streaming & Agent** | `POST /api/chat/stream` (SSE), `POST /api/agent/run` (SSE), `POST /api/tasks`, `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/cancel`, `POST /api/tasks/{id}/undo`, `GET /api/tasks/{id}/events` |
+| **Memory & Facts** | `GET /api/conversations`, `GET /api/conversations/{id}`, `POST /api/conversations/{id}/rename`, `POST /api/conversations/{id}/compact`, `POST/DELETE /api/conversations/{id}`, `GET/POST /api/memory/facts`, `POST/DELETE /api/memory/facts/{id}`, `GET /api/memory/stats` |
+| **Workers & Artifacts** | `POST /api/workers/run`, `GET /api/artifacts`, `GET /api/artifacts/download?path=...` |
+| **Audit & Compliance** | `GET /api/audit/events`, `GET /api/compliance/report` (`admin` / `reviewer`) |
+
+---
+
+## Verification & Sovereignty Checks
+
+Run the complete offline verification suite from the repository root:
 
 ```bash
-HARDWARE_PROFILE=metal-24gb cargo run --bin lc-server
-HARDWARE_PROFILE=cuda-48gb cargo run --bin lc-server
+# Rust workspace (offline)
+cd rust_daemon && cargo test --offline && cd ..
+
+# Python unit, API, integration, contract, and frontend-offline suites
+python3 -m unittest discover -s testing/backend/unit -v
+python3 -m unittest discover -s testing/backend/api -v
+python3 -m unittest discover -s testing/backend/integration -v
+python3 -m unittest discover -s testing/contracts -v
+python3 -m unittest discover -s testing/frontend/unit -v
+
+# Sovereignty, secret, and hook integrity gates
+python3 scripts/verify_no_secrets.py
+python3 scripts/verify_no_egress.py
+./scripts/verify_hook_trust.sh
+
+# Frontend TypeScript check & production Vite bundle
+cd frontend && npm run build && cd ..
 ```
 
-The default profile is `metal-24gb`. The profile controls model role selection,
-VRAM/swap policy, concurrency, and tool grammar. It does not download model
-weights at runtime.
+---
 
-### 2. Verify the daemon
+## Project Documentation
 
-In a second terminal:
-
-```bash
-cd rust_daemon
-cargo run --quiet --bin lc-cli -- health
-cargo run --quiet --bin lc-cli -- models
-cargo run --quiet --bin lc-cli -- egress
-```
-
-The health response should report `"status":"ok"` and
-`"external_calls":0`.
-
-### 3. Authenticate and create a task
-
-Log in with an `admin` role so the same token can create tasks and read audit
-events:
-
-```bash
-cargo run --quiet --bin lc-cli -- --json login \
-  --username operator \
-  --role admin
-```
-
-Copy the `token` value from the JSON response, then run:
-
-```bash
-cargo run --quiet --bin lc-cli -- run \
-  --prompt "Inspect the local engineering task and prepare a review plan" \
-  --token "<PASTE-TOKEN-HERE>" \
-  --mode request_review
-```
-
-The command prints the created task ID and its typed SSE events. For example:
-
-```text
-task task-1 created: ...
-event: {"event":"model_selected", ...}
-event: {"event":"egress_snapshot", ...}
-```
-
-The `request_review` mode leaves the task waiting for approval. Approve it:
-
-```bash
-cargo run --quiet --bin lc-cli -- approve \
-  --task-id task-1 \
-  --token "<PASTE-TOKEN-HERE>" \
-  --yes
-```
-
-Read the audit chain:
-
-```bash
-cargo run --quiet --bin lc-cli -- audit \
-  --token "<PASTE-TOKEN-HERE>"
-```
-
-The audit response includes `valid`, `count`, `head_hash`, and the append-only
-events generated by login/task/approval operations.
-
-### 4. Run specialist workers
-
-The Rust CLI does not expose worker RPC, but the daemon exposes it at
-`POST /api/workers/run`. A request must carry a valid bearer token and a payload
-matching `contracts/workers/worker_rpc.schema.json`.
-
-For example, run a local sandbox calculation:
-
-```bash
-curl -sS -X POST http://127.0.0.1:8080/api/workers/run \
-  -H "Authorization: Bearer <PASTE-TOKEN-HERE>" \
-  -H "Content-Type: application/json" \
-  -d '{"trace_id":"tr-readme","task_id":"task-readme","worker":"sandbox","action":"run_calc","args":{"code":"print(2+2)"}}'
-```
-
-The worker runner executes the Python specialist in an isolated subprocess and
-returns a structured JSON result. Worker operations are policy-gated and audited.
-The bridge invokes `python3`, so that executable must be available on `PATH`
-(on Windows, provide a `python3` alias or use WSL).
-
-## Browser UI
-
-The browser UI is a static native-module application. To preview it:
-
-```bash
-python -m http.server 5173 --directory frontend
-```
-
-Open `http://127.0.0.1:5173` and use:
-
-- Username: `operator`
-- Role: `admin`, `engineer`, or `reviewer`
-- API URL: `http://127.0.0.1:8080`
-
-The UI exposes task creation, approval, typed event inspection, audit viewing,
-model status, zero-egress telemetry, and the specialist-worker quick panel.
-
-> **Current source limitation:** `lc-server` does not serve static frontend
-> files and does not currently add CORS headers. The static preview server is
-> therefore suitable for inspecting the UI, but a full browser-to-daemon flow
-> requires a same-origin reverse proxy or CORS support in the daemon. The
-> verified end-to-end source flow is the Rust CLI against `lc-server`.
-
-## Hardware profiles and local inference
-
-The declarative profiles live in `config/profiles/`:
-
-| Profile | Target |
-| --- | --- |
-| `metal-24gb` | Apple Silicon M4 Pro, native Ollama/Metal |
-| `cuda-24gb` | Single 24 GB NVIDIA GPU |
-| `cuda-48gb` | Single 48 GB NVIDIA GPU |
-| `cuda-80gb` | 80 GB or larger NVIDIA hardware |
-
-Model endpoints are configured in the profile files. Weights must already exist
-locally; the runtime never downloads models. The router applies role-based
-selection and the configured VRAM swap policy.
-
-The current server MVP selects a model role and records routing/egress events
-when a task is created. It does not yet make an inference request from the
-task endpoint. Full model execution is implemented in the router layer and
-can be connected to the task loop as the next runtime stage.
-
-## Tests and sovereignty checks
-
-Run the focused test suites from the repository root:
-
-```bash
-cd rust_daemon
-cargo test --offline
-cd ..
-
-python -m unittest discover -s testing/backend/unit -v
-python -m unittest discover -s testing/contracts -v
-python -m unittest discover -s testing/frontend/unit -v
-python scripts/verify_no_secrets.py
-python scripts/verify_no_egress.py
-```
-
-The Rust workspace uses only the Rust standard library and supports offline
-builds. The Python test suite uses the standard library unless optional
-dependencies are explicitly installed.
-
-## Docker Compose deployment
-
-The `deploy/compose/` files provide air-gapped deployment profiles for:
-
-- Apple Silicon: `compose.mac-metal.yml`
-- NVIDIA CUDA: `compose.linux-cuda.yml`
-
-They require pre-built/preloaded local images and secret environment variables.
-For example:
-
-```bash
-export POSTGRES_PASSWORD='replace-with-a-local-database-secret'
-export LC_JWT_SECRET='replace-with-a-long-random-secret'
-
-docker compose \
-  -f deploy/compose/compose.yml \
-  -f deploy/compose/compose.mac-metal.yml \
-  up -d
-```
-
-The current Compose stack contains the daemon, PostgreSQL, and sandbox worker.
-It does not include the static frontend service or build Dockerfiles in this
-source checkout, so use the native source workflow for a complete development
-run.
-
-For CUDA, set `HARDWARE_PROFILE=cuda-48gb`, provide `LC_MODELS_DIR`, and use
-the CUDA override:
-
-```bash
-docker compose \
-  -f deploy/compose/compose.yml \
-  -f deploy/compose/compose.linux-cuda.yml \
-  up -d
-```
-
-## Project documents
-
-- [Architecture](ARCHITECTURE.md)
-- [Repository structure](docs/STRUCTURE.md)
-- [Stage and release status](docs/stages.md)
-- [Deployment notes](deploy/README.md)
-- [Frontend notes](frontend/README.md)
-- [Worker contracts](contracts/README.md)
-- [Change log](CHANGELOG.md)
+- [Running LocalCodex Locally](docs/RUN_LOCAL.md) — Env vars, auth modes, Docker/gVisor sandbox, storage layout, troubleshooting
+- [CUDA Verification & Benchmark Matrix](docs/CUDA_VERIFICATION.md) — Windows RTX 4060 (`cuda-8gb`) & Linux `vLLM V1` (`cuda-48gb`/`cuda-80gb`) checklist
+- [System Architecture](ARCHITECTURE.md) — Hardware topology, inference routing, and security architecture
+- [Repository Structure](docs/STRUCTURE.md) — Annotated directory tree and module layout
+- [Stage & Release Status](docs/stages.md) — Phase-by-phase build roadmap and verification ledger
+- [Deployment Notes](deploy/README.md) — Air-gapped Dockerfiles, Nginx loopback proxy, and Compose overrides
+- [Frontend Notes](frontend/README.md) — React + Vite + Tailwind v4 UI architecture
+- [Worker Contracts](contracts/README.md) — Shared JSON schemas for SSE events and worker RPC
+- [Changelog](CHANGELOG.md) — Full release history through `v3.0.0`
