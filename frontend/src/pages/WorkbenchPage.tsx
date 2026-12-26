@@ -43,7 +43,6 @@ import {
   getConversation,
   listArtifacts,
   listMemoryFacts,
-  pickWorkspaceFolder,
   streamAgentRun,
   streamChat,
   undoTask,
@@ -282,7 +281,8 @@ export function WorkbenchPage({
 
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [pickingFolder, setPickingFolder] = useState(false);
+  const [workspaceInitialShowPathInput, setWorkspaceInitialShowPathInput] = useState(false);
+  const [workspaceFallbackReason, setWorkspaceFallbackReason] = useState<string | null>(null);
   const [memoryRefreshSignal, setMemoryRefreshSignal] = useState(0);
   const [pinnedFactsCount, setPinnedFactsCount] = useState(0);
   const [conversationSummary, setConversationSummary] = useState("");
@@ -472,8 +472,18 @@ export function WorkbenchPage({
 
   const latestLen = turns.length ? turns[turns.length - 1].content.length : 0;
   useEffect(() => {
-    if (busy && stickRef.current) {
-      threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    if ((busy || turns.length > 0) && stickRef.current) {
+      if (busy) {
+        const scrollToBottom = () => {
+          window.scrollTo({
+            top: document.documentElement.scrollHeight,
+            behavior: "auto",
+          });
+        };
+        requestAnimationFrame(scrollToBottom);
+      } else {
+        threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      }
     }
   }, [busy, turns.length, latestLen]);
 
@@ -1204,25 +1214,10 @@ export function WorkbenchPage({
       ? workspaceInfo.root.split(/[/\\]/).filter(Boolean).pop() || workspaceInfo.root
       : null);
 
-  async function handleOpenFolderClick() {
-    if (workspaceHasRoot) {
-      setWorkspaceOpen((v) => !v);
-      return;
-    }
-    if (pickingFolder) return;
-    setPickingFolder(true);
-    try {
-      const res = await pickWorkspaceFolder(session.token);
-      if (!res.cancelled && res.root) {
-        onWorkspaceChange?.(res);
-        setWorkspaceOpen(true);
-      }
-    } catch {
-      // Fallback for headless/non-GUI environments: open drawer so user can enter a path manually.
-      setWorkspaceOpen(true);
-    } finally {
-      setPickingFolder(false);
-    }
+  function handleOpenFolderClick() {
+    setWorkspaceInitialShowPathInput(false);
+    setWorkspaceFallbackReason(null);
+    setWorkspaceOpen((v) => !v);
   }
 
   async function handleDownload(item: ArtifactItem) {
@@ -1524,13 +1519,13 @@ export function WorkbenchPage({
 
       {/* Conversation Thread */}
       {turns.length > 0 && (
-        <section className="space-y-4" aria-label="Conversation">
+        <section className="space-y-2.5" aria-label="Conversation">
           {turns.map((turn) => {
             if (turn.role === "user") {
               return (
                 <div
                   key={turn.id}
-                  className="ml-auto max-w-[82%] rounded-xl border border-[#e4e4e7]/80 bg-[#ededf0] px-4 py-2.5 text-[13.5px] leading-relaxed text-[#09090b]"
+                  className="ml-auto max-w-[82%] rounded-xl border border-[#e4e4e7]/80 bg-[#ededf0] px-3 py-1.5 text-[13px] leading-snug text-[#09090b]"
                 >
                   {turn.images && turn.images.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap gap-1.5">
@@ -1802,7 +1797,7 @@ export function WorkbenchPage({
               </article>
             );
           })}
-          <div ref={threadEndRef} className="h-1" />
+          <div ref={threadEndRef} className="h-3 scroll-mb-32" />
         </section>
       )}
 
@@ -1904,11 +1899,12 @@ export function WorkbenchPage({
           placeholder={
             isReviewer ? "Read-only reviewer session" : "Ask a task, paste or drop an image…"
           }
-          className="w-full resize-none overflow-y-auto bg-white px-4 pt-2.5 pb-2 text-[13.5px] leading-relaxed text-[#09090b] placeholder-[#71717a] outline-none disabled:cursor-not-allowed disabled:bg-[#fafafa] disabled:text-[#71717a]"
+          className="block w-full resize-none bg-white px-3 py-1 text-[13px] leading-[22px] text-[#09090b] placeholder-[#71717a] outline-none disabled:cursor-not-allowed disabled:bg-[#fafafa] disabled:text-[#71717a]"
           style={{
-            height: prompt ? undefined : "40px",
-            minHeight: "40px",
-            maxHeight: "220px",
+            height: prompt ? undefined : "30px",
+            minHeight: "30px",
+            maxHeight: "200px",
+            overflowY: prompt ? "auto" : "hidden",
           }}
         />
 
@@ -1918,7 +1914,7 @@ export function WorkbenchPage({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e4e4e7] bg-[#fafafa] px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-1 border-t border-[#e4e4e7] bg-[#fafafa] px-2 py-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <div
               role="group"
@@ -1986,15 +1982,14 @@ export function WorkbenchPage({
 
             <button
               type="button"
-              disabled={pickingFolder}
-              aria-pressed={workspaceHasRoot ? workspaceOpen : undefined}
-              onClick={() => void handleOpenFolderClick()}
+              aria-pressed={workspaceOpen}
+              onClick={handleOpenFolderClick}
               title={
                 workspaceHasRoot
                   ? `Active workspace: ${workspaceInfo?.root ?? workspaceDisplayName} (toggle Files & Editor)`
                   : "Open a local project folder"
               }
-              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors disabled:opacity-60 ${
+              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors ${
                 workspaceHasRoot
                   ? workspaceOpen
                     ? "border-[#09090b] bg-[#09090b] font-medium text-white"
@@ -2021,11 +2016,9 @@ export function WorkbenchPage({
                 <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
               </svg>
               <span className="max-w-[140px] truncate">
-                {pickingFolder
-                  ? "Opening…"
-                  : workspaceHasRoot
-                    ? `Folder: ${workspaceDisplayName}`
-                    : "Open Folder"}
+                {workspaceHasRoot
+                  ? `Folder: ${workspaceDisplayName}`
+                  : "Open Folder"}
               </span>
             </button>
           </div>
@@ -2182,6 +2175,8 @@ export function WorkbenchPage({
             <WorkspacePage
               session={session}
               compact
+              initialShowPathInput={workspaceInitialShowPathInput}
+              initialError={workspaceFallbackReason}
               onClose={() => setWorkspaceOpen(false)}
               onWorkspaceChange={onWorkspaceChange}
               onAskWorkbench={(nextPrompt) => {

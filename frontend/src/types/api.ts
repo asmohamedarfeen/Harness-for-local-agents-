@@ -300,6 +300,17 @@ export interface WorkspacePickResponse extends WorkspaceInfo {
   cancelled: boolean;
 }
 
+export interface BrowseFolderEntry {
+  name: string;
+  path: string;
+}
+
+export interface BrowseFoldersResponse {
+  current: string | null;
+  parent: string | null;
+  dirs: BrowseFolderEntry[];
+}
+
 export interface WorkspaceTreeEntry {
   name: string;
   path: string;

@@ -22,6 +22,7 @@ import {
   UndoIcon,
 } from "../components/Icons";
 import {
+  browseFolders,
   clearWorkspace,
   getWorkspace,
   getWorkspaceTree,
@@ -33,6 +34,7 @@ import {
   writeWorkspaceFile,
 } from "../services/api";
 import type {
+  BrowseFolderEntry,
   Session,
   WorkspaceInfo,
   WorkspaceSearchMatch,
@@ -42,6 +44,8 @@ import type {
 export interface WorkspacePageProps {
   session: Session;
   compact?: boolean;
+  initialShowPathInput?: boolean;
+  initialError?: string | null;
   onClose?: () => void;
   onWorkspaceChange?: (info: WorkspaceInfo) => void;
   onAskWorkbench?: (prompt: string) => void;
@@ -97,6 +101,8 @@ function FolderIcon({ open, className = "w-3.5 h-3.5" }: { open?: boolean; class
 export function WorkspacePage({
   session,
   compact = false,
+  initialShowPathInput = false,
+  initialError = null,
   onClose,
   onWorkspaceChange,
   onAskWorkbench,
@@ -107,9 +113,16 @@ export function WorkspacePage({
     can_undo_count: 0,
   });
   const [folderInput, setFolderInput] = useState("");
-  const [showPathInput, setShowPathInput] = useState(false);
+  const [showPathInput, setShowPathInput] = useState(initialShowPathInput);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [busyWorkspace, setBusyWorkspace] = useState(false);
+
+  // In-app folder browser state (fallback & direct browser navigation)
+  const [browseCurrent, setBrowseCurrent] = useState<string | null>(null);
+  const [browseParent, setBrowseParent] = useState<string | null>(null);
+  const [browseDirs, setBrowseDirs] = useState<BrowseFolderEntry[]>([]);
+  const [browsingFolders, setBrowsingFolders] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
 
   // Guard async responses against stale state / unmounted component
   const mountedRef = useRef(true);
@@ -153,7 +166,9 @@ export function WorkspacePage({
   const [undoing, setUndoing] = useState(false);
 
   // Notifications
-  const [notice, setNotice] = useState<StatusNotice | null>(null);
+  const [notice, setNotice] = useState<StatusNotice | null>(
+    initialError ? { tone: "error", text: initialError } : null,
+  );
   const noticeTimerRef = useRef<number | null>(null);
 
   // Editor refs for scroll sync
@@ -267,6 +282,59 @@ export function WorkspacePage({
     }
   }, [showPathInput]);
 
+  const loadBrowseFolders = useCallback(
+    async (targetPath?: string) => {
+      setBrowsingFolders(true);
+      setBrowseError(null);
+      try {
+        const res = await browseFolders(targetPath, session.token);
+        if (!mountedRef.current) return;
+        setBrowseCurrent(res.current);
+        setBrowseParent(res.parent);
+        setBrowseDirs(Array.isArray(res.dirs) ? res.dirs : []);
+        if (res.current) {
+          setFolderInput(res.current);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setBrowseError(err instanceof Error ? err.message : "Could not list local folders.");
+      } finally {
+        if (mountedRef.current) setBrowsingFolders(false);
+      }
+    },
+    [session.token],
+  );
+
+  useEffect(() => {
+    if (!hasRoot) {
+      void loadBrowseFolders();
+    }
+  }, [hasRoot, loadBrowseFolders]);
+
+  const openWorkspacePath = async (targetPath: string) => {
+    const target = targetPath.trim();
+    if (!target) {
+      showNotice("error", "Enter an absolute local folder path.");
+      return;
+    }
+    setBusyWorkspace(true);
+    try {
+      const next = await setWorkspace(target, session.token);
+      if (!mountedRef.current) return;
+      updateWorkspaceInfo(next);
+      setFolderInput(next.root || target);
+      setShowPathInput(false);
+      resetEditorState();
+      await loadDirectory("");
+      showNotice("success", `Opened ${next.name || next.root}`);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      showNotice("error", err instanceof Error ? err.message : "Could not open folder.");
+    } finally {
+      if (mountedRef.current) setBusyWorkspace(false);
+    }
+  };
+
   const handlePickFolder = async () => {
     if (pickingFolder || busyWorkspace) return;
     setPickingFolder(true);
@@ -301,27 +369,7 @@ export function WorkspacePage({
 
   const handleSetFolder = async (e?: FormEvent) => {
     e?.preventDefault();
-    const target = folderInput.trim();
-    if (!target) {
-      showNotice("error", "Enter an absolute local folder path.");
-      return;
-    }
-    setBusyWorkspace(true);
-    try {
-      const next = await setWorkspace(target, session.token);
-      if (!mountedRef.current) return;
-      updateWorkspaceInfo(next);
-      setFolderInput(next.root || target);
-      setShowPathInput(false);
-      resetEditorState();
-      await loadDirectory("");
-      showNotice("success", `Workspace set to ${next.name || next.root}`);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      showNotice("error", err instanceof Error ? err.message : "Could not open folder.");
-    } finally {
-      if (mountedRef.current) setBusyWorkspace(false);
-    }
+    await openWorkspacePath(folderInput);
   };
 
   const handleClearWorkspace = async () => {
@@ -991,31 +1039,113 @@ export function WorkspacePage({
 
           {/* Editor Surface or Empty States */}
           {!hasRoot ? (
-            <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-[#e4e4e7] bg-[#f4f4f5] text-[#52525b]">
-                <FolderIcon className="h-5 w-5" />
-              </div>
-              <h2 className="text-[14px] font-semibold text-[#09090b]">No workspace folder selected</h2>
-              <p className="mt-1 max-w-sm text-[12.5px] text-[#71717a]">
-                Open a local project folder to browse, search, and edit files with automatic backup and undo.
-              </p>
-              <div className="mt-4 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handlePickFolder()}
-                  disabled={pickingFolder || busyWorkspace}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#09090b] px-3.5 text-[12px] font-medium text-white transition hover:bg-[#27272a] disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <FolderIcon className="h-3.5 w-3.5" />
-                  <span>{pickingFolder ? "Opening…" : "Open Folder"}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowPathInput(true)}
-                  className="inline-flex h-8 items-center rounded-md border border-[#e4e4e7] bg-white px-3 text-[12px] font-medium text-[#52525b] transition hover:bg-[#f4f4f5] hover:text-[#09090b]"
-                >
-                  Enter path
-                </button>
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
+              <div className="w-full max-w-lg rounded-xl border border-[#e4e4e7] bg-[#fafafa] p-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#e4e4e7] bg-white text-[#52525b]">
+                      <FolderIcon className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h2 className="text-[14px] font-semibold text-[#09090b]">
+                        Open a Workspace Folder
+                      </h2>
+                      <p className="text-[12px] text-[#71717a]">
+                        Use the native picker, enter a path, or browse local folders below.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handlePickFolder()}
+                    disabled={pickingFolder || busyWorkspace}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[#09090b] px-3 text-[12px] font-medium text-white transition hover:bg-[#27272a] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <FolderIcon className="h-3.5 w-3.5" />
+                    <span>{pickingFolder ? "Opening…" : "Native Picker"}</span>
+                  </button>
+                </div>
+
+                {/* In-app Local Folder Browser */}
+                <div className="mt-4 overflow-hidden rounded-lg border border-[#e4e4e7] bg-white">
+                  <div className="flex items-center justify-between gap-2 border-b border-[#e4e4e7] bg-[#fafafa] px-3 py-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {browseCurrent && (
+                        <button
+                          type="button"
+                          onClick={() => void loadBrowseFolders(browseParent ?? undefined)}
+                          disabled={browsingFolders}
+                          className="inline-flex h-6 shrink-0 items-center rounded border border-[#e4e4e7] bg-white px-2 text-[11px] font-medium text-[#52525b] hover:bg-[#f4f4f5] hover:text-[#09090b]"
+                        >
+                          {browseParent ? "↑ Up" : "Roots"}
+                        </button>
+                      )}
+                      <span
+                        title={browseCurrent || "Quick Locations & Drives"}
+                        className="truncate font-mono text-[11.5px] text-[#52525b]"
+                      >
+                        {browseCurrent || "Quick Locations & Drives"}
+                      </span>
+                    </div>
+                    {browseCurrent && (
+                      <button
+                        type="button"
+                        disabled={busyWorkspace}
+                        onClick={() => void openWorkspacePath(browseCurrent)}
+                        className="inline-flex h-6 shrink-0 items-center rounded bg-[#09090b] px-2.5 text-[11px] font-medium text-white hover:bg-[#27272a] disabled:opacity-50"
+                      >
+                        Open This Folder
+                      </button>
+                    )}
+                  </div>
+
+                  {browseError ? (
+                    <div className="px-3 py-3 text-[12px] text-[#991b1b]">{browseError}</div>
+                  ) : browsingFolders && browseDirs.length === 0 ? (
+                    <div className="px-3 py-4 text-center text-[12px] text-[#71717a]">
+                      Loading folders…
+                    </div>
+                  ) : browseDirs.length === 0 ? (
+                    <div className="px-3 py-4 text-center text-[12px] text-[#71717a]">
+                      No subfolders here.
+                    </div>
+                  ) : (
+                    <ul className="max-h-56 divide-y divide-[#f4f4f5] overflow-y-auto">
+                      {browseDirs.map((dir) => (
+                        <li key={dir.path} className="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-[#fafafa]">
+                          <button
+                            type="button"
+                            onClick={() => void loadBrowseFolders(dir.path)}
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12px] text-[#09090b]"
+                          >
+                            <FolderIcon className="h-3.5 w-3.5 shrink-0 text-[#71717a]" />
+                            <span className="truncate font-medium">{dir.name}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyWorkspace}
+                            onClick={() => void openWorkspacePath(dir.path)}
+                            className="shrink-0 rounded border border-[#e4e4e7] bg-white px-2 py-0.5 text-[11px] font-medium text-[#52525b] hover:bg-[#09090b] hover:text-white"
+                          >
+                            Open
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {!showPathInput && (
+                  <div className="mt-3 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setShowPathInput(true)}
+                      className="text-[11.5px] font-medium text-[#71717a] hover:text-[#09090b]"
+                    >
+                      Or enter path manually
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           ) : loadingFile ? (
