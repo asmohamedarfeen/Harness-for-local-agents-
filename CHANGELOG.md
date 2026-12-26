@@ -4,6 +4,18 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 3 (`P3.3`): Multi-Page PDF & Tiled P&ID OCR Pipeline (`v2.7.0`):**
+  - Added cross-platform `convert_heic_to_png_bytes()` (`/usr/bin/sips` → `magick` → `heif-convert`) in `backend/ocr/service.py`.
+  - Added pure-stdlib `estimate_ocr_quality()` and loopback-validated `call_local_ollama_vision()`.
+  - Upgraded `extract_document` with automatic low-confidence VLM escalation (`glm-ocr:q8_0` → `qwen3.5:9b`, marking `engine: "vlm-escalated"`).
+  - Implemented `OcrService.build_pid_tiles()` with `max_tiles` OOM guard (`24`) and real `Pillow` overlapping PNG tile cropping.
+  - Implemented streaming multi-page `inspect_pdf` / `OcrService.inspect_document()` (1 page at a time via `pypdfium2` or `pdftoppm`, immediate temp PNG cleanup, cross-page tag deduplication).
+  - Upgraded `frontend/src/pages/OcrPage.tsx` and `types/api.ts` for `.pdf` uploads, per-page selector/provenance badges (`digital` / `glm-ocr` / `vlm-escalated`), quality pills, and combined **"Index into Knowledge Base"**.
+  - **19/19** tests passing in `testing/backend/unit/test_ocr_rag.py`.
+
 ## [2.6.0] - 2026-12-26
 
 ### Added

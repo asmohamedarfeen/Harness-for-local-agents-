@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
-import { Badge } from "../components/Badge";
+import { Badge, type BadgeTone } from "../components/Badge";
 import { CheckIcon, CloseIcon, CopyIcon, RefreshIcon, ScanIcon, TableIcon, UploadIcon } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import { runWorker } from "../services/api";
-import type { Session } from "../types/api";
+import type { OcrDocumentResult, OcrPageResult, Session } from "../types/api";
 
 interface OcrPageProps {
   session: Session;
@@ -69,6 +69,58 @@ function countGrid(tiles: TileRect[]): string {
   return `${xs}×${ys}`;
 }
 
+function provenanceBadgeMeta(
+  engine?: string,
+  escalated?: boolean,
+): { label: string; tone: BadgeTone; title: string } | null {
+  const raw = (engine ?? "").trim().toLowerCase();
+  if (escalated || raw === "vlm-escalated" || raw.includes("vlm")) {
+    return {
+      label: "vlm-escalated",
+      tone: "yellow",
+      title: "Escalated to VLM fallback for low-confidence or complex layout",
+    };
+  }
+  if (raw === "glm-ocr" || raw.includes("glm")) {
+    return {
+      label: "glm-ocr",
+      tone: "green",
+      title: "Extracted by local GLM-OCR model",
+    };
+  }
+  if (raw === "digital" || raw.includes("digital") || raw.includes("pymupdf")) {
+    return {
+      label: "digital",
+      tone: "blue",
+      title: "Extracted directly from embedded digital PDF text",
+    };
+  }
+  if (raw) {
+    return { label: raw, tone: "neutral", title: `Extraction engine: ${raw}` };
+  }
+  return null;
+}
+
+function normalizePageNo(page: OcrPageResult, index: number): number {
+  const candidate = Number(page.page_no ?? page.page);
+  return Number.isFinite(candidate) && candidate > 0 ? candidate : index + 1;
+}
+
+function dedupeTags(lists: Array<string[] | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const tag = String(raw || "").trim();
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
 export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileRef = useRef<HTMLInputElement>(null);
@@ -80,12 +132,18 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const [fileName, setFileName] = useState("");
   const [fileSize, setFileSize] = useState(0);
   const [isHeic, setIsHeic] = useState(false);
+  const [isPdf, setIsPdf] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewBroken, setPreviewBroken] = useState(false);
   const [extracted, setExtracted] = useState("");
   const [outputView, setOutputView] = useState<"preview" | "raw">("preview");
   const [copied, setCopied] = useState(false);
   const [tags, setTags] = useState<string[]>([]);
+  const [docEngine, setDocEngine] = useState("");
+  const [docQuality, setDocQuality] = useState<number | null>(null);
+  const [docEscalated, setDocEscalated] = useState(false);
+  const [pages, setPages] = useState<OcrPageResult[]>([]);
+  const [selectedPageIdx, setSelectedPageIdx] = useState<number | "all">("all");
   const [indexed, setIndexed] = useState(false);
   const [error, setError] = useState("");
 
@@ -137,7 +195,28 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const activeOverlap = useMemo(() => (activeTile ? tileOverlapPct(activeTile, tiles) : 0), [activeTile, tiles]);
   const gridLabel = useMemo(() => countGrid(tiles), [tiles]);
 
-  const lineCount = useMemo(() => (extracted ? extracted.split(/\r?\n/).length : 0), [extracted]);
+  const activePage = typeof selectedPageIdx === "number" ? (pages[selectedPageIdx] ?? null) : null;
+  const displayedText = activePage ? String(activePage.text || "") : extracted;
+  const displayedTags = useMemo(
+    () => (activePage ? dedupeTags([activePage.tags]) : tags),
+    [activePage, tags],
+  );
+  const lineCount = useMemo(
+    () => (displayedText ? displayedText.split(/\r?\n/).length : 0),
+    [displayedText],
+  );
+  const activeProvenance = useMemo(
+    () =>
+      activePage
+        ? provenanceBadgeMeta(activePage.engine, activePage.escalated)
+        : provenanceBadgeMeta(docEngine, docEscalated),
+    [activePage, docEngine, docEscalated],
+  );
+  const activeQuality = activePage
+    ? typeof activePage.quality === "number" && Number.isFinite(activePage.quality)
+      ? activePage.quality
+      : null
+    : docQuality;
 
   const stepState = {
     input: fileName ? "done" : "current",
@@ -153,26 +232,94 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     setFileName(file.name);
     setFileSize(file.size);
     const heic = /\.(heic|heif)$/i.test(file.name) || /image\/hei[cf]/i.test(file.type);
+    const pdf = /\.pdf$/i.test(file.name) || file.type === "application/pdf";
     setIsHeic(heic);
+    setIsPdf(pdf);
+    setPages([]);
+    setSelectedPageIdx("all");
+    setDocEngine("");
+    setDocQuality(null);
+    setDocEscalated(false);
     if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setPreviewUrl(heic ? null : URL.createObjectURL(file));
+    setPreviewUrl(heic || pdf ? null : URL.createObjectURL(file));
 
     setBusy(true);
     try {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
-        reader.onerror = () => reject(new Error("Could not read image."));
+        reader.onerror = () => reject(new Error(pdf ? "Could not read PDF." : "Could not read image."));
         reader.onload = () => resolve(String(reader.result || ""));
         reader.readAsDataURL(file);
       });
-      const res = await runWorker(session.token, {
-        worker: "ocr",
-        action: "extract_document",
-        args: { image_b64: dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl, task, model_id: "glm-ocr:q8_0" },
-      });
-      const payload = (res.result ?? {}) as { text?: string; tags?: string[] };
-      setExtracted(String(payload.text || ""));
-      setTags(Array.isArray(payload.tags) ? payload.tags : []);
+      const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+
+      if (pdf) {
+        const res = await runWorker(session.token, {
+          worker: "ocr",
+          action: "inspect_pdf",
+          args: {
+            pdf_b64: base64,
+            filename: file.name,
+            task,
+            max_pages: 10,
+            dpi: 200,
+          },
+        });
+        const payload = (res.result ?? {}) as OcrDocumentResult;
+        const pageList = Array.isArray(payload.pages) ? payload.pages : [];
+        const combinedText =
+          typeof payload.text === "string" && payload.text.trim()
+            ? payload.text
+            : pageList
+                .map((p, idx) => {
+                  const pNo = normalizePageNo(p, idx);
+                  const body = String(p.text || "").trim();
+                  return body ? `## Page ${pNo}\n\n${body}` : "";
+                })
+                .filter(Boolean)
+                .join("\n\n---\n\n");
+        const combinedTags = dedupeTags([
+          payload.tags,
+          ...pageList.map((p) => p.tags),
+        ]);
+        const anyEscalated =
+          Boolean(payload.escalated) || pageList.some((p) => Boolean(p.escalated));
+        const inferredEngine =
+          typeof payload.engine === "string" && payload.engine.trim()
+            ? payload.engine
+            : pageList.length === 1 && typeof pageList[0].engine === "string"
+              ? pageList[0].engine
+              : "";
+        setPages(pageList);
+        setSelectedPageIdx("all");
+        setExtracted(combinedText);
+        setTags(combinedTags);
+        setDocEngine(inferredEngine);
+        setDocQuality(
+          typeof payload.quality === "number" && Number.isFinite(payload.quality)
+            ? payload.quality
+            : null,
+        );
+        setDocEscalated(anyEscalated);
+      } else {
+        const res = await runWorker(session.token, {
+          worker: "ocr",
+          action: "extract_document",
+          args: { image_b64: base64, task, model_id: "glm-ocr:q8_0" },
+        });
+        const payload = (res.result ?? {}) as OcrDocumentResult;
+        setPages([]);
+        setSelectedPageIdx("all");
+        setExtracted(String(payload.text || ""));
+        setTags(dedupeTags([payload.tags]));
+        setDocEngine(typeof payload.engine === "string" ? payload.engine : "");
+        setDocQuality(
+          typeof payload.quality === "number" && Number.isFinite(payload.quality)
+            ? payload.quality
+            : null,
+        );
+        setDocEscalated(Boolean(payload.escalated));
+      }
       setOutputView("preview");
     } catch (err) {
       setError(err instanceof Error ? err.message : "OCR extraction failed.");
@@ -188,15 +335,21 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
     setFileName("");
     setFileSize(0);
     setIsHeic(false);
+    setIsPdf(false);
     setExtracted("");
     setTags([]);
+    setDocEngine("");
+    setDocQuality(null);
+    setDocEscalated(false);
+    setPages([]);
+    setSelectedPageIdx("all");
     setIndexed(false);
   }
 
   async function copyOutput() {
-    if (!extracted) return;
+    if (!displayedText) return;
     try {
-      await navigator.clipboard.writeText(extracted);
+      await navigator.clipboard.writeText(displayedText);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch { /* ignore */ }
@@ -400,8 +553,8 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/*,.heic,.heif"
-                aria-label="Upload image for OCR"
+                accept="image/*,.heic,.heif,.pdf,application/pdf"
+                aria-label="Upload image or PDF for OCR"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -424,9 +577,15 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
               )}
               <div className="space-y-0.5">
                 <div className="text-[12.5px] font-medium text-[#09090b]">
-                  {busy ? "Extracting locally..." : isHeic && fileName ? "HEIC staged" : "Drop image or browse"}
+                  {busy
+                    ? "Extracting locally..."
+                    : isPdf && fileName
+                      ? "PDF staged"
+                      : isHeic && fileName
+                        ? "HEIC staged"
+                        : "Drop image or PDF"}
                 </div>
-                <div className="font-mono-data text-[10.5px] text-[#71717a]">PNG · JPG · WebP · HEIC</div>
+                <div className="font-mono-data text-[10.5px] text-[#71717a]">PNG · JPG · WebP · HEIC · PDF</div>
               </div>
               <button
                 type="button"
@@ -451,6 +610,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
                     <div className="truncate font-mono-data text-[11.5px] font-medium text-[#09090b]">{fileName}</div>
                     <div className="font-mono-data text-[10.5px] text-[#71717a]">
                       {formatBytes(fileSize)} · {task.replace(" Recognition:", "")}
+                      {pages.length > 0 ? ` · ${pages.length} ${pages.length === 1 ? "page" : "pages"}` : ""}
                     </div>
                   </div>
                 </div>
@@ -469,11 +629,21 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
           {/* Right elevated output panel */}
           <div className="surface-elevated overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e4e4e7] bg-[#fafafa] px-3.5 py-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[12px] font-semibold text-[#09090b]">Output</span>
-                {extracted && (
+                {displayedText && (
                   <span className="font-mono-data rounded border border-[#e4e4e7] bg-white px-1.5 py-0.5 text-[10.5px] text-[#52525b]">
-                    {lineCount}L · {extracted.length.toLocaleString()}ch
+                    {lineCount}L · {displayedText.length.toLocaleString()}ch
+                  </span>
+                )}
+                {activeProvenance && (
+                  <Badge tone={activeProvenance.tone} dot title={activeProvenance.title}>
+                    {activeProvenance.label}
+                  </Badge>
+                )}
+                {activeQuality !== null && (
+                  <span className="font-mono-data rounded border border-[#e4e4e7] bg-white px-1.5 py-0.5 text-[10.5px] text-[#52525b]">
+                    q {activeQuality.toFixed(2)}
                   </span>
                 )}
               </div>
@@ -514,12 +684,17 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
                       onClick={() => void indexIntoRag()}
                       className="btn-press btn-secondary px-2 py-1 text-[11px] font-medium"
                     >
-                      Index RAG
+                      Index into Knowledge Base
                     </button>
                   )}
                   <button
                     type="button"
-                    onClick={() => onAskWorkbench(`Review this OCR extraction from "${fileName}":\n\n${extracted}`)}
+                    onClick={() => {
+                      const scopeLabel = activePage
+                        ? `"${fileName}" (Page ${normalizePageNo(activePage, Number(selectedPageIdx))})`
+                        : `"${fileName}"`;
+                      onAskWorkbench(`Review this OCR extraction from ${scopeLabel}:\n\n${displayedText}`);
+                    }}
                     className="btn-press btn-primary px-2.5 py-1 text-[11px] font-medium"
                   >
                     Send to Workbench
@@ -530,16 +705,84 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
 
             {extracted ? (
               <div className="divide-y divide-[#e4e4e7]">
-                {tags.length > 0 && (
+                {pages.length > 1 && (
+                  <div
+                    role="tablist"
+                    aria-label="Extracted PDF pages"
+                    className="flex flex-wrap items-center gap-1.5 bg-[#fafafa] px-3.5 py-2"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={selectedPageIdx === "all"}
+                      onClick={() => setSelectedPageIdx("all")}
+                      className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium ${
+                        selectedPageIdx === "all"
+                          ? "border-[#09090b] bg-[#09090b] text-white"
+                          : "border-[#e4e4e7] bg-white text-[#52525b] hover:text-[#09090b]"
+                      }`}
+                    >
+                      <span>All pages ({pages.length})</span>
+                      {tags.length > 0 && (
+                        <span
+                          className={`font-mono-data rounded px-1 py-[1px] text-[10px] ${
+                            selectedPageIdx === "all"
+                              ? "bg-white/20 text-white"
+                              : "bg-[#f4f4f5] text-[#52525b]"
+                          }`}
+                        >
+                          {tags.length}t
+                        </span>
+                      )}
+                    </button>
+                    {pages.map((p, idx) => {
+                      const pNo = normalizePageNo(p, idx);
+                      const pMeta = provenanceBadgeMeta(p.engine, p.escalated);
+                      const pTagCount = Array.isArray(p.tags) ? dedupeTags([p.tags]).length : 0;
+                      const isSelected = selectedPageIdx === idx;
+                      return (
+                        <button
+                          key={`page-${pNo}-${idx}`}
+                          type="button"
+                          role="tab"
+                          aria-selected={isSelected}
+                          onClick={() => setSelectedPageIdx(idx)}
+                          className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium ${
+                            isSelected
+                              ? "border-[#09090b] bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08)]"
+                              : "border-[#e4e4e7] bg-[#fafafa] text-[#52525b] hover:bg-white hover:text-[#09090b]"
+                          }`}
+                        >
+                          <span className="font-mono-data">Page {pNo}</span>
+                          {pMeta && (
+                            <Badge tone={pMeta.tone} dot title={pMeta.title}>
+                              {pMeta.label}
+                            </Badge>
+                          )}
+                          <span className="font-mono-data rounded bg-[#f4f4f5] px-1 py-[1px] text-[10px] text-[#71717a]">
+                            {pTagCount}t
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {displayedTags.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 bg-[#fafafa] px-3.5 py-2">
                     <span className="font-mono-data text-[10.5px] font-medium uppercase tracking-wide text-[#71717a]">
-                      {tags.length} {tags.length === 1 ? "tag" : "tags"}
+                      {displayedTags.length} {displayedTags.length === 1 ? "tag" : "tags"}
                     </span>
-                    {tags.map((tag) => (
+                    {displayedTags.map((tag) => (
                       <button
                         key={tag}
                         type="button"
-                        onClick={() => onAskWorkbench(`Inspect equipment tag "${tag}" in "${fileName}":\n\n${extracted}`)}
+                        onClick={() => {
+                          const scopeLabel = activePage
+                            ? `"${fileName}" (Page ${normalizePageNo(activePage, Number(selectedPageIdx))})`
+                            : `"${fileName}"`;
+                          onAskWorkbench(`Inspect equipment tag "${tag}" in ${scopeLabel}:\n\n${displayedText}`);
+                        }}
                         className="btn-press font-mono-data inline-flex items-center gap-1 rounded border border-[#bfdbfe] bg-[#eff6ff] px-1.5 py-0.5 text-[11px] font-medium text-[#1d4ed8] hover:border-[#1d4ed8] hover:bg-[#dbeafe]"
                       >
                         <span className="h-1.5 w-1.5 rounded-full bg-[#1d4ed8]" />
@@ -551,7 +794,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
 
                 {outputView === "preview" ? (
                   <div className="min-h-[320px] p-4">
-                    <MarkdownRenderer content={extracted} />
+                    <MarkdownRenderer content={displayedText} />
                   </div>
                 ) : (
                   <div className="surface-ide min-h-[320px] bg-[#0f1115] text-[#e4e4e7]">
@@ -560,7 +803,7 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
                       <span className="font-mono-data text-[10.5px] text-[#71717a]">{lineCount} lines</span>
                     </div>
                     <pre className="font-mono-data max-h-[520px] overflow-auto whitespace-pre-wrap break-words p-4 text-[12px] leading-relaxed text-[#e4e4e7]">
-                      {extracted}
+                      {displayedText}
                     </pre>
                   </div>
                 )}

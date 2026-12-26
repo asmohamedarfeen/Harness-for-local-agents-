@@ -263,3 +263,29 @@ export interface MemoryStats {
   disk_bytes: number;
   budget_tokens: number;
 }
+
+export type OcrEngine = "digital" | "glm-ocr" | "vlm-escalated" | string;
+
+export interface OcrPageResult {
+  page_no?: number;
+  page?: number;
+  text?: string;
+  tags?: string[];
+  engine?: OcrEngine;
+  quality?: number;
+  escalated?: boolean;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface OcrDocumentResult {
+  text?: string;
+  tags?: string[];
+  engine?: OcrEngine;
+  quality?: number;
+  escalated?: boolean;
+  pages?: OcrPageResult[];
+  page_count?: number;
+  filename?: string;
+  [key: string]: unknown;
+}
