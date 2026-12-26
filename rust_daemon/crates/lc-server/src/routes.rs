@@ -339,13 +339,19 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
     let response = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/health") => {
             let body = format!(
-                "{{\"status\":\"ok\",\"version\":\"0.3.0\",\"profile_id\":\"{}\",\"external_calls\":{}}}",
+                "{{\"status\":\"ok\",\"version\":\"0.3.0\",\"profile_id\":\"{}\",\"external_calls\":{},\"dev_auth\":{},\"audit_persisted\":{},\"audit_count\":{}}}",
                 escape_json(&guard.router.profile().profile_id),
-                guard.egress.external_calls()
+                guard.egress.external_calls(),
+                guard.dev_auth,
+                guard.audit_path.is_some(),
+                guard.audit.records().len()
             );
             HttpResponse::json(200, body)
         }
-        ("POST", "/api/auth/login") => handle_login(&guard, req, now_s),
+        ("POST", "/api/auth/login") => handle_login(&mut guard, req, now_s, now_ms),
+        ("POST", "/api/auth/logout") => handle_logout(&mut guard, req, now_s, now_ms),
+        ("GET", "/api/auth/me") => handle_auth_me(&guard, req, now_s),
+        ("POST", "/api/auth/users") => handle_upsert_user(&mut guard, req, now_s, now_ms),
         ("GET", "/api/models") => HttpResponse::json(200, guard.router.status_json()),
         ("GET", "/api/conversations") => handle_list_conversations(&guard, req, now_s),
         ("GET", "/api/memory/facts") => handle_list_memory_facts(&guard, req, now_s),
@@ -423,20 +429,164 @@ pub(crate) fn require_auth(state: &AppState, req: &HttpRequest, now_s: u64) -> R
     let token = req
         .bearer_token()
         .ok_or_else(|| HttpResponse::error_json(401, "missing bearer token"))?;
-    verify_jwt(token, &state.jwt_secret, now_s)
-        .map_err(|_| HttpResponse::error_json(401, "invalid or expired bearer token"))
+    let claims = verify_jwt(token, &state.jwt_secret, now_s)
+        .map_err(|_| HttpResponse::error_json(401, "invalid or expired bearer token"))?;
+    if !claims.jti.is_empty() && state.revocations.is_revoked(&claims.jti) {
+        return Err(HttpResponse::error_json(401, "token has been revoked"));
+    }
+    Ok(claims)
 }
 
-fn handle_login(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+fn handle_login(state: &mut AppState, req: &HttpRequest, now_s: u64, now_ms: u64) -> HttpResponse {
     if state.jwt_secret.is_empty() {
         return HttpResponse::error_json(500, "JWT secret is not configured");
     }
 
     let username = match extract_json_string(&req.body, "username") {
-        Some(u) if !u.trim().is_empty() => u,
+        Some(u) if !u.trim().is_empty() => u.trim().to_string(),
         _ => return HttpResponse::error_json(400, "missing or empty 'username'"),
     };
+    let password = extract_json_string(&req.body, "password").unwrap_or_default();
 
+    let role = if state.dev_auth {
+        // Explicit dev/demo mode: allow quick role selection, still checking password if supplied
+        // for an existing account.
+        if !password.is_empty() && state.user_store.get_role(&username).is_some() {
+            match state.user_store.authenticate(&username, &password) {
+                Some(r) => r,
+                None => {
+                    let ctx = TraceContext::new("auth", "login");
+                    state.append_audit(
+                        &ctx,
+                        now_ms,
+                        "auth_login_failed",
+                        format!("{{\"actor\":\"{}\",\"reason\":\"invalid_password\"}}", escape_json(&username)),
+                    );
+                    return HttpResponse::error_json(401, "invalid username or password");
+                }
+            }
+        } else {
+            let role_str = match extract_json_string(&req.body, "role") {
+                Some(r) => r,
+                None => return HttpResponse::error_json(400, "missing 'role'"),
+            };
+            match role_from_str(&role_str) {
+                Some(r) => r,
+                None => {
+                    return HttpResponse::error_json(
+                        400,
+                        "invalid 'role'; expected admin, engineer, or reviewer",
+                    )
+                }
+            }
+        }
+    } else {
+        // Production / hardened mode: require valid password and use server-stored role ONLY.
+        if password.is_empty() {
+            return HttpResponse::error_json(401, "password is required");
+        }
+        match state.user_store.authenticate(&username, &password) {
+            Some(r) => r,
+            None => {
+                let ctx = TraceContext::new("auth", "login");
+                state.append_audit(
+                    &ctx,
+                    now_ms,
+                    "auth_login_failed",
+                    format!("{{\"actor\":\"{}\",\"reason\":\"invalid_credentials\"}}", escape_json(&username)),
+                );
+                return HttpResponse::error_json(401, "invalid username or password");
+            }
+        }
+    };
+
+    let claims = JwtClaims::new(username.clone(), role, now_s + 3600);
+
+    let token = match issue_jwt(&claims, &state.jwt_secret) {
+        Ok(t) => t,
+        Err(e) => return HttpResponse::error_json(500, &e.to_string()),
+    };
+
+    let ctx = TraceContext::new("auth", "login");
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "auth_login_ok",
+        format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"status\":\"OK\"}}",
+            escape_json(&username),
+            role_to_str(role)
+        ),
+    );
+
+    let body = format!(
+        "{{\"token\":\"{}\",\"role\":\"{}\",\"username\":\"{}\"}}",
+        escape_json(&token),
+        role_to_str(role),
+        escape_json(&username)
+    );
+    HttpResponse::json(200, body)
+}
+
+fn handle_logout(state: &mut AppState, req: &HttpRequest, now_s: u64, now_ms: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !claims.jti.is_empty() {
+        if let Err(e) = state.revocations.revoke(&claims.jti) {
+            return HttpResponse::error_json(500, &format!("failed revoking token: {e}"));
+        }
+    }
+    let ctx = TraceContext::new("auth", "logout");
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "auth_logout",
+        format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"status\":\"OK\"}}",
+            escape_json(&claims.sub),
+            role_to_str(claims.role)
+        ),
+    );
+    HttpResponse::json(200, "{\"ok\":true}")
+}
+
+fn handle_auth_me(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let body = format!(
+        "{{\"username\":\"{}\",\"role\":\"{}\",\"exp_unix_s\":{}}}",
+        escape_json(&claims.sub),
+        role_to_str(claims.role),
+        claims.exp_unix_s
+    );
+    HttpResponse::json(200, body)
+}
+
+fn handle_upsert_user(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role != Role::Admin {
+        return HttpResponse::error_json(403, "admin role required");
+    }
+    let username = match extract_json_string(&req.body, "username") {
+        Some(u) if !u.trim().is_empty() => u.trim().to_string(),
+        _ => return HttpResponse::error_json(400, "missing or empty 'username'"),
+    };
+    let password = match extract_json_string(&req.body, "password") {
+        Some(p) if !p.is_empty() => p,
+        _ => return HttpResponse::error_json(400, "missing or empty 'password'"),
+    };
     let role_str = match extract_json_string(&req.body, "role") {
         Some(r) => r,
         None => return HttpResponse::error_json(400, "missing 'role'"),
@@ -450,25 +600,29 @@ fn handle_login(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse
             )
         }
     };
-
-    let claims = JwtClaims {
-        sub: username.clone(),
-        role,
-        exp_unix_s: now_s + 3600,
-    };
-
-    let token = match issue_jwt(&claims, &state.jwt_secret) {
-        Ok(t) => t,
-        Err(e) => return HttpResponse::error_json(500, &e.to_string()),
-    };
-
-    let body = format!(
-        "{{\"token\":\"{}\",\"role\":\"{}\",\"username\":\"{}\"}}",
-        escape_json(&token),
-        role_to_str(role),
-        escape_json(&username)
+    if let Err(e) = state.user_store.upsert_user(&username, role, &password, now_s) {
+        return HttpResponse::error_json(400, &e.to_string());
+    }
+    let ctx = TraceContext::new("auth", "user_admin");
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "auth_user_upserted",
+        format!(
+            "{{\"actor\":\"{}\",\"target_user\":\"{}\",\"role\":\"{}\",\"status\":\"OK\"}}",
+            escape_json(&claims.sub),
+            escape_json(&username),
+            role_to_str(role)
+        ),
     );
-    HttpResponse::json(200, body)
+    HttpResponse::json(
+        201,
+        format!(
+            "{{\"username\":\"{}\",\"role\":\"{}\"}}",
+            escape_json(&username),
+            role_to_str(role)
+        ),
+    )
 }
 
 pub(crate) fn is_live_llm_enabled() -> bool {
@@ -781,7 +935,7 @@ fn handle_create_task(
         escape_json(&plan.model_id),
         plan.swap_count
     );
-    state.audit.append(&ctx, now_ms, "task_created", audit_payload);
+    state.append_audit(&ctx, now_ms, "task_created", audit_payload);
 
     let current_state = sm.state().as_str().to_string();
     state.tasks.push(TaskRecord {
@@ -886,7 +1040,7 @@ fn handle_approve_task(
         role_to_str(claims.role),
         escape_json(&new_state)
     );
-    state.audit.append(&ctx, now_ms, "task_approval", payload);
+    state.append_audit(&ctx, now_ms, "task_approval", payload);
 
     let body = format!(
         "{{\"task_id\":\"{}\",\"approved\":{approved},\"state\":\"{}\"}}",
@@ -1869,7 +2023,7 @@ pub fn handle_stream_chat(
             escape_json(&plan.model_id),
             escape_json(&conversation_id)
         );
-        guard.audit.append(&ctx, now_ms, "task_created", audit_payload);
+        guard.append_audit(&ctx, now_ms, "task_created", audit_payload);
 
         (
             task_id,

@@ -220,20 +220,109 @@ fn main() {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data/memory"));
-    let app_state = AppState::with_memory_dir(profile, jwt_secret, memory_dir.clone());
+    let audit_path = env::var("LOCALCODEX_AUDIT_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/audit/audit.jsonl"));
+    let auth_dir = env::var("LOCALCODEX_AUTH_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/auth"));
+    let dev_auth = matches!(
+        env::var("LC_DEV_AUTH").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+    );
+
+    let mut app_state = match AppState::with_stage1_storage(
+        profile,
+        jwt_secret,
+        memory_dir.clone(),
+        audit_path.clone(),
+        auth_dir.clone(),
+        dev_auth,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                format_log_json(
+                    "ERROR",
+                    "lc-server",
+                    "storage_init_failed",
+                    &startup_ctx,
+                    &format!(
+                        "fail-closed startup error (audit='{}', auth='{}'): {e}",
+                        audit_path.display(),
+                        auth_dir.display()
+                    ),
+                )
+            );
+            process::exit(1);
+        }
+    };
+
+    if app_state.user_store.is_empty() {
+        if let Ok(admin_pw) = env::var("LC_ADMIN_PASSWORD") {
+            if !admin_pw.is_empty() {
+                let admin_user = env::var("LC_ADMIN_USER")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "admin".to_string());
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Err(e) = app_state.user_store.upsert_user(
+                    &admin_user,
+                    lc_policy::Role::Admin,
+                    &admin_pw,
+                    now_s,
+                ) {
+                    eprintln!(
+                        "{}",
+                        format_log_json(
+                            "ERROR",
+                            "lc-server",
+                            "admin_bootstrap_failed",
+                            &startup_ctx,
+                            &format!("failed bootstrapping admin user: {e}"),
+                        )
+                    );
+                    process::exit(1);
+                }
+                println!(
+                    "{}",
+                    format_log_json(
+                        "INFO",
+                        "lc-server",
+                        "admin_bootstrapped",
+                        &startup_ctx,
+                        &format!("bootstrapped initial admin user '{admin_user}'"),
+                    )
+                );
+            }
+        }
+    }
 
     println!(
         "{}",
         format_log_json(
             "INFO",
             "lc-server",
-            "memory_loaded",
+            "storage_loaded",
             &startup_ctx,
             &format!(
-                "loaded {} conversation(s) and {} pinned fact(s) from '{}'",
+                "auth_mode={} users={} audit_events={} conversations={} facts={}",
+                if dev_auth { "dev_auth" } else { "password_enforced" },
+                app_state.user_store.len(),
+                app_state.audit.records().len(),
                 app_state.conversations.len(),
-                app_state.memory_facts.len(),
-                memory_dir.display()
+                app_state.memory_facts.len()
             ),
         )
     );

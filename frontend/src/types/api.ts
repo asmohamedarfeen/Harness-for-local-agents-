@@ -17,11 +17,20 @@ export interface LoginResponse {
   username: string;
 }
 
+export interface AuthMeResponse {
+  username: string;
+  role: UserRole;
+  exp_unix_s?: number;
+}
+
 export interface HealthResponse {
   status: string;
   version: string;
   profile_id: string;
   external_calls: number;
+  dev_auth?: boolean;
+  audit_persisted?: boolean;
+  audit_count?: number;
 }
 
 export interface NetworkStatus {
@@ -147,11 +156,25 @@ export interface StreamEvent {
   payload?: Record<string, unknown>;
 }
 
+export type SandboxIsolationMode =
+  | "docker_isolated"
+  | "subprocess_restricted"
+  | "blocked";
+
+export interface SandboxRuntimeStatus {
+  isolation_mode?: SandboxIsolationMode;
+  docker_available?: boolean;
+  network_disabled?: boolean;
+  ast_guard_enabled?: boolean;
+  detail?: string;
+}
+
 export interface WorkerResponse {
   ok?: boolean;
   status?: string;
   worker?: string;
   action?: string;
+  isolation_mode?: SandboxIsolationMode;
   result?: unknown;
   artifact?: {
     name?: string;
@@ -239,4 +262,30 @@ export interface MemoryStats {
   fact_count: number;
   disk_bytes: number;
   budget_tokens: number;
+}
+
+export type OcrEngine = "digital" | "glm-ocr" | "vlm-escalated" | string;
+
+export interface OcrPageResult {
+  page_no?: number;
+  page?: number;
+  text?: string;
+  tags?: string[];
+  engine?: OcrEngine;
+  quality?: number;
+  escalated?: boolean;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface OcrDocumentResult {
+  text?: string;
+  tags?: string[];
+  engine?: OcrEngine;
+  quality?: number;
+  escalated?: boolean;
+  pages?: OcrPageResult[];
+  page_count?: number;
+  filename?: string;
+  [key: string]: unknown;
 }

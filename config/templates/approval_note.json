@@ -1,0 +1,19 @@
+{
+  "name": "approval_note",
+  "format": "docx",
+  "classification": "CONFIDENTIAL — ON-PREMISE ONLY",
+  "header": "LocalCodex · Engineering Approval Note",
+  "footer": "CONFIDENTIAL — ON-PREMISE ONLY · Generated offline by LocalCodex Sovereign Workbench",
+  "sign_off_fields": [
+    "Prepared By",
+    "Reviewed By",
+    "Approved By"
+  ],
+  "sections": [
+    "Executive Summary",
+    "Findings",
+    "Recommendation",
+    "References",
+    "Sign-Off"
+  ]
+}

@@ -1,6 +1,7 @@
 import type {
   ArtifactItem,
   AuditResponse,
+  AuthMeResponse,
   CompactionResult,
   ConversationDetail,
   ConversationSummary,
@@ -149,10 +150,43 @@ export function getHealth(): Promise<HealthResponse> {
   return request<HealthResponse>("/api/health");
 }
 
-export function login(username: string, role: UserRole): Promise<LoginResponse> {
+export function login(
+  username: string,
+  role: UserRole,
+  password?: string,
+): Promise<LoginResponse> {
+  const body: { username: string; role: UserRole; password?: string } = {
+    username,
+    role,
+  };
+  if (password !== undefined && password !== "") {
+    body.password = password;
+  }
   return request<LoginResponse>("/api/auth/login", {
     method: "POST",
-    body: { username, role },
+    body,
+  });
+}
+
+export async function logout(token?: string | null): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  try {
+    await fetch(`${baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers,
+    });
+  } catch {
+    // best-effort logout; ignore network errors or already-expired tokens
+  }
+}
+
+export function getMe(token: string): Promise<AuthMeResponse> {
+  return request<AuthMeResponse>("/api/auth/me", {
+    method: "GET",
+    token,
   });
 }
 

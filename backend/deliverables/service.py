@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
 import shutil
+import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -29,6 +33,42 @@ FORMULA_ERROR_TOKENS: tuple[str, ...] = (
 )
 
 _CELL_REF_RE = re.compile(r"^([A-Za-z]+)([1-9][0-9]*)$")
+_TEMPLATES_DIR = Path(__file__).resolve().parents[2] / "config" / "templates"
+_DEFAULT_CLASSIFICATION = "CONFIDENTIAL — ON-PREMISE ONLY"
+_DEFAULT_HEADER = "LocalCodex · Engineering Approval Note"
+_DEFAULT_FOOTER = (
+    "CONFIDENTIAL — ON-PREMISE ONLY · Generated offline by LocalCodex Sovereign Workbench"
+)
+
+
+def load_deliverable_template(name: str) -> dict[str, Any]:
+    """Load a corporate deliverable template JSON from ``config/templates/`` with safe defaults."""
+    safe_name = Path(name).stem
+    default_format = {
+        "approval_note": "docx",
+        "engineering_sheet": "xlsx",
+        "board_deck": "pptx",
+    }.get(safe_name, "docx")
+    defaults: dict[str, Any] = {
+        "name": safe_name,
+        "format": default_format,
+        "classification": _DEFAULT_CLASSIFICATION,
+        "header": _DEFAULT_HEADER,
+        "footer": _DEFAULT_FOOTER,
+    }
+    if safe_name == "approval_note":
+        defaults["sign_off_fields"] = ["Prepared By", "Reviewed By", "Approved By"]
+
+    template_path = _TEMPLATES_DIR / f"{safe_name}.json"
+    if not template_path.is_file():
+        return defaults
+    try:
+        loaded = json.loads(template_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return {**defaults, **loaded}
+    except (OSError, json.JSONDecodeError):
+        return defaults
+    return defaults
 
 
 def sha256_file(path: Path) -> str:
@@ -127,6 +167,10 @@ def build_docx_approval_note(
         paragraphs.append(_docx_paragraph("References", bold=True))
         for ref in references:
             paragraphs.append(_docx_paragraph(f"- {ref}"))
+
+    template = load_deliverable_template("approval_note")
+    footer_text = str(template.get("footer") or template.get("classification") or _DEFAULT_CLASSIFICATION)
+    paragraphs.append(_docx_paragraph(footer_text))
 
     body_xml = "".join(paragraphs)
     document_xml = (
@@ -344,6 +388,111 @@ def build_xlsx_workbook(
     }
 
 
+def verify_deliverable_qa(path: Path, timeout_s: float = 60.0) -> dict[str, Any]:
+    """Verify a deliverable via headless LibreOffice when available, else honest structural QA."""
+    target = Path(path)
+    fmt = target.suffix.lower().lstrip(".")
+    sha256 = sha256_file(target)
+    lo_avail = libreoffice_available()
+
+    if lo_avail:
+        lo_bin = shutil.which("soffice") or shutil.which("libreoffice") or "soffice"
+        formula_errors: list[dict[str, str]] = []
+        formula_count = 0
+        pdf_verified = False
+        qa_verified = False
+
+        with tempfile.TemporaryDirectory(prefix="localcodex_lo_") as tmpdir:
+            tmp_path = Path(tmpdir)
+            profile_dir = tmp_path / "lo_profile"
+            out_dir = tmp_path / "out"
+            home_dir = tmp_path / "home"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            home_dir.mkdir(parents=True, exist_ok=True)
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home_dir),
+                "TMPDIR": str(tmp_path),
+                "DO_NOT_TRACK": "1",
+                "HF_HUB_OFFLINE": "1",
+            }
+            convert_fmt = "xlsx" if fmt == "xlsx" else "pdf"
+            cmd = [
+                lo_bin,
+                "--headless",
+                f"-env:UserInstallation=file://{profile_dir.as_posix()}",
+                "--convert-to",
+                convert_fmt,
+                "--outdir",
+                str(out_dir),
+                str(target),
+            ]
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+
+            if proc.returncode == 0:
+                if fmt == "xlsx":
+                    recalc_path = out_dir / target.name
+                    if not recalc_path.is_file():
+                        candidates = list(out_dir.glob("*.xlsx"))
+                        recalc_path = candidates[0] if candidates else recalc_path
+                    if recalc_path.is_file():
+                        qa = check_xlsx_formulas(recalc_path)
+                        formula_errors = list(qa["formula_errors"])
+                        formula_count = int(qa["formula_count"])
+                        qa_verified = bool(qa["qa_verified"])
+                else:
+                    pdf_path = out_dir / f"{target.stem}.pdf"
+                    if not pdf_path.is_file():
+                        candidates = list(out_dir.glob("*.pdf"))
+                        pdf_path = candidates[0] if candidates else pdf_path
+                    if pdf_path.is_file() and pdf_path.stat().st_size > 0:
+                        with pdf_path.open("rb") as fh:
+                            pdf_verified = fh.read(5) == b"%PDF-"
+                    qa_verified = pdf_verified
+
+        return {
+            "qa_verified": qa_verified,
+            "qa_mode": "libreoffice_verified",
+            "libreoffice_available": True,
+            "format": fmt,
+            "sha256": sha256,
+            "formula_errors": formula_errors,
+            "formula_count": formula_count,
+            "pdf_verified": pdf_verified,
+        }
+
+    # Honest fallback when LibreOffice is unavailable: structural inspection only.
+    formula_errors = []
+    formula_count = 0
+    if fmt == "xlsx":
+        qa = check_xlsx_formulas(target)
+        formula_errors = list(qa["formula_errors"])
+        formula_count = int(qa["formula_count"])
+        qa_verified = bool(qa["qa_verified"])
+    else:
+        qa_verified = target.is_file() and target.stat().st_size > 0 and zipfile.is_zipfile(target)
+
+    return {
+        "qa_verified": qa_verified,
+        "qa_mode": "structural_only",
+        "libreoffice_available": False,
+        "format": fmt,
+        "sha256": sha256,
+        "formula_errors": formula_errors,
+        "formula_count": formula_count,
+        "pdf_verified": False,
+    }
+
+
 def dispatch_deliverables_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
     """Dispatch a deliverables worker action by name."""
     if action == "create_approval_note":
@@ -364,6 +513,8 @@ def dispatch_deliverables_action(action: str, args: dict[str, Any]) -> dict[str,
         )
     if action == "verify_workbook":
         return check_xlsx_formulas(Path(args["path"]))
+    if action == "verify_qa":
+        return verify_deliverable_qa(Path(args["path"]))
     if action == "create_board_deck":
         from backend.deliverables.pptx_builder import build_pptx_board_deck
 
@@ -406,10 +557,23 @@ class DeliverableService:
         run_vlm_visual_qa: bool = False,
         trace_id: str | None = None,
     ) -> QaVerificationReport:
-        """Convert to PDF via headless LibreOffice, check formulas, and render PNG previews."""
+        """Convert to PDF via headless LibreOffice, check formulas, and report QA honestly."""
         self._logger.debug(
             "deliverables.verify_with_libreoffice requested",
-            extra={"trace_id": trace_id},
+            extra={"trace_id": trace_id, "run_vlm_visual_qa": run_vlm_visual_qa},
         )
-        # TODO(M2): Invoke sandboxed ocr-doc-worker LibreOffice + pdf2image QA loop.
-        raise NotImplementedError("TODO(M2): implement LibreOffice QA verification")
+        result = verify_deliverable_qa(Path(artifact_path))
+        formatted_errors = [
+            f"{err.get('cell', '')}: {err.get('token', '')}".strip(": ")
+            for err in result["formula_errors"]
+        ]
+        notes = f"qa_mode={result['qa_mode']}; sha256={result['sha256']}"
+        if run_vlm_visual_qa:
+            notes += "; vlm_visual_qa=not_executed"
+        return QaVerificationReport(
+            passed=bool(result["qa_verified"]),
+            page_count=1 if result["pdf_verified"] else 0,
+            formula_errors=formatted_errors,
+            preview_png_paths=[],
+            notes=notes,
+        )

@@ -6,10 +6,14 @@ import ast
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,9 @@ from backend.sandbox.schemas import (
     SandboxExecResult,
     ShadowCheckpoint,
 )
+
+DEFAULT_SANDBOX_IMAGE = "localcodex-sandbox:local"
+_DOCKER_RUNTIME_CACHE: dict[str, Any] | None = None
 
 FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
     {
@@ -40,6 +47,17 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
 
 FORBIDDEN_CALLS: frozenset[str] = frozenset(
     {
+        "eval",
+        "exec",
+        "compile",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "__import__",
+        "open",
         "shutil.rmtree",
         "os.system",
         "os.popen",
@@ -73,6 +91,17 @@ _FALLBACK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("forbidden import: http.client", re.compile(r"\b(?:import|from)\s+http\.client\b")),
     ("forbidden import: httpx", re.compile(r"\b(?:import|from)\s+httpx\b")),
     ("forbidden import: subprocess", re.compile(r"\b(?:import|from)\s+subprocess\b")),
+    ("forbidden call: eval", re.compile(r"\beval\s*\(")),
+    ("forbidden call: exec", re.compile(r"\bexec\s*\(")),
+    ("forbidden call: compile", re.compile(r"\bcompile\s*\(")),
+    ("forbidden call: getattr", re.compile(r"\bgetattr\s*\(")),
+    ("forbidden call: setattr", re.compile(r"\bsetattr\s*\(")),
+    ("forbidden call: delattr", re.compile(r"\bdelattr\s*\(")),
+    ("forbidden call: globals", re.compile(r"\bglobals\s*\(")),
+    ("forbidden call: locals", re.compile(r"\blocals\s*\(")),
+    ("forbidden call: vars", re.compile(r"\bvars\s*\(")),
+    ("forbidden call: __import__", re.compile(r"\b__import__\s*\(")),
+    ("forbidden call: open", re.compile(r"\bopen\s*\(")),
     ("forbidden call: shutil.rmtree", re.compile(r"\bshutil\.rmtree\s*\(")),
     ("forbidden call: os.system", re.compile(r"\bos\.system\s*\(")),
 )
@@ -91,44 +120,110 @@ def _attr_dotted_name(node: ast.AST) -> str | None:
     return None
 
 
+def _allow_subprocess_fallback() -> bool:
+    """Return whether restricted subprocess execution is allowed when Docker is unavailable."""
+    raw = os.environ.get("LC_ALLOW_SUBPROCESS_SANDBOX", "1").strip().lower()
+    return raw not in {"0", "false", "no"}
+
+
+def detect_docker_runtime(refresh: bool = False) -> dict[str, Any]:
+    """Detect whether a local Docker runtime is available for isolated sandbox runs.
+
+    Caches the result unless ``refresh=True``. Respects optional ``LC_DOCKER_RUNTIME``
+    (for example ``runsc`` for gVisor) and ``LC_DOCKER_SANDBOX_IMAGE``.
+    """
+    global _DOCKER_RUNTIME_CACHE
+    if _DOCKER_RUNTIME_CACHE is not None and not refresh:
+        return dict(_DOCKER_RUNTIME_CACHE)
+
+    image = os.environ.get("LC_DOCKER_SANDBOX_IMAGE", DEFAULT_SANDBOX_IMAGE).strip() or DEFAULT_SANDBOX_IMAGE
+    configured_runtime = os.environ.get("LC_DOCKER_RUNTIME", "").strip() or None
+    available = False
+
+    if shutil.which("docker") is not None:
+        try:
+            proc = subprocess.run(
+                ["docker", "info"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            available = proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            available = False
+
+    result: dict[str, Any] = {
+        "available": available,
+        "runtime": configured_runtime,
+        "image": image,
+    }
+    _DOCKER_RUNTIME_CACHE = result
+    return dict(result)
+
+
+def _docker_image_exists(image: str) -> bool:
+    """Return True if the specified Docker image exists locally."""
+    if shutil.which("docker") is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def build_docker_sandbox_cmd(
     script_path: str,
-    image: str = "localcodex-sandbox:local",
+    image: str = DEFAULT_SANDBOX_IMAGE,
     memory_mb: int = 2048,
     cpus: float = 2.0,
     pids_limit: int = 128,
+    runtime: str | None = None,
 ) -> list[str]:
     """Build a hardened, zero-egress Docker run command for executing a Python script.
 
     Enforces ``--network none``, ``--cap-drop ALL``, ``no-new-privileges``,
-    ``--read-only``, and resource limits for memory, CPUs, and PIDs.
+    ``--read-only``, non-root ``--user 65534:65534``, optional ``--runtime``,
+    and resource limits for memory, CPUs, and PIDs.
     """
-    return [
-        "docker",
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--read-only",
-        "--memory",
-        f"{memory_mb}m",
-        "--cpus",
-        f"{cpus}",
-        "--pids-limit",
-        str(pids_limit),
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=64m",
-        "-v",
-        f"{script_path}:/sandbox/script.py:ro",
-        image,
-        "python3",
-        "-I",
-        "/sandbox/script.py",
-    ]
+    cmd = ["docker", "run", "--rm"]
+    if runtime:
+        cmd.extend(["--runtime", runtime])
+    cmd.extend(
+        [
+            "--network",
+            "none",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--read-only",
+            "--user",
+            "65534:65534",
+            "--memory",
+            f"{memory_mb}m",
+            "--cpus",
+            f"{cpus}",
+            "--pids-limit",
+            str(pids_limit),
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "-v",
+            f"{script_path}:/sandbox/script.py:ro",
+            image,
+            "python3",
+            "-I",
+            "/sandbox/script.py",
+        ]
+    )
+    return cmd
 
 
 def check_script_safety(code: str) -> tuple[bool, list[str]]:
@@ -168,7 +263,7 @@ def check_script_safety(code: str) -> tuple[bool, list[str]]:
             dotted = _attr_dotted_name(node.func)
             if dotted in FORBIDDEN_CALLS:
                 _add(f"forbidden call: {dotted}")
-            elif dotted == "__import__" and node.args:
+            if dotted == "__import__" and node.args:
                 arg0 = node.args[0]
                 if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
                     root = arg0.value.split(".", 1)[0]
@@ -179,10 +274,12 @@ def check_script_safety(code: str) -> tuple[bool, list[str]]:
 
 
 def run_python_calc(code: str, timeout_s: float = 10.0) -> dict[str, Any]:
-    """Execute a pure-Python calculation script in an isolated temp directory.
+    """Execute a pure-Python calculation script in an isolated sandbox.
 
     Rejects scripts flagged by :func:`check_script_safety` without executing them.
-    Runs with ``sys.executable -I`` and a scrubbed offline environment.
+    Uses Docker ``--network none`` when available and configured, or falls back to
+    ``sys.executable -I`` in a temp directory with a scrubbed env unless
+    ``LC_ALLOW_SUBPROCESS_SANDBOX=0`` is set.
     """
     is_safe, violations = check_script_safety(code)
     if not is_safe:
@@ -195,27 +292,56 @@ def run_python_calc(code: str, timeout_s: float = 10.0) -> dict[str, Any]:
             "exit_code": None,
             "duration_ms": 0.0,
             "timed_out": False,
+            "isolation_mode": "blocked",
+        }
+
+    rt = detect_docker_runtime()
+    force_docker = os.environ.get("LC_USE_DOCKER_SANDBOX", "").strip() == "1"
+    use_docker = bool(rt["available"]) and (force_docker or _docker_image_exists(str(rt["image"])))
+
+    if not use_docker and not _allow_subprocess_fallback():
+        return {
+            "ok": False,
+            "rejected": True,
+            "violations": [],
+            "stdout": "",
+            "stderr": "Docker sandbox unavailable and subprocess fallback disabled (LC_ALLOW_SUBPROCESS_SANDBOX=0)",
+            "exit_code": None,
+            "duration_ms": 0.0,
+            "timed_out": False,
+            "isolation_mode": "blocked",
         }
 
     with tempfile.TemporaryDirectory(prefix="localcodex_calc_") as tmpdir:
         script_path = Path(tmpdir) / "calc.py"
         script_path.write_text(code, encoding="utf-8")
 
-        env = {
-            "HF_HUB_OFFLINE": "1",
-            "TRANSFORMERS_OFFLINE": "1",
-            "DO_NOT_TRACK": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONNOUSERSITE": "1",
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "TMPDIR": tmpdir,
-            "HOME": tmpdir,
-        }
+        if use_docker:
+            cmd = build_docker_sandbox_cmd(
+                script_path=str(script_path),
+                image=str(rt["image"]),
+                runtime=rt["runtime"],
+            )
+            isolation_mode = "docker_isolated"
+            env = None
+        else:
+            cmd = [sys.executable, "-I", str(script_path)]
+            isolation_mode = "subprocess_restricted"
+            env = {
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "DO_NOT_TRACK": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "TMPDIR": tmpdir,
+                "HOME": tmpdir,
+            }
 
         start = time.perf_counter()
         try:
             proc = subprocess.run(
-                [sys.executable, "-I", str(script_path)],
+                cmd,
                 cwd=tmpdir,
                 env=env,
                 capture_output=True,
@@ -236,6 +362,7 @@ def run_python_calc(code: str, timeout_s: float = 10.0) -> dict[str, Any]:
                 "exit_code": None,
                 "duration_ms": duration_ms,
                 "timed_out": True,
+                "isolation_mode": isolation_mode,
             }
 
         duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
@@ -248,29 +375,63 @@ def run_python_calc(code: str, timeout_s: float = 10.0) -> dict[str, Any]:
             "exit_code": proc.returncode,
             "duration_ms": duration_ms,
             "timed_out": False,
+            "isolation_mode": isolation_mode,
         }
 
 
-def dispatch_sandbox_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch a sandbox worker action by name."""
-    if action == "check_safety":
-        safe, violations = check_script_safety(str(args.get("code", "")))
-        return {"safe": safe, "violations": violations}
-    if action == "docker_cmd":
-        cmd = build_docker_sandbox_cmd(
-            script_path=str(args["script_path"]),
-            image=str(args.get("image", "localcodex-sandbox:local")),
-            memory_mb=int(args.get("memory_mb", 2048)),
-            cpus=float(args.get("cpus", 2.0)),
-            pids_limit=int(args.get("pids_limit", 128)),
-        )
-        return {"command": cmd}
-    if action == "run_calc":
-        return run_python_calc(
-            code=str(args.get("code", "")),
-            timeout_s=float(args.get("timeout_s", 10.0)),
-        )
-    raise ValueError(f"Unsupported sandbox action: {action!r}")
+class _InMemorySandboxRepository:
+    """Minimal in-memory repository used by stateless dispatch helpers."""
+
+    def __init__(self) -> None:
+        self._items: dict[str, list[ShadowCheckpoint]] = {}
+
+    def save_checkpoint(self, checkpoint: ShadowCheckpoint) -> ShadowCheckpoint:
+        self._items.setdefault(checkpoint.task_id, []).append(checkpoint)
+        return checkpoint
+
+    def list_checkpoints(self, task_id: str) -> list[ShadowCheckpoint]:
+        return list(self._items.get(task_id, []))
+
+
+def _run_shadow_git(
+    shadow_dir: Path,
+    workspace: Path,
+    git_args: list[str],
+) -> subprocess.CompletedProcess[str]:
+    """Run a git command scoped strictly to ``shadow_dir`` and ``workspace``."""
+    env = dict(os.environ)
+    env["GIT_DIR"] = str(shadow_dir)
+    env["GIT_WORK_TREE"] = str(workspace)
+    env["GIT_AUTHOR_NAME"] = "LocalCodex Sandbox"
+    env["GIT_AUTHOR_EMAIL"] = "sandbox@localcodex.local"
+    env["GIT_COMMITTER_NAME"] = "LocalCodex Sandbox"
+    env["GIT_COMMITTER_EMAIL"] = "sandbox@localcodex.local"
+    return subprocess.run(
+        ["git", *git_args],
+        cwd=str(workspace),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _ensure_shadow_git_repo(shadow_dir: Path, workspace: Path) -> None:
+    """Initialize an isolated ``.shadow_git/`` repository without touching user ``.git``."""
+    if not (shadow_dir / "HEAD").exists():
+        shadow_dir.mkdir(parents=True, exist_ok=True)
+        _run_shadow_git(shadow_dir, workspace, ["init", "--quiet"])
+    exclude_file = shadow_dir / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+    lines = {line.strip() for line in existing.splitlines() if line.strip()}
+    needed = {".shadow_git/", ".git/"}
+    if not needed.issubset(lines):
+        updated = existing.rstrip()
+        if updated:
+            updated += "\n"
+        updated += "\n".join(sorted(needed - lines)) + "\n"
+        exclude_file.write_text(updated, encoding="utf-8")
 
 
 class SandboxService:
@@ -283,6 +444,7 @@ class SandboxService:
     ) -> None:
         self._repository = repository
         self._logger = logger or logging.getLogger(__name__)
+        self._workspaces: dict[str, str] = {}
 
     def execute_isolated(
         self,
@@ -303,8 +465,30 @@ class SandboxService:
     ) -> ShadowCheckpoint:
         """Commit workspace state to ``.shadow_git/`` prior to mutating tools."""
         self._logger.debug("sandbox.create_checkpoint requested", extra={"trace_id": trace_id})
-        # TODO(M1): Initialize/commit hidden .shadow_git repo without touching user .git.
-        raise NotImplementedError("TODO(M1): implement Shadow Git checkpoint creation")
+        workspace = Path(workspace_path).resolve()
+        if not workspace.is_dir():
+            raise FileNotFoundError(f"Workspace directory does not exist: {workspace}")
+
+        shadow_dir = workspace / ".shadow_git"
+        _ensure_shadow_git_repo(shadow_dir, workspace)
+
+        _run_shadow_git(shadow_dir, workspace, ["add", "-A"])
+        _run_shadow_git(
+            shadow_dir,
+            workspace,
+            ["commit", "--allow-empty", "--quiet", "-m", label],
+        )
+        commit_sha = _run_shadow_git(shadow_dir, workspace, ["rev-parse", "HEAD"]).stdout.strip()
+
+        checkpoint = ShadowCheckpoint(
+            checkpoint_id=f"ckpt-{uuid.uuid4().hex[:12]}",
+            task_id=task_id,
+            shadow_git_commit=commit_sha,
+            label=label,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._workspaces[task_id] = str(workspace)
+        return self._repository.save_checkpoint(checkpoint)
 
     def rollback_checkpoint(
         self,
@@ -314,5 +498,66 @@ class SandboxService:
     ) -> ShadowCheckpoint:
         """Restore task workspace files to a prior Shadow Git commit."""
         self._logger.debug("sandbox.rollback_checkpoint requested", extra={"trace_id": trace_id})
-        # TODO(M1): Rewind workspace safely and append audit event.
-        raise NotImplementedError("TODO(M1): implement Shadow Git rollback")
+        target = next(
+            (cp for cp in self._repository.list_checkpoints(task_id) if cp.checkpoint_id == checkpoint_id),
+            None,
+        )
+        if target is None:
+            raise ValueError(f"Checkpoint {checkpoint_id!r} not found for task {task_id!r}")
+
+        workspace_str = self._workspaces.get(task_id)
+        if not workspace_str:
+            raise ValueError(f"Workspace path unknown for task {task_id!r}")
+        workspace = Path(workspace_str)
+        shadow_dir = workspace / ".shadow_git"
+        if not shadow_dir.is_dir():
+            raise FileNotFoundError(f"Shadow git repository not found: {shadow_dir}")
+
+        _run_shadow_git(shadow_dir, workspace, ["checkout", "--force", target.shadow_git_commit, "--", "."])
+        _run_shadow_git(shadow_dir, workspace, ["clean", "-fd"])
+        return target
+
+
+_DISPATCH_SERVICE = SandboxService(repository=_InMemorySandboxRepository())
+
+
+def dispatch_sandbox_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch a sandbox worker action by name."""
+    if action == "runtime_status":
+        status = detect_docker_runtime(refresh=bool(args.get("refresh", False)))
+        status["allow_subprocess_fallback"] = _allow_subprocess_fallback()
+        return status
+    if action == "check_safety":
+        safe, violations = check_script_safety(str(args.get("code", "")))
+        return {"safe": safe, "violations": violations}
+    if action == "docker_cmd":
+        cmd = build_docker_sandbox_cmd(
+            script_path=str(args["script_path"]),
+            image=str(args.get("image", DEFAULT_SANDBOX_IMAGE)),
+            memory_mb=int(args.get("memory_mb", 2048)),
+            cpus=float(args.get("cpus", 2.0)),
+            pids_limit=int(args.get("pids_limit", 128)),
+            runtime=args.get("runtime"),
+        )
+        return {"command": cmd}
+    if action == "run_calc":
+        return run_python_calc(
+            code=str(args.get("code", "")),
+            timeout_s=float(args.get("timeout_s", 10.0)),
+        )
+    if action == "create_checkpoint":
+        ckpt = _DISPATCH_SERVICE.create_checkpoint(
+            task_id=str(args["task_id"]),
+            workspace_path=str(args["workspace_path"]),
+            label=str(args.get("label", "checkpoint")),
+            trace_id=args.get("trace_id"),
+        )
+        return asdict(ckpt)
+    if action == "rollback_checkpoint":
+        ckpt = _DISPATCH_SERVICE.rollback_checkpoint(
+            task_id=str(args["task_id"]),
+            checkpoint_id=str(args["checkpoint_id"]),
+            trace_id=args.get("trace_id"),
+        )
+        return asdict(ckpt)
+    raise ValueError(f"Unsupported sandbox action: {action!r}")

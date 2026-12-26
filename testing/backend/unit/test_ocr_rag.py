@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import base64
+import os
+import sys
+import tempfile
+import types
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from backend.ocr.service import (
+    OcrService,
+    convert_heic_to_png_bytes,
     dispatch_ocr_action,
+    estimate_ocr_quality,
     should_escalate_to_vlm,
     validate_upload_header,
 )
@@ -161,6 +170,100 @@ class OcrServiceTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             dispatch_ocr_action("unknown_action", {})
+
+    def test_estimate_ocr_quality_clean_empty_and_garbled(self) -> None:
+        self.assertEqual(estimate_ocr_quality(""), 0.0)
+        self.assertEqual(estimate_ocr_quality("   \n\t  "), 0.0)
+        clean_score = estimate_ocr_quality("Valve FCV-204 pressure transmitter PT-101 calibrated OK.")
+        self.assertGreaterEqual(clean_score, 0.90)
+        garbled_score = estimate_ocr_quality("\ufffd\ufffd\x00\x01\x02###$$$~~~^^^```")
+        self.assertLess(garbled_score, 0.50)
+
+    def test_convert_heic_to_png_bytes_passthrough_on_png(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        result = convert_heic_to_png_bytes(png_bytes)
+        self.assertIs(result, png_bytes)
+
+    def test_extract_document_auto_escalates_to_vlm_on_garbled_ocr(self) -> None:
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        calls: list[str] = []
+
+        def fake_vision(
+            image_b64: str,
+            prompt: str,
+            model_id: str,
+            base_url: str | None = None,
+            timeout_s: int = 180,
+        ) -> dict[str, object]:
+            calls.append(model_id)
+            if model_id == "glm-ocr:q8_0":
+                return {"response": "\ufffd\ufffd\x00\x01", "eval_count": 5}
+            return {"response": "Recovered tag PT-101 and FCV-204.", "eval_count": 12}
+
+        with mock.patch("backend.ocr.service.call_local_ollama_vision", side_effect=fake_vision):
+            res = dispatch_ocr_action(
+                "extract_document",
+                {"image_b64": png_b64, "task": "Text Recognition:"},
+            )
+
+        self.assertEqual(calls, ["glm-ocr:q8_0", "qwen3.5:9b"])
+        self.assertTrue(res["escalated"])
+        self.assertEqual(res["engine"], "vlm-escalated")
+        self.assertEqual(res["model"], "qwen3.5:9b")
+        self.assertEqual(res["tags"], ["FCV-204", "PT-101"])
+        self.assertEqual(res["tag_count"], 2)
+        self.assertEqual(res["tokens_out"], 17)
+
+    def test_build_pid_tiles_enforces_max_tiles_guard(self) -> None:
+        class _FakeImage:
+            size = (4096, 4096)
+
+            def __enter__(self) -> "_FakeImage":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def crop(self, box: tuple[int, int, int, int]) -> "_FakeImage":
+                return self
+
+            def save(self, path: Path, format: str = "PNG") -> None:
+                path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        fake_pil = types.ModuleType("PIL")
+        fake_pil_image = types.ModuleType("PIL.Image")
+        fake_pil_image.open = lambda _path: _FakeImage()  # type: ignore[attr-defined]
+        fake_pil.Image = fake_pil_image  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "pid.png"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+            service = OcrService(repository=None)  # type: ignore[arg-type]
+            with mock.patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_pil_image}):
+                with self.assertRaises(ValueError):
+                    service.build_pid_tiles(
+                        str(img_path),
+                        tile_size=1024,
+                        overlap_ratio=0.15,
+                        max_tiles=4,
+                    )
+
+    def test_inspect_pdf_raises_clear_error_when_renderer_unavailable(self) -> None:
+        pdf_b64 = base64.b64encode(b"%PDF-1.7\n").decode("ascii")
+        with (
+            mock.patch("backend.ocr.service.importlib.util.find_spec", return_value=None),
+            mock.patch("backend.ocr.service.shutil.which", return_value=None),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                dispatch_ocr_action("inspect_pdf", {"pdf_b64": pdf_b64})
+        self.assertIn("pypdfium2 or poppler pdftoppm", str(ctx.exception))
+
+    def test_extract_document_rejects_non_loopback_ollama_url(self) -> None:
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        with mock.patch.dict(os.environ, {"LC_OLLAMA_BASE_URL": "https://example.com"}):
+            with self.assertRaises(ValueError) as ctx:
+                dispatch_ocr_action("extract_document", {"image_b64": png_b64})
+        self.assertIn("non-loopback", str(ctx.exception))
 
 
 class RagServiceTests(unittest.TestCase):

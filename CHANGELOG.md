@@ -4,6 +4,71 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 5 (`P3.5`): Packaging, API/E2E Tests, Docs Sync & `v3.0.0` Release:**
+  - Updated `scripts/start_local.sh` and `scripts/start_local.ps1` to read `VERSION` dynamically, auto-rebuild stale `frontend/dist` (or `--rebuild` / `-Rebuild`), support `--dev-auth` / `-DevAuth` (`LC_DEV_AUTH=0` default), and re-signed `.agents/hook-trust.sha256`.
+  - Added air-gapped Dockerfiles (`deploy/docker/lc-server.Dockerfile`, `frontend.Dockerfile`, `sandbox.Dockerfile`) and loopback Nginx SSE proxy config (`deploy/nginx/default.conf`).
+  - Added real HTTP API contract test suite (`testing/backend/api/test_api_contracts.py`) verifying hardened auth, RBAC role binding, logout `jti` revocation, and audit JSONL restart persistence against the compiled `lc-server` binary.
+  - Added Playwright E2E smoke spec (`testing/frontend/e2e/smoke.spec.mjs`) and offline run guide (`testing/frontend/e2e/README.md`).
+  - Rewrote `README.md` completely for `v3.0.0`, updated `docs/RUN_LOCAL.md`, and added `docs/CUDA_VERIFICATION.md` benchmark checklist for RTX 4060 (`cuda-8gb`) and Linux `vLLM V1` (`cuda-48gb`/`80gb`).
+
+### Phase 3 Release Summary (`v2.4.0` → `v3.0.0`)
+- **`v2.5.0` (`P3.1`):** Salted PBKDF2-HMAC-SHA256 local auth, revocable JWT `jti`, `LC_DEV_AUTH=0` default, persistent fail-closed `data/audit/audit.jsonl`.
+- **`v2.6.0` (`P3.2`):** Real Docker `--network none` sandbox execution (optional `runsc` gVisor, non-root `65534:65534`), hardened AST bypass checks, honest `isolation_mode` UI pill, and `.shadow_git/` rollback.
+- **`v2.7.0` (`P3.3`):** Cross-platform HEIC conversion, streaming multi-page PDF OCR, real `Pillow` overlapping P&ID tile cropping (`max_tiles=24`), automatic VLM escalation (`glm-ocr:q8_0` → `qwen3.5:9b`), and PDF provenance UI.
+- **`v2.8.0` (`P3.4`):** Corporate deliverable templates (`config/templates/*.json`), honest headless LibreOffice QA (`libreoffice_verified` vs `structural_only`), and `Verify QA` UI panel.
+- **`v3.0.0` (`P3.5`):** Dynamic launchers, air-gapped Dockerfiles, real HTTP API contract tests, Playwright smoke spec, full `README.md` / `RUN_LOCAL.md` sync, and `CUDA_VERIFICATION.md`.
+
+## [2.8.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 4 (`P3.4`): LibreOffice QA & Corporate Templates (`v2.8.0`):**
+  - Added corporate metadata templates in `config/templates/`: `approval_note.json`, `engineering_sheet.json`, and `board_deck.json` (`CONFIDENTIAL — ON-PREMISE ONLY`).
+  - Added `load_deliverable_template()`, `verify_deliverable_qa()` (isolated temp LibreOffice profile, scrubbed offline env, `.xlsx` formula recalc, `.docx`/`.pptx` PDF `%PDF-` check, honest `qa_mode: "structural_only"` fallback when `soffice` is absent), and `"verify_qa"` dispatch action in `backend/deliverables/service.py`.
+  - Implemented `DeliverableService.verify_with_libreoffice()` returning `QaVerificationReport`.
+  - Appended classification footer from template in `build_docx_approval_note()`.
+  - Updated `frontend/src/pages/SandboxPage.tsx` with honest `LibreOffice Verified` / `XML Structure Only` badge, `Verify QA` button, and Carbon Obsidian `QA VERIFICATION` JSON panel.
+  - **19/19** tests passing in `testing/backend/unit/test_sandbox_deliverables.py`.
+
+## [2.7.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 3 (`P3.3`): Multi-Page PDF & Tiled P&ID OCR Pipeline (`v2.7.0`):**
+  - Added cross-platform `convert_heic_to_png_bytes()` (`/usr/bin/sips` → `magick` → `heif-convert`) in `backend/ocr/service.py`.
+  - Added pure-stdlib `estimate_ocr_quality()` and loopback-validated `call_local_ollama_vision()`.
+  - Upgraded `extract_document` with automatic low-confidence VLM escalation (`glm-ocr:q8_0` → `qwen3.5:9b`, marking `engine: "vlm-escalated"`).
+  - Implemented `OcrService.build_pid_tiles()` with `max_tiles` OOM guard (`24`) and real `Pillow` overlapping PNG tile cropping.
+  - Implemented streaming multi-page `inspect_pdf` / `OcrService.inspect_document()` (1 page at a time via `pypdfium2` or `pdftoppm`, immediate temp PNG cleanup, cross-page tag deduplication).
+  - Upgraded `frontend/src/pages/OcrPage.tsx` and `types/api.ts` for `.pdf` uploads, per-page selector/provenance badges (`digital` / `glm-ocr` / `vlm-escalated`), quality pills, and combined **"Index into Knowledge Base"**.
+  - **19/19** tests passing in `testing/backend/unit/test_ocr_rag.py`.
+
+## [2.6.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 2 (`P3.2`): Real Docker `--network none` Sandbox & `.shadow_git/` Rollback (`v2.6.0`):**
+  - Added cached `detect_docker_runtime()` (checks `docker info`, honors `LC_DOCKER_RUNTIME=runsc` for gVisor and `LC_DOCKER_SANDBOX_IMAGE`) in `backend/sandbox/service.py`.
+  - Updated `build_docker_sandbox_cmd()` with optional `--runtime` and non-root `--user 65534:65534` alongside `--network none --cap-drop ALL --read-only --security-opt no-new-privileges`.
+  - Hardened `check_script_safety()` against dynamic bypasses (`eval`, `exec`, `compile`, `getattr`, `setattr`, `delattr`, `globals`, `locals`, `vars`, `__import__`, `open`).
+  - Updated `run_python_calc()` to execute in Docker when available and image exists (or `LC_USE_DOCKER_SANDBOX=1`), report explicit `isolation_mode` (`"docker_isolated"` | `"subprocess_restricted"` | `"blocked"`), and fail closed when `LC_ALLOW_SUBPROCESS_SANDBOX=0`.
+  - Implemented isolated `SandboxService.create_checkpoint()` and `rollback_checkpoint()` using `GIT_DIR=<workspace>/.shadow_git` and `GIT_WORK_TREE=<workspace>` without touching user `.git/`.
+  - Extended `dispatch_sandbox_action()` with `runtime_status`, `create_checkpoint`, and `rollback_checkpoint`.
+  - Wired live honest `isolation_mode` status pill into `frontend/src/pages/SandboxPage.tsx` (`Docker · --network none` vs amber `Subprocess Restricted · AST` vs `Blocked by Policy`) and added `SandboxIsolationMode` / `SandboxRuntimeStatus` types in `frontend/src/types/api.ts`.
+  - **15/15** tests passing in `testing/backend/unit/test_sandbox_deliverables.py`.
+
+## [2.5.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 1 (`P3.1`): Hardened Auth & Persistent Audit Chain (`v2.5.0`):**
+  - Added pure-Rust `std` **PBKDF2-HMAC-SHA256** (100,000 iterations, random 16-byte OS salt, constant-time compare), `UserStore` (`data/auth/users.json`, atomic `.tmp` → `rename`), and `RevocationList` (`data/auth/revoked_jtis.json`) in `rust_daemon/crates/lc-server/src/auth.rs`.
+  - Extended `JwtClaims` with `jti` (`issue_jwt` auto-generates random 16-byte hex `jti`); `require_auth` now rejects revoked tokens with `401`.
+  - Changed `lc-server` default auth mode to **`LC_DEV_AUTH=0`** (password required, caller-supplied `role` ignored, server-bound role enforced). Initial admin bootstrap via `LC_ADMIN_USER` / `LC_ADMIN_PASSWORD`. Explicit `LC_DEV_AUTH=1` enables quick role pills for local dev.
+  - Added `POST /api/auth/logout`, `GET /api/auth/me`, and `POST /api/auth/users` (`admin`-only); exposed `dev_auth`, `audit_persisted`, and `audit_count` on `GET /api/health`.
+  - Added `AuditChain::load_or_create`, `append_single_to_file` (`flush` + `sync_all`), and `append_persisted` in `rust_daemon/crates/lc-audit/src/lib.rs`, wired into `AppState::with_stage1_storage` (`data/audit/audit.jsonl`) with fail-closed startup verification.
+  - Updated `LoginPage.tsx` (password form + conditional dev quick pills), `AppLayout.tsx` (server-side logout revocation), `AuditPage.tsx` (`Persisted · JSONL` badge), `api.ts`, and `types/api.ts`.
+  - Added **10 new Rust tests** (3 in `lc-audit`, 7 in `lc-server` including end-to-end restart survival and 1-byte tamper fail-closed verification); **84/84 Rust workspace tests passing**.
+
 ## [2.4.0] - 2026-12-25
 
 ### Added

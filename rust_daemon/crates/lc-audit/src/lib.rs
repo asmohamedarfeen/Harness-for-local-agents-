@@ -229,6 +229,128 @@ impl AuditChain {
         chain.verify_all()?;
         Ok(chain)
     }
+
+    /// Loads and verifies an existing audit file, or creates parent directories and returns an
+    /// empty chain if `path` does not exist or contains only whitespace.
+    pub fn load_or_create(path: &Path) -> Result<Self, LcError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    LcError::Io(format!(
+                        "failed to create audit parent directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+
+        let contents = fs::read_to_string(path).map_err(|e| {
+            LcError::Io(format!(
+                "failed to read audit file '{}': {e}",
+                path.display()
+            ))
+        })?;
+
+        if contents.trim().is_empty() {
+            return Ok(Self::new());
+        }
+
+        Self::load_and_verify_file(path)
+    }
+
+    /// Appends a single record as a compact JSON line to `path`, flushing and syncing to disk.
+    pub fn append_single_to_file(record: &AuditRecord, path: &Path) -> Result<(), LcError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    LcError::Io(format!(
+                        "failed to create audit parent directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| {
+                LcError::Io(format!(
+                    "failed to open audit file '{}' for append: {e}",
+                    path.display()
+                ))
+            })?;
+
+        let mut line = record.to_json_line();
+        line.push('\n');
+        file.write_all(line.as_bytes()).map_err(|e| {
+            LcError::Io(format!(
+                "failed to write audit record to '{}': {e}",
+                path.display()
+            ))
+        })?;
+        file.flush().map_err(|e| {
+            LcError::Io(format!(
+                "failed to flush audit file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|e| {
+            LcError::Io(format!(
+                "failed to sync audit file '{}': {e}",
+                path.display()
+            ))
+        })?;
+
+        Ok(())
+    }
+
+    /// Computes a new hash-linked record, durably appends it to `path`, and only then commits it
+    /// to in-memory state so memory remains consistent if disk persistence fails.
+    pub fn append_persisted(
+        &mut self,
+        ctx: &TraceContext,
+        timestamp_ms: u64,
+        event_type: impl Into<String>,
+        payload: impl Into<String>,
+        path: &Path,
+    ) -> Result<&AuditRecord, LcError> {
+        let seq = self.records.len() as u64;
+        let event_type = event_type.into();
+        let payload = payload.into();
+        let prev_hash = self.head_hash().to_string();
+        let event_hash = compute_event_hash(
+            seq,
+            timestamp_ms,
+            &ctx.trace_id,
+            &ctx.task_id,
+            &event_type,
+            &payload,
+            &prev_hash,
+        );
+
+        let record = AuditRecord {
+            seq,
+            timestamp_ms,
+            trace_id: ctx.trace_id.clone(),
+            task_id: ctx.task_id.clone(),
+            event_type,
+            payload,
+            prev_hash,
+            event_hash,
+        };
+
+        Self::append_single_to_file(&record, path)?;
+        self.records.push(record);
+
+        // Safe because we just pushed an element above.
+        Ok(&self.records[self.records.len() - 1])
+    }
 }
 
 /// Minimal strict cursor-based parser for a single JSONL [`AuditRecord`] object.
@@ -602,5 +724,76 @@ mod tests {
         assert!(matches!(err, LcError::AuditTampered(_)));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_load_or_create_creates_parent_and_returns_empty_when_missing() {
+        let base_dir = unique_temp_path("parent_dir");
+        let path = base_dir.join("nested").join("audit.jsonl");
+
+        assert!(!base_dir.exists());
+        let chain = AuditChain::load_or_create(&path).expect("load_or_create should succeed");
+        assert!(chain.records().is_empty());
+        assert!(path.parent().expect("parent exists").is_dir());
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_append_persisted_across_sessions_and_verify() {
+        let base_dir = unique_temp_path("persisted_sessions");
+        let path = base_dir.join("logs").join("audit.jsonl");
+
+        let mut session1 =
+            AuditChain::load_or_create(&path).expect("session 1 load_or_create should succeed");
+        let ctx1 = TraceContext::new("tr-s1", "task-1");
+        let rec0 = session1
+            .append_persisted(&ctx1, 100, "task.created", "s1-init", &path)
+            .expect("session 1 append should succeed")
+            .clone();
+        assert_eq!(rec0.seq, 0);
+
+        let mut session2 =
+            AuditChain::load_or_create(&path).expect("session 2 load_or_create should succeed");
+        assert_eq!(session2.records().len(), 1);
+        assert_eq!(session2.records()[0], rec0);
+
+        let ctx2 = TraceContext::new("tr-s2", "task-2");
+        let rec1 = session2
+            .append_persisted(&ctx2, 200, "task.completed", "s2-done", &path)
+            .expect("session 2 append should succeed")
+            .clone();
+        assert_eq!(rec1.seq, 1);
+        assert_eq!(rec1.prev_hash, rec0.event_hash);
+
+        let reloaded =
+            AuditChain::load_or_create(&path).expect("final load_or_create should succeed");
+        assert_eq!(reloaded.records().len(), 2);
+        assert_eq!(reloaded, session2);
+        assert!(reloaded.verify_all().is_ok());
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_load_or_create_detects_single_byte_tamper() {
+        let base_dir = unique_temp_path("tamper_load_or_create");
+        let path = base_dir.join("audit.jsonl");
+
+        let mut chain = AuditChain::load_or_create(&path).expect("initial load_or_create");
+        let ctx = TraceContext::new("tr-tamper", "task-1");
+        chain
+            .append_persisted(&ctx, 500, "tool.called", "safe-payload", &path)
+            .expect("append_persisted should succeed");
+
+        let mut raw = fs::read_to_string(&path).expect("read audit file");
+        raw = raw.replacen("safe-payload", "xafe-payload", 1);
+        fs::write(&path, raw).expect("write tampered audit file");
+
+        let err = AuditChain::load_or_create(&path)
+            .expect_err("tampered persisted file must fail closed");
+        assert!(matches!(err, LcError::AuditTampered(_)));
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

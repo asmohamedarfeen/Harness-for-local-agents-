@@ -1,0 +1,20 @@
+{
+  "name": "engineering_sheet",
+  "format": "xlsx",
+  "classification": "CONFIDENTIAL — ON-PREMISE ONLY",
+  "header": "LocalCodex · Engineering Approval Note",
+  "footer": "CONFIDENTIAL — ON-PREMISE ONLY · Generated offline by LocalCodex Sovereign Workbench",
+  "formula_qa_policy": {
+    "require_live_formulas": true,
+    "fail_on_error_tokens": [
+      "#REF!",
+      "#DIV/0!",
+      "#VALUE!",
+      "#NAME?",
+      "#N/A",
+      "#NUM!"
+    ],
+    "recalculate_with_libreoffice": true,
+    "preserve_source_values": true
+  }
+}
