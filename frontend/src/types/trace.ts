@@ -1,4 +1,4 @@
-import type { MemoryStatusEvent, ToolCallTrace } from "./api";
+import type { KbCitation, MemoryStatusEvent, ToolCallTrace } from "./api";
 
 export type RunStage =
   | "idle"
@@ -52,6 +52,8 @@ export interface RunTrace {
   filesWritten: string[];
   egress?: RunEgressSnapshot;
   memory?: MemoryStatusEvent;
+  kbCitations?: KbCitation[];
+  kbSearchMode?: string;
   error?: string;
   events: TraceEventEntry[];
 }

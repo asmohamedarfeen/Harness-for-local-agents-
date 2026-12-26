@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Badge } from "../components/Badge";
+import { CitationDrawer } from "../components/CitationDrawer";
 import {
   ArrowUpIcon,
   CheckIcon,
@@ -41,6 +42,7 @@ import {
   compactConversation,
   downloadArtifact,
   getConversation,
+  getKbChunk,
   listArtifacts,
   listMemoryFacts,
   runWorker,
@@ -54,6 +56,7 @@ import type {
   ChatTurn,
   CompactionResult,
   ConversationDetail,
+  KbCitation,
   MemoryStatusEvent,
   Session,
   TaskMode,
@@ -99,6 +102,17 @@ const MODES: Array<{ value: TaskMode; label: string }> = [
   { value: "request_review", label: "Review Gate" },
   { value: "plan", label: "Plan Only" },
   { value: "sandbox_auto", label: "Sandbox Auto" },
+];
+
+const KB_DEPARTMENTS: Array<{ value: string; label: string }> = [
+  { value: "", label: "All depts" },
+  { value: "operations", label: "operations" },
+  { value: "safety", label: "safety" },
+  { value: "maintenance", label: "maintenance" },
+  { value: "procurement", label: "procurement" },
+  { value: "engineering", label: "engineering" },
+  { value: "executive", label: "executive" },
+  { value: "general", label: "general" },
 ];
 
 const QUICK_ACTIONS: Array<{
@@ -264,6 +278,7 @@ function readAttachedImage(file: File): Promise<AttachedImage> {
 export function WorkbenchPage({
   session,
   onRefreshNetwork,
+  onNavigate,
   workspaceInfo,
   onWorkspaceChange,
   prefillPrompt,
@@ -288,6 +303,7 @@ export function WorkbenchPage({
   const compactTimerRef = useRef<number | null>(null);
   const lastSelectSeqRef = useRef<number>(0);
   const lastNewChatSignalRef = useRef<number>(0);
+  const citationReqSeqRef = useRef<number>(0);
 
   const [conversationId, setConversationId] = useState(
     () => readSavedConversationId() || newConversationId(),
@@ -296,10 +312,17 @@ export function WorkbenchPage({
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<TaskMode>("request_review");
   const [agentMode, setAgentMode] = useState(false);
+  const [useKb, setUseKb] = useState(true);
+  const [kbDepartment, setKbDepartment] = useState("");
   const [images, setImages] = useState<AttachedImage[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [citationOpen, setCitationOpen] = useState(false);
+  const [activeCitation, setActiveCitation] = useState<KbCitation | null>(null);
+  const [citationLoading, setCitationLoading] = useState(false);
+  const [citationError, setCitationError] = useState<string | null>(null);
+  const [citationQuery, setCitationQuery] = useState("");
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [workspaceInitialShowPathInput, setWorkspaceInitialShowPathInput] = useState(false);
   const [workspaceFallbackReason, setWorkspaceFallbackReason] = useState<string | null>(null);
@@ -417,6 +440,12 @@ export function WorkbenchPage({
       setLivePhase("");
       setConfirmUndoTaskId(null);
       setCompactFeedback(null);
+      citationReqSeqRef.current += 1;
+      setCitationOpen(false);
+      setActiveCitation(null);
+      setCitationLoading(false);
+      setCitationError(null);
+      setCitationQuery("");
       if (closeDrawer) setMemoryOpen(false);
       stickRef.current = true;
     },
@@ -625,6 +654,44 @@ export function WorkbenchPage({
     setBusy(false);
   }
 
+  const openCitation = useCallback(
+    (cite: KbCitation, queryHint?: string) => {
+      const reqSeq = ++citationReqSeqRef.current;
+      setActiveCitation(cite);
+      setCitationQuery(queryHint ?? "");
+      setCitationError(null);
+      setCitationOpen(true);
+      setMemoryOpen(false);
+      setWorkspaceOpen(false);
+      if (!window.matchMedia("(min-width: 1024px)").matches) {
+        setTraceOpen(false);
+      }
+
+      if (!cite.content && !cite.snippet && cite.document_id && cite.chunk_id) {
+        setCitationLoading(true);
+        void getKbChunk(session.token, cite.document_id, cite.chunk_id)
+          .then((fullChunk) => {
+            if (citationReqSeqRef.current !== reqSeq) return;
+            setActiveCitation({ ...cite, ...fullChunk });
+          })
+          .catch((err) => {
+            if (citationReqSeqRef.current !== reqSeq) return;
+            setCitationError(
+              err instanceof Error ? err.message : "Could not load full chunk excerpt.",
+            );
+          })
+          .finally(() => {
+            if (citationReqSeqRef.current === reqSeq) {
+              setCitationLoading(false);
+            }
+          });
+      } else {
+        setCitationLoading(false);
+      }
+    },
+    [session.token],
+  );
+
   function handleNewChat() {
     if (busy) void handleStop();
     clearSavedConversationId();
@@ -633,6 +700,12 @@ export function WorkbenchPage({
     setTracesByTurn({});
     setSelectedTraceTurnId(null);
     setTraceOpen(false);
+    citationReqSeqRef.current += 1;
+    setCitationOpen(false);
+    setActiveCitation(null);
+    setCitationLoading(false);
+    setCitationError(null);
+    setCitationQuery("");
     setConversationSummary("");
     setSummaryExpanded(false);
     setMemoryStatus(null);
@@ -1026,6 +1099,33 @@ export function WorkbenchPage({
             ),
           ],
         }));
+      } else if (name === "kb_citations") {
+        const citations = Array.isArray(payload.citations)
+          ? (payload.citations as KbCitation[])
+          : [];
+        const searchMode =
+          typeof payload.search_mode === "string" ? payload.search_mode : undefined;
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === assistantId
+              ? { ...t, kbCitations: citations, kbSearchMode: searchMode }
+              : t,
+          ),
+        );
+        patchTrace(assistantId, (prev) => ({
+          ...prev,
+          kbCitations: citations,
+          kbSearchMode: searchMode,
+          events: [
+            ...prev.events,
+            makeTraceEvent(
+              atSec,
+              "kb_citations",
+              `${citations.length} hits${searchMode ? ` · ${searchMode}` : ""}`,
+              citations.length > 0 ? "green" : "neutral",
+            ),
+          ],
+        }));
       } else if (name === "egress_snapshot") {
         const egress = {
           external_calls: Number(payload.external_calls ?? 0),
@@ -1232,7 +1332,13 @@ export function WorkbenchPage({
       if (runAgentMode) {
         await streamAgentRun(
           session.token,
-          { prompt: finalPrompt, mode, conversation_id: conversationId },
+          {
+            prompt: finalPrompt,
+            mode,
+            conversation_id: conversationId,
+            use_kb: useKb,
+            kb_department: kbDepartment || undefined,
+          },
           onEvent,
           controller.signal,
         );
@@ -1244,6 +1350,8 @@ export function WorkbenchPage({
             conversation_id: conversationId,
             images: imagePayloads,
             has_image_or_pdf: attached.length > 0,
+            use_kb: useKb,
+            kb_department: kbDepartment || undefined,
           },
           onEvent,
           controller.signal,
@@ -1335,7 +1443,12 @@ export function WorkbenchPage({
   function handleOpenFolderClick() {
     setWorkspaceInitialShowPathInput(false);
     setWorkspaceFallbackReason(null);
-    setWorkspaceOpen((v) => !v);
+    const next = !workspaceOpen;
+    setWorkspaceOpen(next);
+    if (next) {
+      setCitationOpen(false);
+      setMemoryOpen(false);
+    }
   }
 
   async function handleDownload(item: ArtifactItem) {
@@ -1401,7 +1514,14 @@ export function WorkbenchPage({
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => setMemoryOpen((v) => !v)}
+            onClick={() => {
+              const next = !memoryOpen;
+              setMemoryOpen(next);
+              if (next) {
+                setCitationOpen(false);
+                setWorkspaceOpen(false);
+              }
+            }}
             aria-pressed={memoryOpen}
             className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
               memoryOpen
@@ -1638,7 +1758,7 @@ export function WorkbenchPage({
       {/* Conversation Thread */}
       {turns.length > 0 && (
         <section className="space-y-2.5" aria-label="Conversation">
-          {turns.map((turn) => {
+          {turns.map((turn, turnIdx) => {
             if (turn.role === "user") {
               return (
                 <div
@@ -1677,6 +1797,13 @@ export function WorkbenchPage({
               (m, t) => Math.max(m, t.durationMs ?? 0),
               1,
             );
+            let precedingUserPrompt = "";
+            for (let i = turnIdx - 1; i >= 0; i--) {
+              if (turns[i].role === "user") {
+                precedingUserPrompt = turns[i].content;
+                break;
+              }
+            }
 
             return (
               <article
@@ -1909,6 +2036,40 @@ export function WorkbenchPage({
                           aria-hidden="true"
                         />
                       )}
+                      {turn.kbCitations && turn.kbCitations.length > 0 && (
+                        <div
+                          aria-label="Knowledge Base citations"
+                          className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[#f4f4f5] pt-2.5"
+                        >
+                          {turn.kbCitations.map((cite, citeIdx) => {
+                            const name = cite.filename || cite.document_id || "source";
+                            const label =
+                              typeof cite.page_no === "number"
+                                ? `${name} · p.${cite.page_no}`
+                                : name;
+                            const scoreText =
+                              typeof cite.score === "number" && Number.isFinite(cite.score)
+                                ? `score ${cite.score.toFixed(4)}`
+                                : "";
+                            const tooltip = scoreText ? `${label} (${scoreText})` : label;
+                            return (
+                              <button
+                                key={`${cite.document_id}-${cite.chunk_id}-${citeIdx}`}
+                                type="button"
+                                onClick={() => openCitation(cite, precedingUserPrompt)}
+                                title={tooltip}
+                                className="btn-press inline-flex max-w-[240px] items-center gap-1.5 rounded-full border border-[#e4e4e7] bg-[#fafafa] px-2.5 py-0.5 text-[11px] font-medium text-[#27272a] transition-colors hover:border-[#d4d4d8] hover:bg-[#f4f4f5]"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#22c55e]"
+                                />
+                                <span className="truncate font-mono-data">{label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2089,6 +2250,44 @@ export function WorkbenchPage({
             <button
               type="button"
               disabled={isReviewer || busy}
+              aria-pressed={useKb}
+              title="Ground replies in local Knowledge Base"
+              onClick={() => setUseKb((v) => !v)}
+              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2.5 py-0.5 text-[11.5px] font-medium ${
+                useKb
+                  ? "border-[#09090b] bg-[#09090b] text-white"
+                  : "border-[#e4e4e7] bg-white text-[#52525b] hover:text-[#09090b]"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  useKb ? "bg-[#22c55e]" : "bg-[#a1a1aa]"
+                }`}
+              />
+              <KnowledgeIcon className="h-3 w-3" />
+              <span>KB</span>
+            </button>
+
+            {useKb && (
+              <select
+                value={kbDepartment}
+                disabled={isReviewer || busy}
+                aria-label="Knowledge Base department filter"
+                onChange={(e) => setKbDepartment(e.target.value)}
+                className="h-[24px] rounded-md border border-[#e4e4e7] bg-white px-2 text-[11px] font-medium text-[#27272a] outline-none hover:border-[#d4d4d8] focus:border-[#09090b] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {KB_DEPARTMENTS.map((dept) => (
+                  <option key={dept.value || "all"} value={dept.value}>
+                    {dept.label}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              disabled={isReviewer || busy}
               onClick={() => fileInputRef.current?.click()}
               aria-label="Attach image or PDF"
               title="Attach image, HEIC, or PDF"
@@ -2261,11 +2460,11 @@ export function WorkbenchPage({
               liveElapsedSec={elapsedSec}
               isRunning={isSelectedRunning}
               onClose={() => setTraceOpen(false)}
+              onSelectCitation={(cite) => openCitation(cite)}
             />
           </aside>
         )}
       </div>
-
       {showTracePanel && selectedTrace && (
         <div
           className="fixed inset-0 z-40 lg:hidden"
@@ -2283,6 +2482,7 @@ export function WorkbenchPage({
               liveElapsedSec={elapsedSec}
               isRunning={isSelectedRunning}
               onClose={() => setTraceOpen(false)}
+              onSelectCitation={(cite) => openCitation(cite)}
             />
           </aside>
         </div>
@@ -2327,6 +2527,22 @@ export function WorkbenchPage({
         onDeletedConversation={handleDeletedConversation}
         onCompacted={handleCompacted}
         onFactsChanged={(count) => setPinnedFactsCount(count)}
+      />
+      <CitationDrawer
+        open={citationOpen}
+        citation={activeCitation}
+        loading={citationLoading}
+        error={citationError}
+        query={citationQuery}
+        onClose={() => setCitationOpen(false)}
+        onOpenKnowledgeBase={
+          onNavigate
+            ? () => {
+                setCitationOpen(false);
+                onNavigate("knowledge");
+              }
+            : undefined
+        }
       />
     </div>
   );

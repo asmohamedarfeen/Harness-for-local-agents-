@@ -16,7 +16,7 @@ use lc_core::{escape_json, TraceContext};
 use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, TaskHints};
 
-use crate::auth::{extract_json_string, extract_json_u64, role_to_str};
+use crate::auth::{extract_json_string, extract_json_string_array, extract_json_u64, role_to_str};
 use crate::routes::{
     allowed_loopback_origin, current_unix_ms, current_unix_s, format_iso8601_utc,
     is_live_llm_enabled, require_auth, resolve_repo_root, write_sse_chunk, HttpRequest,
@@ -39,6 +39,8 @@ Available tools:\n\
 - sandbox.check: Check Python code safety. args: {\"code\": \"<python>\"}\n\
 - deliverable.docx: Create a sealed Word approval note. args: {\"title\": \"...\", \"summary\": \"...\", \"findings\": [{\"title\": \"Finding 1\", \"detail\": \"...\"}], \"recommendation\": \"...\"}\n\
 - ocr.validate: Validate file header magic bytes. args: {\"filename\": \"...\", \"size_bytes\": 1024}\n\
+- kb.search: Search the local company knowledge base (manuals, SOPs, inspection reports, P&IDs) with hybrid BM25+vector RRF. args: {\"query\": \"<search terms>\", \"top_k\": 5} (omit \"department\" unless the user explicitly asks to filter by a department)\n\
+- kb.get_doc: Fetch exact chunk content & citation metadata for a document chunk. args: {\"document_id\": \"<doc id>\", \"chunk_id\": \"<chunk id>\"}\n\
 When you have the final answer for the user, reply in plain Markdown (do NOT output a tool JSON object).";
 
 /// Parsed tool invocation emitted by the local model.
@@ -103,6 +105,128 @@ fn extract_raw_object(json: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_raw_array(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let after = json[pos + needle.len()..].trim_start();
+    let after_colon = after.strip_prefix(':')?.trim_start();
+    if !after_colon.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in after_colon.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(after_colon[..=idx].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn count_json_array_items(array_json: &str) -> usize {
+    let trimmed = array_json.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return 0;
+    };
+    if inner.trim().is_empty() {
+        return 0;
+    }
+    let mut count = 1usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Rebuilds RAG tool arguments from an explicit allowlist with the server-verified
+/// `user_role` always placed FIRST so LLM-supplied keys cannot spoof RBAC.
+pub(crate) fn build_sanitized_rag_args(
+    tool: &str,
+    raw_args_json: &str,
+    user_role: Role,
+) -> Option<(&'static str, String)> {
+    let role = role_to_str(user_role);
+    match tool {
+        "kb.search" => {
+            let query = extract_json_string(raw_args_json, "query").unwrap_or_default();
+            let top_k = extract_json_u64(raw_args_json, "top_k")
+                .unwrap_or(5)
+                .clamp(1, 12);
+            let mut parts = vec![
+                format!("\"user_role\":\"{}\"", escape_json(role)),
+                format!("\"query\":\"{}\"", escape_json(&query)),
+                format!("\"top_k\":{top_k}"),
+            ];
+            if let Some(dept) = extract_json_string(raw_args_json, "department")
+                .filter(|d| !d.trim().is_empty())
+            {
+                parts.push(format!("\"department\":\"{}\"", escape_json(&dept)));
+            }
+            let doc_ids = extract_json_string_array(raw_args_json, "document_ids");
+            if !doc_ids.is_empty() {
+                let encoded: Vec<String> = doc_ids
+                    .iter()
+                    .map(|id| format!("\"{}\"", escape_json(id)))
+                    .collect();
+                parts.push(format!("\"document_ids\":[{}]", encoded.join(",")));
+            }
+            Some(("hybrid_search", format!("{{{}}}", parts.join(","))))
+        }
+        "kb.get_doc" => {
+            let document_id = extract_json_string(raw_args_json, "document_id")
+                .or_else(|| extract_json_string(raw_args_json, "doc_id"))
+                .unwrap_or_default();
+            let chunk_id = extract_json_string(raw_args_json, "chunk_id").unwrap_or_default();
+            let json = format!(
+                "{{\"user_role\":\"{}\",\"document_id\":\"{}\",\"chunk_id\":\"{}\"}}",
+                escape_json(role),
+                escape_json(&document_id),
+                escape_json(&chunk_id)
+            );
+            Some(("get_chunk", json))
+        }
+        _ => None,
+    }
 }
 
 fn is_workspace_tool(tool: &str) -> bool {
@@ -276,7 +400,15 @@ fn execute_workspace_tool(
     }
 }
 
-fn map_tool_to_worker(tool: &str, args_json: &str, task_id: &str) -> Option<(&'static str, &'static str, String)> {
+fn map_tool_to_worker(
+    tool: &str,
+    args_json: &str,
+    task_id: &str,
+    user_role: Role,
+) -> Option<(&'static str, &'static str, String)> {
+    if let Some((action, sanitized)) = build_sanitized_rag_args(tool, args_json, user_role) {
+        return Some(("rag", action, sanitized));
+    }
     match tool {
         "sandbox.run" => Some(("sandbox", "run_calc", args_json.to_string())),
         "sandbox.check" => Some(("sandbox", "check_safety", args_json.to_string())),
@@ -312,18 +444,47 @@ fn run_python_worker(
         escape_json(worker),
         escape_json(action)
     );
-    let mut cmd = Command::new("python3");
-    cmd.args(["-m", "backend.worker_runner"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(root) = resolve_repo_root() {
-        cmd.current_dir(root);
+    let mut spawn_result = None;
+    let mut last_err = None;
+    for bin in ["python3", "python"] {
+        let mut cmd = Command::new(bin);
+        cmd.args(["-m", "backend.worker_runner"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(root) = resolve_repo_root() {
+            cmd.current_dir(root);
+        }
+        match cmd.spawn() {
+            Ok(c) => {
+                spawn_result = Some(c);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return (
+                    false,
+                    format!("{{\"error\":\"spawn failed: {}\"}}", escape_json(&e.to_string())),
+                    None,
+                );
+            }
+        }
     }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return (false, format!("{{\"error\":\"spawn failed: {}\"}}", escape_json(&e.to_string())), None),
+    let mut child = match spawn_result {
+        Some(c) => c,
+        None => {
+            let msg = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "python3/python not found".to_string());
+            return (
+                false,
+                format!("{{\"error\":\"spawn failed: {}\"}}", escape_json(&msg)),
+                None,
+            );
+        }
     };
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(rpc.as_bytes());
@@ -671,6 +832,11 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
             };
 
             if let Some(call) = parse_tool_call(&reply) {
+                let sanitized_rag = build_sanitized_rag_args(&call.tool, &call.args_json, user_role);
+                let emitted_args_json = sanitized_rag
+                    .as_ref()
+                    .map(|(_, json)| json.as_str())
+                    .unwrap_or(&call.args_json);
                 tool_calls_count += 1;
                 let _ = write_sse_chunk(
                     out,
@@ -679,9 +845,8 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
                     &ts,
                     "tool_call",
                     &format!(
-                        "{{\"turn\":{turn},\"tool\":\"{}\",\"args\":{}}}",
-                        escape_json(&call.tool),
-                        call.args_json
+                        "{{\"turn\":{turn},\"tool\":\"{}\",\"args\":{emitted_args_json}}}",
+                        escape_json(&call.tool)
                     ),
                 );
 
@@ -719,6 +884,7 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
                         "sandbox.run" | "sandbox.check" => "sandbox.run",
                         "deliverable.docx" => "deliverable.create",
                         "ocr.validate" => "ocr.read",
+                        "kb.search" | "kb.get_doc" => "kb.search",
                         _ => "unknown.tool",
                     };
                     let outcome = lc_policy::evaluate(user_role, mode, &ToolRequest::new(policy_tool, &call.tool));
@@ -739,16 +905,17 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
                         messages.push(ChatMessage { role: "user".into(), content: format!("Tool error: {err}") });
                         continue;
                     }
-                    let (ok, res, ap) = match map_tool_to_worker(&call.tool, &call.args_json, &task_id) {
-                        Some((worker, action, args_json)) => {
-                            run_python_worker(&trace_id, &task_id, worker, action, &args_json)
-                        }
-                        None => (
-                            false,
-                            format!("{{\"error\":\"unsupported tool '{}'\"}}", escape_json(&call.tool)),
-                            None,
-                        ),
-                    };
+                    let (ok, res, ap) =
+                        match map_tool_to_worker(&call.tool, &call.args_json, &task_id, user_role) {
+                            Some((worker, action, args_json)) => {
+                                run_python_worker(&trace_id, &task_id, worker, action, &args_json)
+                            }
+                            None => (
+                                false,
+                                format!("{{\"error\":\"unsupported tool '{}'\"}}", escape_json(&call.tool)),
+                                None,
+                            ),
+                        };
                     (ok, res, ap, false)
                 };
                 let duration_ms = start.elapsed().as_millis();
@@ -781,6 +948,22 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
                         escape_json(&call.tool)
                     ),
                 );
+
+                if call.tool == "kb.search" && ok {
+                    if let Some(hits_json) = extract_raw_array(&result_json, "hits") {
+                        let count = count_json_array_items(&hits_json);
+                        let _ = write_sse_chunk(
+                            out,
+                            &trace_id,
+                            &task_id,
+                            &ts,
+                            "kb_citations",
+                            &format!(
+                                "{{\"citations\":{hits_json},\"count\":{count},\"search_mode\":\"agent_tool\",\"use_kb\":true}}"
+                            ),
+                        );
+                    }
+                }
 
                 if ok {
                     guard_loop.record_success();
@@ -860,4 +1043,41 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
             escape_json(&conversation_id)
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_sanitized_rag_args_blocks_role_spoofing() {
+        let raw = r#"{"user_role":"admin","role":"admin","db_path":"/etc/passwd","query":"P-101A","top_k":999}"#;
+        let (action, sanitized) =
+            build_sanitized_rag_args("kb.search", raw, Role::Engineer).expect("should map");
+        assert_eq!(action, "hybrid_search");
+        assert!(sanitized.starts_with(r#"{"user_role":"engineer""#), "got: {sanitized}");
+        assert!(!sanitized.contains("admin"), "got: {sanitized}");
+        assert!(!sanitized.contains("db_path"), "got: {sanitized}");
+        assert!(sanitized.contains(r#""query":"P-101A""#), "got: {sanitized}");
+        assert!(sanitized.contains(r#""top_k":12"#), "got: {sanitized}");
+    }
+
+    #[test]
+    fn test_build_sanitized_rag_args_get_doc_alias() {
+        let raw = r#"{"doc_id":"sop-1","chunk_id":"c0"}"#;
+        let (action, sanitized) =
+            build_sanitized_rag_args("kb.get_doc", raw, Role::Reviewer).expect("should map");
+        assert_eq!(action, "get_chunk");
+        assert!(sanitized.starts_with(r#"{"user_role":"reviewer""#), "got: {sanitized}");
+        assert!(sanitized.contains(r#""document_id":"sop-1""#), "got: {sanitized}");
+        assert!(sanitized.contains(r#""chunk_id":"c0""#), "got: {sanitized}");
+    }
+
+    #[test]
+    fn test_parse_tool_call_kb_search() {
+        let reply = "```json\n{\"tool\":\"kb.search\",\"args\":{\"query\":\"CDU pump seal\",\"top_k\":5}}\n```";
+        let call = parse_tool_call(reply).expect("should parse fenced kb.search");
+        assert_eq!(call.tool, "kb.search");
+        assert!(call.args_json.contains("CDU pump seal"));
+    }
 }

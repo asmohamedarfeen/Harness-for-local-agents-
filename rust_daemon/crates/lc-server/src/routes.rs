@@ -365,6 +365,25 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("GET", "/api/memory/facts") => handle_list_memory_facts(&guard, req, now_s),
         ("POST", "/api/memory/facts") => handle_add_memory_fact(&mut guard, req, now_s, now_ms),
         ("GET", "/api/memory/stats") => handle_memory_stats(&guard, req, now_s),
+        ("GET", "/api/kb/documents") => handle_kb_list_documents(&mut guard, req, now_s),
+        ("GET", path) if path.starts_with("/api/kb/documents/") && path.contains("/chunk/") => {
+            let rest = &path["/api/kb/documents/".len()..];
+            match rest.split_once("/chunk/") {
+                Some((raw_id, raw_chunk_id)) => {
+                    handle_kb_get_chunk(&mut guard, req, raw_id, raw_chunk_id, now_s)
+                }
+                None => HttpResponse::error_json(400, "invalid chunk route"),
+            }
+        }
+        ("DELETE", path) if path.starts_with("/api/kb/documents/") => {
+            let raw_id = &path["/api/kb/documents/".len()..];
+            handle_kb_delete_document(&mut guard, req, raw_id, now_s, now_ms)
+        }
+        ("POST", "/api/kb/ingest-folder") => {
+            handle_kb_ingest_folder(&mut guard, req, now_s, now_ms)
+        }
+        ("GET", "/api/kb/jobs") => handle_kb_list_jobs(&mut guard, req, now_s),
+        ("GET", "/api/kb/stats") => handle_kb_stats(&mut guard, req, now_s),
         ("POST", path) if path.starts_with("/api/conversations/") && path.ends_with("/rename") => {
             let conv_id = &path["/api/conversations/".len()..path.len() - "/rename".len()];
             handle_rename_conversation(&mut guard, req, conv_id, now_s, now_ms)
@@ -1192,6 +1211,337 @@ fn extract_json_object_raw(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Extracts the raw JSON array slice for `key` (e.g. `"hits": [ ... ]`).
+fn extract_json_array_raw(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", escape_json(key));
+    let mut search_from = 0;
+
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let key_start = search_from + rel;
+        let after_key = key_start + needle.len();
+        let rest = json[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if !val.starts_with('[') {
+                return None;
+            }
+            let mut depth: usize = 0;
+            let mut in_string = false;
+            let mut escaped = false;
+            for (idx, ch) in val.char_indices() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_string = true,
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(val[..=idx].to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        search_from = after_key;
+    }
+
+    None
+}
+
+/// Compacts a JSON snippet onto a single line so SSE framing cannot be broken by literal newlines.
+fn compact_json_single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                out.push(ch);
+                in_string = false;
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                // strip bare CR inside JSON strings
+            } else {
+                out.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_string = true;
+                    out.push(ch);
+                }
+                '\r' | '\n' => {}
+                _ => out.push(ch),
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Counts top-level elements inside a JSON array slice.
+fn count_json_array_items(array_json: &str) -> usize {
+    let trimmed = array_json.trim();
+    let inner = match trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(i) => i.trim(),
+        None => return 0,
+    };
+    if inner.is_empty() {
+        return 0;
+    }
+    let mut count = 1usize;
+    let mut obj_depth = 0usize;
+    let mut arr_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => obj_depth += 1,
+            '}' => obj_depth = obj_depth.saturating_sub(1),
+            '[' => arr_depth += 1,
+            ']' => arr_depth = arr_depth.saturating_sub(1),
+            ',' if obj_depth == 0 && arr_depth == 0 => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Splits a top-level JSON array string into its direct object element slices (`{...}`).
+fn split_json_array_objects(array_json: &str) -> Vec<&str> {
+    let mut objs = Vec::new();
+    let trimmed = array_json.trim();
+    let Some(start_bracket) = trimmed.find('[') else {
+        return objs;
+    };
+    let rest = &trimmed[start_bracket + 1..];
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut obj_depth = 0usize;
+    let mut arr_depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, ch) in rest.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' if obj_depth == 0 => arr_depth += 1,
+            ']' if obj_depth == 0 && arr_depth == 0 => break,
+            ']' if obj_depth == 0 => arr_depth = arr_depth.saturating_sub(1),
+            '{' => {
+                if obj_depth == 0 && arr_depth == 0 {
+                    obj_start = Some(idx);
+                }
+                obj_depth += 1;
+            }
+            '}' => {
+                obj_depth = obj_depth.saturating_sub(1);
+                if obj_depth == 0 && arr_depth == 0 {
+                    if let Some(s) = obj_start.take() {
+                        objs.push(&rest[s..=idx]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    objs
+}
+
+/// Strips any top-level `"user_role"` or `"role"` keys and prepends server-derived `"user_role"`.
+pub(crate) fn prepend_user_role(args_json: &str, role: Role) -> String {
+    let role_pair = format!("\"user_role\":\"{}\"", role_to_str(role));
+    let trimmed = args_json.trim();
+    let inner = match trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        Some(i) => i.trim(),
+        None => return format!("{{{role_pair}}}"),
+    };
+    if inner.is_empty() {
+        return format!("{{{role_pair}}}");
+    }
+
+    let mut pairs: Vec<&str> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut obj_depth = 0usize;
+    let mut arr_depth = 0usize;
+    let mut start = 0usize;
+
+    for (idx, ch) in inner.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => obj_depth += 1,
+            '}' => obj_depth = obj_depth.saturating_sub(1),
+            '[' => arr_depth += 1,
+            ']' => arr_depth = arr_depth.saturating_sub(1),
+            ',' if obj_depth == 0 && arr_depth == 0 => {
+                let seg = inner[start..idx].trim();
+                if !seg.is_empty() {
+                    pairs.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = inner[start..].trim();
+    if !last.is_empty() {
+        pairs.push(last);
+    }
+
+    let mut kept = Vec::with_capacity(pairs.len() + 1);
+    kept.push(role_pair);
+    for pair in pairs {
+        let key_opt = pair.strip_prefix('"').and_then(|after_quote| {
+            let end_quote = after_quote.find('"')?;
+            Some(&after_quote[..end_quote])
+        });
+        if matches!(key_opt, Some("user_role") | Some("role")) {
+            continue;
+        }
+        kept.push(pair.to_string());
+    }
+    format!("{{{}}}", kept.join(","))
+}
+
+/// Builds a strict allowlisted JSON args object for `rag.hybrid_search` with `"user_role"` first.
+fn build_kb_search_args(
+    role: Role,
+    query: &str,
+    top_k: usize,
+    department: Option<&str>,
+    document_ids: &[String],
+) -> String {
+    let mut parts = vec![
+        format!("\"user_role\":\"{}\"", role_to_str(role)),
+        format!("\"query\":\"{}\"", escape_json(query)),
+        format!("\"top_k\":{top_k}"),
+    ];
+    if let Some(dept) = department.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("\"department\":\"{}\"", escape_json(dept)));
+    }
+    if !document_ids.is_empty() {
+        let ids_json = document_ids
+            .iter()
+            .map(|id| format!("\"{}\"", escape_json(id)))
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("\"document_ids\":[{ids_json}]"));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+/// Formats KB search hits into a compact `[KB_CONTEXT]` prompt block capped at `max_chars`.
+fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
+    const HEADER: &str = "[KB_CONTEXT]";
+    if max_chars <= HEADER.len() + 2 {
+        return String::new();
+    }
+    let objs = split_json_array_objects(hits_json);
+    if objs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(HEADER);
+    let mut added_any = false;
+    for obj in objs {
+        let filename = extract_json_string(obj, "filename")
+            .or_else(|| extract_json_string(obj, "file_name"))
+            .or_else(|| extract_json_string(obj, "doc_id"))
+            .or_else(|| extract_json_string(obj, "document_id"))
+            .unwrap_or_else(|| "document".to_string());
+        let page = extract_json_u64(obj, "page_no")
+            .or_else(|| extract_json_u64(obj, "page"))
+            .map(|p| p.to_string())
+            .or_else(|| extract_json_string(obj, "page_no"))
+            .or_else(|| extract_json_string(obj, "page"))
+            .unwrap_or_else(|| "?".to_string());
+        let dept = extract_json_string(obj, "department").unwrap_or_else(|| "general".to_string());
+        let class =
+            extract_json_string(obj, "classification").unwrap_or_else(|| "internal".to_string());
+        let chunk_id =
+            extract_json_string(obj, "chunk_id").unwrap_or_else(|| "chunk".to_string());
+        let content = extract_json_string(obj, "content")
+            .or_else(|| extract_json_string(obj, "text"))
+            .or_else(|| extract_json_string(obj, "snippet"))
+            .unwrap_or_default();
+        let content_trimmed = content.trim();
+        let header_line = format!("[{filename} · p.{page} | {dept} | {class} | {chunk_id}]");
+        let entry = if content_trimmed.is_empty() {
+            format!("\n{header_line}")
+        } else {
+            format!("\n{header_line}\n{content_trimmed}")
+        };
+        let remaining = max_chars.saturating_sub(out.chars().count());
+        if remaining == 0 {
+            break;
+        }
+        let entry_chars = entry.chars().count();
+        if entry_chars <= remaining {
+            out.push_str(&entry);
+            added_any = true;
+        } else if remaining > header_line.chars().count() + 8 {
+            let truncated: String = entry.chars().take(remaining).collect();
+            out.push_str(&truncated);
+            added_any = true;
+            break;
+        } else {
+            break;
+        }
+    }
+    if added_any {
+        out
+    } else {
+        String::new()
+    }
+}
+
 pub(crate) fn resolve_repo_root() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("backend/worker_runner.py").is_file() {
@@ -1203,6 +1553,96 @@ pub(crate) fn resolve_repo_root() -> Option<PathBuf> {
         return Some(manifest_root);
     }
     None
+}
+
+fn spawn_python_worker_command(
+    rpc_request: &str,
+) -> Result<(bool, String), String> {
+    let root = resolve_repo_root();
+    let mut last_err: Option<String> = None;
+    let mut child_opt = None;
+
+    for bin in ["python3", "python"] {
+        let mut cmd = Command::new(bin);
+        cmd.args(["-m", "backend.worker_runner"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref r) = root {
+            cmd.current_dir(r);
+        }
+        match cmd.spawn() {
+            Ok(c) => {
+                child_opt = Some(c);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = Some(format!("{bin} not found"));
+                continue;
+            }
+            Err(e) => {
+                return Err(format!("failed to spawn python worker: {e}"));
+            }
+        }
+    }
+
+    let mut child = child_opt
+        .ok_or_else(|| last_err.unwrap_or_else(|| "no python executable found".to_string()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(rpc_request.as_bytes()) {
+            return Err(format!("failed writing to worker stdin: {e}"));
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on python worker: {e}"))?;
+    let stdout_trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((output.status.success(), stdout_trimmed))
+}
+
+/// Runs a Python worker RPC call (`python3` with `python` fallback on NotFound) and returns
+/// `(ok, compact_result_json, artifact_path)`.
+pub(crate) fn run_python_worker(
+    trace_id: &str,
+    task_id: &str,
+    worker: &str,
+    action: &str,
+    args_json: &str,
+) -> (bool, String, Option<String>) {
+    let rpc_request = format!(
+        "{{\"trace_id\":\"{}\",\"task_id\":\"{}\",\"worker\":\"{}\",\"action\":\"{}\",\"args\":{args_json}}}",
+        escape_json(trace_id),
+        escape_json(task_id),
+        escape_json(worker),
+        escape_json(action)
+    );
+
+    let (exit_ok, stdout_trimmed) = match spawn_python_worker_command(&rpc_request) {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                false,
+                format!("{{\"error\":\"{}\"}}", escape_json(&e)),
+                None,
+            );
+        }
+    };
+
+    let is_json_obj = stdout_trimmed.starts_with('{') && stdout_trimmed.ends_with('}');
+    let ok = exit_ok
+        && is_json_obj
+        && extract_json_string(&stdout_trimmed, "status").as_deref() == Some("ok");
+    let result_raw = if is_json_obj {
+        extract_json_object_raw(&stdout_trimmed, "result").unwrap_or_else(|| stdout_trimmed.clone())
+    } else {
+        format!("{{\"error\":\"invalid RPC response\"}}")
+    };
+    let compact = compact_json_single_line(&result_raw);
+    let artifact_path = extract_json_string(&compact, "artifact_path")
+        .or_else(|| if is_json_obj { extract_json_string(&stdout_trimmed, "artifact_path") } else { None });
+    (ok, compact, artifact_path)
 }
 
 fn handle_run_worker(
@@ -1243,7 +1683,13 @@ fn handle_run_worker(
     let task_id = extract_json_string(&req.body, "task_id")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("task-worker-{seq}"));
-    let args_json = extract_json_object_raw(&req.body, "args").unwrap_or_else(|| "{}".to_string());
+    let raw_args_json =
+        extract_json_object_raw(&req.body, "args").unwrap_or_else(|| "{}".to_string());
+    let args_json = if worker == "rag" {
+        prepend_user_role(&raw_args_json, claims.role)
+    } else {
+        raw_args_json
+    };
 
     let tool_name = policy_tool_for_worker(&worker, &action);
     let mode = if worker == "sandbox" {
@@ -1265,36 +1711,13 @@ fn handle_run_worker(
         escape_json(&action)
     );
 
-    let mut cmd = Command::new("python3");
-    cmd.args(["-m", "backend.worker_runner"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(root) = resolve_repo_root() {
-        cmd.current_dir(root);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let (exit_ok, stdout_trimmed) = match spawn_python_worker_command(&rpc_request) {
+        Ok(res) => res,
         Err(e) => {
-            return HttpResponse::error_json(502, &format!("failed to spawn python worker: {e}"));
+            return HttpResponse::error_json(502, &e);
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(rpc_request.as_bytes()) {
-            return HttpResponse::error_json(502, &format!("failed writing to worker stdin: {e}"));
-        }
-    }
-
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => {
-            return HttpResponse::error_json(502, &format!("failed waiting on python worker: {e}"));
-        }
-    };
-
-    let stdout_trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let is_json_obj = stdout_trimmed.starts_with('{') && stdout_trimmed.ends_with('}');
     let worker_status = if is_json_obj {
         extract_json_string(&stdout_trimmed, "status")
@@ -1313,12 +1736,10 @@ fn handle_run_worker(
         escape_json(audit_status),
         escape_json(outcome.rule_id)
     );
-    state
-        .audit
-        .append(&ctx, now_ms, "worker_dispatched", audit_payload);
+    state.append_audit(&ctx, now_ms, "worker_dispatched", audit_payload);
 
     match worker_status.as_deref() {
-        Some("ok") if output.status.success() => HttpResponse::json(200, stdout_trimmed),
+        Some("ok") if exit_ok => HttpResponse::json(200, stdout_trimmed),
         Some("error") => HttpResponse::json(400, stdout_trimmed),
         _ => HttpResponse::error_json(502, "python worker returned invalid RPC response"),
     }
@@ -1402,7 +1823,9 @@ fn artifacts_root_dir() -> PathBuf {
 
 pub(crate) fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return Some(url_decode(v));
         }
@@ -1775,6 +2198,292 @@ fn handle_memory_stats(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpR
     )
 }
 
+fn next_kb_trace(state: &mut AppState) -> (String, String) {
+    let seq = state.next_task_seq;
+    state.next_task_seq += 1;
+    (format!("tr-kb-{seq}"), format!("task-kb-{seq}"))
+}
+
+fn validate_kb_path_id(raw: &str, label: &str) -> Result<String, HttpResponse> {
+    let decoded = url_decode(raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || decoded.contains("..")
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+    {
+        return Err(HttpResponse::error_json(400, &format!("invalid {label}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn handle_kb_list_documents(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let mut parts = vec![format!("\"user_role\":\"{}\"", role_to_str(claims.role))];
+    for key in ["department", "classification", "search"] {
+        if let Some(val) = query_param(&req.query, key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("\"{key}\":\"{}\"", escape_json(&val)));
+        }
+    }
+    if let Some(limit) = query_param(&req.query, "limit").and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        parts.push(format!("\"limit\":{}", limit.clamp(1, 1000)));
+    }
+    if let Some(offset) =
+        query_param(&req.query, "offset").and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        parts.push(format!("\"offset\":{offset}"));
+    }
+
+    let args = format!("{{{}}}", parts.join(","));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "list_docs", &args);
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_kb_get_chunk(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    raw_chunk_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let doc_id = match validate_kb_path_id(raw_id, "document id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let chunk_id = match validate_kb_path_id(raw_chunk_id, "chunk id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let args = format!(
+        "{{\"user_role\":\"{}\",\"document_id\":\"{}\",\"chunk_id\":\"{}\"}}",
+        role_to_str(claims.role),
+        escape_json(&doc_id),
+        escape_json(&chunk_id)
+    );
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "get_chunk", &args);
+    if !ok {
+        return HttpResponse::json(500, result_json);
+    }
+
+    let chunk_obj = extract_json_object_raw(&result_json, "chunk");
+    let found = extract_json_bool(&result_json, "found") == Some(true);
+    if let Some(chunk) = chunk_obj {
+        HttpResponse::json(200, chunk)
+    } else if found {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::error_json(404, "chunk not found")
+    }
+}
+
+fn handle_kb_delete_document(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot delete KB documents");
+    }
+    let doc_id = match validate_kb_path_id(raw_id, "document id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let args = format!(
+        "{{\"user_role\":\"{}\",\"document_id\":\"{}\"}}",
+        role_to_str(claims.role),
+        escape_json(&doc_id)
+    );
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "delete_doc", &args);
+    let deleted = ok && extract_json_bool(&result_json, "deleted").unwrap_or(false);
+
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = if ok { "OK" } else { "ERROR" };
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "kb_document_deleted",
+        format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"document_id\":\"{}\",\"deleted\":{deleted},\"status\":\"{audit_status}\"}}",
+            escape_json(&claims.sub),
+            role_to_str(claims.role),
+            escape_json(&doc_id)
+        ),
+    );
+
+    if ok {
+        HttpResponse::json(
+            200,
+            format!(
+                "{{\"document_id\":\"{}\",\"deleted\":{deleted}}}",
+                escape_json(&doc_id)
+            ),
+        )
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_kb_ingest_folder(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot ingest KB folders");
+    }
+
+    let folder_path = match extract_json_string(&req.body, "folder_path") {
+        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        _ => return HttpResponse::error_json(400, "missing or empty 'folder_path'"),
+    };
+    let recursive = extract_json_bool(&req.body, "recursive").unwrap_or(true);
+    let embed = extract_json_bool(&req.body, "embed").unwrap_or(true);
+    let ocr_fallback = extract_json_bool(&req.body, "ocr_fallback").unwrap_or(true);
+
+    let mut parts = vec![
+        format!("\"user_role\":\"{}\"", role_to_str(claims.role)),
+        format!("\"folder_path\":\"{}\"", escape_json(&folder_path)),
+    ];
+    for key in ["department", "classification", "doc_type"] {
+        if let Some(val) = extract_json_string(&req.body, key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("\"{key}\":\"{}\"", escape_json(&val)));
+        }
+    }
+    let allowed_roles = extract_json_string_array(&req.body, "allowed_roles");
+    if !allowed_roles.is_empty() {
+        let joined = allowed_roles
+            .iter()
+            .map(|r| format!("\"{}\"", escape_json(r)))
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("\"allowed_roles\":[{joined}]"));
+    }
+    parts.push(format!("\"recursive\":{recursive}"));
+    parts.push(format!("\"embed\":{embed}"));
+    parts.push(format!("\"ocr_fallback\":{ocr_fallback}"));
+    if let Some(max_files) = extract_json_u64(&req.body, "max_files") {
+        parts.push(format!("\"max_files\":{}", max_files.clamp(1, 5000)));
+    }
+
+    let args = format!("{{{}}}", parts.join(","));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "ingest_folder", &args);
+
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = if ok { "OK" } else { "ERROR" };
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "kb_ingest_folder",
+        format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"folder_path\":\"{}\",\"status\":\"{audit_status}\"}}",
+            escape_json(&claims.sub),
+            role_to_str(claims.role),
+            escape_json(&folder_path)
+        ),
+    );
+
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        let lower = result_json.to_lowercase();
+        let status = if lower.contains("invalid")
+            || lower.contains("not found")
+            || lower.contains("does not exist")
+            || lower.contains("required")
+        {
+            400
+        } else {
+            500
+        };
+        HttpResponse::json(status, result_json)
+    }
+}
+
+fn handle_kb_list_jobs(state: &mut AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let mut parts = vec![format!("\"user_role\":\"{}\"", role_to_str(claims.role))];
+    if let Some(limit) = query_param(&req.query, "limit").and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        parts.push(format!("\"limit\":{}", limit.clamp(1, 500)));
+    }
+
+    let args = format!("{{{}}}", parts.join(","));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "list_jobs", &args);
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_kb_stats(state: &mut AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let args = format!("{{\"user_role\":\"{}\"}}", role_to_str(claims.role));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "stats", &args);
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
 fn handle_list_artifacts(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
     if let Err(resp) = require_auth(state, req, now_s) {
         return resp;
@@ -2064,7 +2773,12 @@ pub fn handle_stream_chat(
         )
     };
 
-    let _ = claims;
+    let use_kb = extract_json_bool(&req.body, "use_kb").unwrap_or(true);
+    let kb_department = extract_json_string(&req.body, "department")
+        .or_else(|| extract_json_string(&req.body, "kb_department"))
+        .filter(|s| !s.trim().is_empty());
+    let kb_document_ids = extract_json_string_array(&req.body, "document_ids");
+
     let cors_headers = match &cors_origin {
         Some(origin) => format!(
             "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n"
@@ -2115,6 +2829,62 @@ pub fn handle_stream_chat(
         return;
     }
 
+    let kb_context = if use_kb {
+        let kb_args = build_kb_search_args(
+            claims.role,
+            &prompt,
+            6,
+            kb_department.as_deref(),
+            &kb_document_ids,
+        );
+        let (kb_ok, kb_result_json, _kb_artifact) =
+            run_python_worker(&trace_id, &task_id, "rag", "hybrid_search", &kb_args);
+        let hits_array = if kb_ok {
+            extract_json_array_raw(&kb_result_json, "hits")
+                .map(|a| compact_json_single_line(&a))
+                .unwrap_or_else(|| "[]".to_string())
+        } else {
+            "[]".to_string()
+        };
+        let hit_count = count_json_array_items(&hits_array);
+        let search_mode = if kb_ok {
+            extract_json_string(&kb_result_json, "search_mode")
+                .unwrap_or_else(|| "hybrid".to_string())
+        } else {
+            "unavailable".to_string()
+        };
+        if !write_sse_chunk(
+            out,
+            &trace_id,
+            &task_id,
+            &ts,
+            "kb_citations",
+            &format!(
+                "{{\"citations\":{hits_array},\"count\":{hit_count},\"search_mode\":\"{}\",\"use_kb\":true}}",
+                escape_json(&search_mode)
+            ),
+        ) {
+            return;
+        }
+        if hit_count > 0 {
+            format_kb_context_block(&hits_array, 6000)
+        } else {
+            String::new()
+        }
+    } else {
+        if !write_sse_chunk(
+            out,
+            &trace_id,
+            &task_id,
+            &ts,
+            "kb_citations",
+            "{\"citations\":[],\"count\":0,\"search_mode\":\"disabled\",\"use_kb\":false}",
+        ) {
+            return;
+        }
+        String::new()
+    };
+
     let mut full_reply = String::new();
     let mut cancelled = false;
     let mut tokens_out: u64 = 0;
@@ -2159,12 +2929,19 @@ pub fn handle_stream_chat(
             );
         } else {
             let mut msg_items: Vec<String> = Vec::with_capacity(history.len() + 2);
-            if let Some(sys_prefix) =
-                format_memory_system_prefix(pinned_system.as_deref(), &updated_summary)
-            {
+            let combined_system = match (
+                format_memory_system_prefix(pinned_system.as_deref(), &updated_summary),
+                kb_context.is_empty(),
+            ) {
+                (Some(sys_prefix), false) => Some(format!("{sys_prefix}\n\n{kb_context}")),
+                (Some(sys_prefix), true) => Some(sys_prefix),
+                (None, false) => Some(kb_context.clone()),
+                (None, true) => None,
+            };
+            if let Some(sys_content) = combined_system {
                 msg_items.push(format!(
                     "{{\"role\":\"system\",\"content\":\"{}\"}}",
-                    escape_json(&sys_prefix)
+                    escape_json(&sys_content)
                 ));
             }
             for m in &history {
@@ -2389,4 +3166,134 @@ pub fn handle_stream_chat(
             escape_json(&conversation_id)
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_json_array_raw_handles_nested_and_escaped_brackets() {
+        let json = r#"{"ok":true,"hits":[{"chunk_id":"c1","content":"arr [1, 2] and quote \" ] \" end","meta":{"tags":["a","b"]}},{"chunk_id":"c2","content":"simple"}],"search_mode":"hybrid"}"#;
+        let arr = extract_json_array_raw(json, "hits").expect("hits array should extract");
+        assert!(arr.starts_with('[') && arr.ends_with(']'));
+        assert!(arr.contains(r#"quote \" ] \" end"#));
+        assert!(arr.contains(r#""tags":["a","b"]"#));
+        assert_eq!(count_json_array_items(&arr), 2);
+        assert!(extract_json_array_raw(json, "missing").is_none());
+    }
+
+    #[test]
+    fn build_kb_search_args_puts_user_role_first_and_allowlists_keys() {
+        let doc_ids = vec!["doc-1".to_string(), "doc\"2".to_string()];
+        let args = build_kb_search_args(
+            Role::Engineer,
+            "pump cavitation",
+            6,
+            Some("operations"),
+            &doc_ids,
+        );
+        assert!(args.starts_with(r#"{"user_role":"engineer","#));
+        assert!(args.contains(r#""query":"pump cavitation""#));
+        assert!(args.contains(r#""top_k":6"#));
+        assert!(args.contains(r#""department":"operations""#));
+        assert!(args.contains(r#""document_ids":["doc-1","doc\"2"]"#));
+        assert!(!args.contains("admin"));
+    }
+
+    #[test]
+    fn prepend_user_role_strips_spoofed_role_keys() {
+        let spoofed = r#"{"user_role":"admin","role":"admin","query":"test","meta":{"role":"keep"}}"#;
+        let out = prepend_user_role(spoofed, Role::Engineer);
+        assert!(out.starts_with(r#"{"user_role":"engineer","#));
+        assert_eq!(out.matches("\"user_role\"").count(), 1);
+        assert!(!out.contains(r#""role":"admin""#));
+        assert!(out.contains(r#""query":"test""#));
+        assert!(out.contains(r#""meta":{"role":"keep"}"#));
+    }
+
+    #[test]
+    fn format_kb_context_block_caps_length_and_preserves_citations() {
+        let long_text = "x".repeat(400);
+        let hits = format!(
+            r#"[{{"filename":"sop_pump.pdf","page":3,"department":"ops","classification":"internal","chunk_id":"c-01","content":"{long_text}"}},{{"filename":"manual.pdf","page":7,"department":"maint","classification":"restricted","chunk_id":"c-02","content":"{long_text}"}}]"#
+        );
+        let block = format_kb_context_block(&hits, 220);
+        assert!(block.starts_with("[KB_CONTEXT]\n"));
+        assert!(block.contains("[sop_pump.pdf · p.3 | ops | internal | c-01]"));
+        assert!(block.chars().count() <= 220);
+    }
+
+    fn test_state_and_token(role: Role) -> (Arc<Mutex<AppState>>, String) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config/profiles/metal-24gb.yaml");
+        let profile =
+            lc_router::load_hardware_profile(&path).expect("metal-24gb profile should load");
+        let secret = b"test-secret-for-kb-routes-unit-tests".to_vec();
+        let now_s = current_unix_s();
+        let claims = JwtClaims::new("tester".to_string(), role, now_s + 3600);
+        let token = issue_jwt(&claims, &secret).expect("issue test jwt");
+        let state = Arc::new(Mutex::new(AppState::new(profile, secret)));
+        (state, token)
+    }
+
+    fn make_req(method: &str, path: &str, token: Option<&str>, body: &str) -> HttpRequest {
+        let mut headers = Vec::new();
+        if let Some(t) = token {
+            headers.push(("Authorization".to_string(), format!("Bearer {t}")));
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers,
+            body: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn kb_documents_requires_auth() {
+        let (state, _token) = test_state_and_token(Role::Reviewer);
+        let req = make_req("GET", "/api/kb/documents", None, "");
+        let resp = route_request(&state, &req);
+        assert_eq!(resp.status, 401);
+    }
+
+    #[test]
+    fn kb_mutating_routes_reject_reviewer_with_403() {
+        let (state, token) = test_state_and_token(Role::Reviewer);
+
+        let del_req = make_req("DELETE", "/api/kb/documents/doc-1", Some(&token), "");
+        let del_resp = route_request(&state, &del_req);
+        assert_eq!(del_resp.status, 403);
+
+        let ingest_req = make_req(
+            "POST",
+            "/api/kb/ingest-folder",
+            Some(&token),
+            r#"{"folder_path":"/tmp/docs"}"#,
+        );
+        let ingest_resp = route_request(&state, &ingest_req);
+        assert_eq!(ingest_resp.status, 403);
+    }
+
+    #[test]
+    fn kb_path_validation_rejects_traversal_and_encoded_slash() {
+        let (state, token) = test_state_and_token(Role::Engineer);
+
+        let chunk_req = make_req("GET", "/api/kb/documents/bad..id/chunk/c0", Some(&token), "");
+        let chunk_resp = route_request(&state, &chunk_req);
+        assert_eq!(chunk_resp.status, 400);
+
+        let del_req = make_req("DELETE", "/api/kb/documents/bad%2fid", Some(&token), "");
+        let del_resp = route_request(&state, &del_req);
+        assert_eq!(del_resp.status, 400);
+    }
+
+    #[test]
+    fn url_decode_handles_percent_escapes_safely() {
+        assert_eq!(url_decode("hello%20world"), "hello world");
+        assert_eq!(url_decode("a%2Fb"), "a/b");
+        assert_eq!(url_decode("bad%ZZ%2"), "bad%ZZ%2");
+    }
 }

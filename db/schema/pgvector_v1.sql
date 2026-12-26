@@ -64,8 +64,20 @@ CREATE TABLE IF NOT EXISTS documents (
     sha256 TEXT NOT NULL,
     chunk_count INT NOT NULL DEFAULT 0,
     embedded BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    doc_type TEXT NOT NULL DEFAULT 'sop',
+    department TEXT NOT NULL DEFAULT 'general',
+    classification TEXT NOT NULL DEFAULT 'internal',
+    allowed_roles JSONB NOT NULL DEFAULT '["admin","engineer","reviewer"]'::jsonb,
+    source_path TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_documents_department
+    ON documents(department);
+
+CREATE INDEX IF NOT EXISTS idx_documents_classification
+    ON documents(classification);
 
 CREATE TABLE IF NOT EXISTS document_chunks (
     chunk_id TEXT PRIMARY KEY,

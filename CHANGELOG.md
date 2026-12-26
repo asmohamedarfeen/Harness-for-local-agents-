@@ -4,6 +4,34 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-26
+
+### Added
+- **Enterprise RAG Chat & Massive-Document Knowledge Base (`v3.1.0` → `v4.0.0`, MRPL PS 26117):**
+  - **Phase 1 (`v3.1.0`) — Scalable RAG Engine & Fail-Closed RBAC:**
+    - Upgraded `backend/rag/store.py` with idempotent SQLite schema migration, runtime-probed **FTS5** lexical search (`document_chunks_fts`, safe hyphenated query sanitizer), packed binary `float32` BLOB vectors (`embedding_blob`), SHA-256 `skip_if_unchanged` deduplication, batch loopback Ollama embeddings (`/api/embed` + `/api/embeddings` fallback), and `ingest_jobs` ledger.
+    - Enforced fail-closed 4-tier classification (`public` / `internal` / `confidential` / `restricted`) + `department` + `allowed_roles` RBAC before RRF scoring (unknown classifications fail closed to `restricted`; corrupt `allowed_roles_json` fails closed to `[]`).
+    - Added optional PostgreSQL 16 + `pgvector` HNSW adapter (`backend/rag/pgvector_store.py`) and synced `db/schema/pgvector_v1.sql` metadata columns/indexes.
+    - Verified **5,000-chunk FTS5 RBAC query latency: 3–8 ms** (`testing/backend/unit/test_rag_scale_rbac.py`).
+  - **Phase 2 (`v3.2.0`) — Chat & Agent RAG Integration (`lc-server`):**
+    - Wired `kb.search` and `kb.get_doc` tools into `rust_daemon/crates/lc-server/src/agent.rs` with allowlist RBAC sanitization (server-injected `"user_role"` placed FIRST to prevent first-key-wins spoofing) and `kb_citations` SSE emission.
+    - Wired `use_kb` (default `true`), `department` / `document_ids`, compact `[KB_CONTEXT]` prompt injection, and `kb_citations` SSE into `POST /api/chat/stream` (`routes.rs`).
+    - Added shared `run_python_worker` with Windows `python3` → `python` fallback and durable `state.append_audit(...)` logging.
+  - **Phase 3 (`v3.3.0`) — Bulk Folder Ingestion, OCR Bridge & `/api/kb/*` REST API:**
+    - Added `backend/rag/ingest_queue.py` (recursive folder scan, noisy-dir & symlink-escape guards, deterministic relative-path IDs, form-feed page splitting, optional OCR fallback for scanned PDFs/images, SHA-256 dedup, persisted `ingest_jobs` ledger).
+    - Exposed RBAC-protected REST endpoints in `routes.rs`: `GET /api/kb/documents`, `DELETE /api/kb/documents/{id}`, `GET /api/kb/documents/{id}/chunk/{chunk_id}`, `POST /api/kb/ingest-folder`, `GET /api/kb/jobs`, and `GET /api/kb/stats`.
+  - **Phase 4 (`v3.4.0`) — Grounding UX, `CitationDrawer` & Enterprise Knowledge Page:**
+    - Added `frontend/src/components/CitationDrawer.tsx` (portal slide-over, safe JSX term highlighting, equipment tags, RRF/BM25/vector scores, Carbon Obsidian SHA-256 `PROVENANCE` seal).
+    - Upgraded `WorkbenchPage.tsx` (`KB` toggle pill, department filter, inline clickable `[filename · p.X]` citation chips, mutually exclusive right drawers) and `RunTracePanel.tsx` (`KB HITS` live section).
+    - Upgraded `KnowledgePage.tsx` (header `FTS5 Indexed` telemetry, Bulk Folder Ingest card + live jobs strip with dedup counters, Dept/Class badge columns, filter bar, server-side pagination, clickable `CitationDrawer` hits).
+  - **Phase 5 (`v3.5.0`) — BrowserOS Neo E2E Verification & Fix Sweep:**
+    - Fixed `page_no` vs `page` JSON key in `routes.rs::format_kb_context_block` (`p.1` instead of `p.?`).
+    - Fixed cold-start `nomic-embed-text` embedding timeout (`10s` → `25s`) in `backend/rag/store.py`.
+    - Fixed `KnowledgePage.tsx` to immediately refresh docs/stats on completed bulk ingest and display `FTS5 …` while loading.
+    - Clarified `kb.search` prompt guidance in `agent.rs` so the LLM omits `department` unless explicitly asked.
+    - Modernized `testing/frontend/unit/test_frontend_offline.py` for React/TSX (`*.ts`, `*.tsx`, zero `innerHTML`/`dangerouslySetInnerHTML`, zero external URLs).
+  - **Verification:** `103/103` Rust workspace tests (0 warnings), `42/42` Python tests, `vite build` clean, live RBAC isolation verified (`admin` 5/5, `engineer` 4/5, `reviewer` 4/5 + `DELETE 403`), live Sovereignty Compliance Report (`zero_egress: true`, `external_calls: 0`, `audit_chain_valid: true`).
+
 ## [3.0.1] - 2026-12-26
 
 ### Fixed
