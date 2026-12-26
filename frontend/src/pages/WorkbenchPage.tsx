@@ -1262,7 +1262,11 @@ export function WorkbenchPage({
             : ""
         }
       >
-        <div className="min-w-0 space-y-5">
+        <div
+          className={`min-w-0 space-y-5 ${
+            turns.length > 0 ? "flex min-h-[calc(100dvh-100px)] flex-col" : ""
+          }`}
+        >
       {/* Compact Header */}
       <header className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -1816,6 +1820,10 @@ export function WorkbenchPage({
         }}
         onDrop={onDrop}
         className={`surface-elevated overflow-hidden rounded-xl border bg-white transition-shadow ${
+          turns.length > 0
+            ? "sticky bottom-4 z-20 mt-auto shadow-[0_10px_32px_rgba(9,9,11,0.09)]"
+            : ""
+        } ${
           isDragging
             ? "border-[#2563eb] ring-4 ring-[#bfdbfe]/60"
             : "border-[#e4e4e7] focus-within:border-[#d4d4d8]"
@@ -1882,17 +1890,26 @@ export function WorkbenchPage({
 
         <textarea
           ref={textareaRef}
-          rows={3}
+          rows={1}
           value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
+          onChange={(e) => {
+            setPrompt(e.target.value);
+            const el = e.currentTarget;
+            el.style.height = "auto";
+            el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+          }}
           onPaste={handlePaste}
           onKeyDown={onKeyDown}
           disabled={isReviewer || busy}
           placeholder={
             isReviewer ? "Read-only reviewer session" : "Ask a task, paste or drop an image…"
           }
-          className="w-full resize-none overflow-y-auto bg-white px-4 pt-3.5 pb-2 text-[13.5px] leading-relaxed text-[#09090b] placeholder-[#71717a] outline-none disabled:cursor-not-allowed disabled:bg-[#fafafa] disabled:text-[#71717a]"
-          style={{ minHeight: "76px", maxHeight: "220px" }}
+          className="w-full resize-none overflow-y-auto bg-white px-4 pt-2.5 pb-2 text-[13.5px] leading-relaxed text-[#09090b] placeholder-[#71717a] outline-none disabled:cursor-not-allowed disabled:bg-[#fafafa] disabled:text-[#71717a]"
+          style={{
+            height: prompt ? undefined : "40px",
+            minHeight: "40px",
+            maxHeight: "220px",
+          }}
         />
 
         {agentMode && images.length > 0 && (
