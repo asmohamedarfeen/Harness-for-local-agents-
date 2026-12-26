@@ -8,8 +8,15 @@ import { ModelsPage } from "./pages/ModelsPage";
 import { OcrPage } from "./pages/OcrPage";
 import { SandboxPage } from "./pages/SandboxPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
-import { getHealth, getNetworkStatus, setApiBaseUrl, setUnauthorizedHandler } from "./services/api";
-import type { AppView, NetworkStatus, Session } from "./types/api";
+import { WorkspacePage } from "./pages/WorkspacePage";
+import {
+  getHealth,
+  getNetworkStatus,
+  getWorkspace,
+  setApiBaseUrl,
+  setUnauthorizedHandler,
+} from "./services/api";
+import type { AppView, NetworkStatus, Session, WorkspaceInfo } from "./types/api";
 
 const SESSION_KEY = "localcodex.session";
 
@@ -34,6 +41,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
   const [profileId, setProfileId] = useState("metal-24gb");
+  const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo | null>(null);
   const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
 
   const refreshStatus = useCallback(async () => {
@@ -41,6 +49,12 @@ export function App() {
       const [net, health] = await Promise.all([getNetworkStatus(), getHealth()]);
       setNetworkStatus(net);
       setProfileId(health.profile_id || "metal-24gb");
+      try {
+        const ws = await getWorkspace();
+        setWorkspaceInfo(ws);
+      } catch {
+        // older daemon or unavailable workspace endpoint
+      }
     } catch {
       // daemon temporarily unreachable
     }
@@ -74,6 +88,7 @@ export function App() {
       if (e.key === "4") setActiveView("sandbox");
       if (e.key === "5") setActiveView("models");
       if (e.key === "6") setActiveView("audit");
+      if (e.key === "7") setActiveView("workspace");
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -88,6 +103,7 @@ export function App() {
   const handleSignOut = useCallback(() => {
     setSession(null);
     setNetworkStatus(null);
+    setWorkspaceInfo(null);
     setPaletteOpen(false);
     setPrefillPrompt(null);
     window.sessionStorage.removeItem(SESSION_KEY);
@@ -123,6 +139,7 @@ export function App() {
             session={session}
             onRefreshNetwork={() => void refreshStatus()}
             onNavigate={setActiveView}
+            workspaceName={workspaceInfo?.name ?? null}
             prefillPrompt={prefillPrompt}
             onConsumePrefill={() => setPrefillPrompt(null)}
           />
@@ -137,6 +154,13 @@ export function App() {
           <OcrPage session={session} onAskWorkbench={handleAskWorkbench} />
         )}
         {activeView === "sandbox" && <SandboxPage session={session} />}
+        {activeView === "workspace" && (
+          <WorkspacePage
+            session={session}
+            onWorkspaceChange={setWorkspaceInfo}
+            onAskWorkbench={handleAskWorkbench}
+          />
+        )}
         {activeView === "models" && <ModelsPage />}
         {activeView === "audit" && <AuditPage session={session} />}
       </AppLayout>

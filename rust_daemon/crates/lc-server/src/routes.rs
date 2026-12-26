@@ -387,6 +387,14 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         }
         ("GET", "/api/artifacts") => handle_list_artifacts(&guard, req, now_s),
         ("GET", "/api/artifacts/download") => handle_download_artifact(&guard, req, now_s),
+        ("GET", "/api/workspace") => crate::workspace::handle_get_workspace(&guard, req, now_s),
+        ("POST", "/api/workspace") => crate::workspace::handle_set_workspace(&mut guard, req, now_s, now_ms),
+        ("DELETE", "/api/workspace") => crate::workspace::handle_clear_workspace(&mut guard, req, now_s),
+        ("GET", "/api/workspace/tree") => crate::workspace::handle_workspace_tree(&guard, req, now_s),
+        ("GET", "/api/workspace/file") => crate::workspace::handle_workspace_read_file(&guard, req, now_s),
+        ("POST", "/api/workspace/file") => crate::workspace::handle_workspace_write_file(&mut guard, req, now_s, now_ms),
+        ("POST", "/api/workspace/search") => crate::workspace::handle_workspace_search(&guard, req, now_s),
+        ("POST", "/api/workspace/undo") => crate::workspace::handle_workspace_undo(&mut guard, req, now_s, now_ms),
         ("POST", "/api/tasks") => handle_create_task(&mut guard, req, now_s, now_ms),
         ("POST", "/api/workers/run") => handle_run_worker(&mut guard, req, now_s, now_ms),
         ("GET", "/api/audit/events") => handle_get_audit_events(&guard, req, now_s),
@@ -1383,7 +1391,7 @@ fn artifacts_root_dir() -> PathBuf {
     }
 }
 
-fn query_param(query: &str, key: &str) -> Option<String> {
+pub(crate) fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=')?;
         if k == key {

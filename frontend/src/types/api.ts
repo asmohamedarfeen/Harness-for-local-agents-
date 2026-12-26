@@ -1,6 +1,6 @@
 export type UserRole = "engineer" | "admin" | "reviewer";
 
-export type AppView = "workbench" | "knowledge" | "ocr" | "sandbox" | "models" | "audit";
+export type AppView = "workbench" | "knowledge" | "ocr" | "sandbox" | "models" | "audit" | "workspace";
 
 export type TaskMode = "request_review" | "plan" | "sandbox_auto";
 
@@ -288,4 +288,54 @@ export interface OcrDocumentResult {
   page_count?: number;
   filename?: string;
   [key: string]: unknown;
+}
+
+export interface WorkspaceInfo {
+  root: string | null;
+  name: string | null;
+  can_undo_count: number;
+}
+
+export interface WorkspaceTreeEntry {
+  name: string;
+  path: string;
+  kind: "file" | "dir";
+  size_bytes: number;
+}
+
+export interface WorkspaceTreeResponse {
+  root: string;
+  entries: WorkspaceTreeEntry[];
+}
+
+export interface WorkspaceFileResponse {
+  path: string;
+  content: string;
+  size_bytes: number;
+  language: string;
+  truncated: boolean;
+  has_backup: boolean;
+}
+
+export interface WorkspaceWriteResponse {
+  path: string;
+  size_bytes: number;
+  backed_up: boolean;
+  has_backup: boolean;
+}
+
+export interface WorkspaceSearchMatch {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface WorkspaceSearchResponse {
+  matches: WorkspaceSearchMatch[];
+}
+
+export interface WorkspaceUndoResponse {
+  restored: boolean;
+  path: string | null;
+  remaining_backups: number;
 }

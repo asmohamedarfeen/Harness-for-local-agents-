@@ -70,6 +70,7 @@ export interface WorkbenchPageProps {
   session: Session;
   onRefreshNetwork: () => void;
   onNavigate?: (view: AppView) => void;
+  workspaceName?: string | null;
   prefillPrompt?: string | null;
   onConsumePrefill?: () => void;
 }
@@ -248,6 +249,8 @@ function readAttachedImage(file: File): Promise<AttachedImage> {
 export function WorkbenchPage({
   session,
   onRefreshNetwork,
+  onNavigate,
+  workspaceName,
   prefillPrompt,
   onConsumePrefill,
 }: WorkbenchPageProps) {
@@ -1917,6 +1920,43 @@ export function WorkbenchPage({
                   {images.length}
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate?.("workspace")}
+              title={
+                workspaceName
+                  ? `Active workspace: ${workspaceName} (open Workspace)`
+                  : "Set a workspace folder"
+              }
+              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors ${
+                workspaceName
+                  ? "border-[#e4e4e7] bg-white font-medium text-[#27272a] hover:bg-[#f4f4f5] hover:text-[#09090b]"
+                  : "border-[#e4e4e7] bg-white text-[#71717a] hover:text-[#09090b]"
+              }`}
+            >
+              {workspaceName && (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#22c55e]"
+                />
+              )}
+              <svg
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0"
+              >
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+              </svg>
+              <span className="max-w-[140px] truncate">
+                {workspaceName ? `Folder: ${workspaceName}` : "Set folder"}
+              </span>
             </button>
           </div>
 
