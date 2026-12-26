@@ -37,6 +37,12 @@ function loadSession(): Session | null {
 export function App() {
   const [session, setSession] = useState<Session | null>(() => loadSession());
   const [activeView, setActiveView] = useState<AppView>("workbench");
+  const [mountedViews, setMountedViews] = useState<Set<AppView>>(
+    () => new Set(["workbench"]),
+  );
+  const [busyViews, setBusyViews] = useState<Partial<Record<AppView, boolean>>>(
+    {},
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
   const [profileId, setProfileId] = useState("metal-24gb");
@@ -92,10 +98,31 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [session, paletteOpen]);
 
+  useEffect(() => {
+    setMountedViews((prev) => {
+      if (prev.has(activeView)) return prev;
+      const next = new Set(prev);
+      next.add(activeView);
+      return next;
+    });
+  }, [activeView]);
+
+  const handleWorkbenchBusy = useCallback(
+    (b: boolean) => setBusyViews((p) => (p.workbench === b ? p : { ...p, workbench: b })),
+    [],
+  );
+
+  const handleOcrBusy = useCallback(
+    (b: boolean) => setBusyViews((p) => (p.ocr === b ? p : { ...p, ocr: b })),
+    [],
+  );
+
   function handleLogin(next: Session) {
     setSession(next);
     window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
     setActiveView("workbench");
+    setMountedViews(new Set(["workbench"]));
+    setBusyViews({});
   }
 
   const handleSignOut = useCallback(() => {
@@ -104,6 +131,8 @@ export function App() {
     setWorkspaceInfo(null);
     setPaletteOpen(false);
     setPrefillPrompt(null);
+    setMountedViews(new Set(["workbench"]));
+    setBusyViews({});
     window.sessionStorage.removeItem(SESSION_KEY);
   }, []);
 
@@ -128,33 +157,76 @@ export function App() {
         activeView={activeView}
         networkStatus={networkStatus}
         profileId={profileId}
+        busyViews={busyViews}
         onNavigate={setActiveView}
         onOpenPalette={() => setPaletteOpen(true)}
         onSignOut={handleSignOut}
       >
-        {activeView === "workbench" && (
-          <WorkbenchPage
-            session={session}
-            onRefreshNetwork={() => void refreshStatus()}
-            onNavigate={setActiveView}
-            workspaceInfo={workspaceInfo}
-            onWorkspaceChange={setWorkspaceInfo}
-            prefillPrompt={prefillPrompt}
-            onConsumePrefill={() => setPrefillPrompt(null)}
-          />
+        {mountedViews.has("workbench") && (
+          <div
+            className={activeView === "workbench" ? "" : "hidden"}
+            aria-hidden={activeView !== "workbench"}
+          >
+            <WorkbenchPage
+              session={session}
+              onRefreshNetwork={() => void refreshStatus()}
+              onNavigate={setActiveView}
+              workspaceInfo={workspaceInfo}
+              onWorkspaceChange={setWorkspaceInfo}
+              prefillPrompt={prefillPrompt}
+              onConsumePrefill={() => setPrefillPrompt(null)}
+              isActive={activeView === "workbench"}
+              onBusyChange={handleWorkbenchBusy}
+            />
+          </div>
         )}
-        {activeView === "knowledge" && (
-          <KnowledgePage
-            session={session}
-            onAskWorkbench={handleAskWorkbench}
-          />
+        {mountedViews.has("knowledge") && (
+          <div
+            className={activeView === "knowledge" ? "" : "hidden"}
+            aria-hidden={activeView !== "knowledge"}
+          >
+            <KnowledgePage
+              session={session}
+              onAskWorkbench={handleAskWorkbench}
+            />
+          </div>
         )}
-        {activeView === "ocr" && (
-          <OcrPage session={session} onAskWorkbench={handleAskWorkbench} />
+        {mountedViews.has("ocr") && (
+          <div
+            className={activeView === "ocr" ? "" : "hidden"}
+            aria-hidden={activeView !== "ocr"}
+          >
+            <OcrPage
+              session={session}
+              onAskWorkbench={handleAskWorkbench}
+              onBusyChange={handleOcrBusy}
+            />
+          </div>
         )}
-        {activeView === "sandbox" && <SandboxPage session={session} />}
-        {activeView === "models" && <ModelsPage />}
-        {activeView === "audit" && <AuditPage session={session} />}
+        {mountedViews.has("sandbox") && (
+          <div
+            className={activeView === "sandbox" ? "" : "hidden"}
+            aria-hidden={activeView !== "sandbox"}
+          >
+            <SandboxPage session={session} />
+          </div>
+        )}
+        {mountedViews.has("models") && (
+          <div
+            className={activeView === "models" ? "" : "hidden"}
+            aria-hidden={activeView !== "models"}
+          >
+            <ModelsPage />
+          </div>
+        )}
+        {mountedViews.has("audit") && (
+          <div
+            className={activeView === "audit" ? "" : "hidden"}
+            aria-hidden={activeView !== "audit"}
+          >
+            <AuditPage session={session} />
+          </div>
+        )}
       </AppLayout>
 
       <CommandPalette

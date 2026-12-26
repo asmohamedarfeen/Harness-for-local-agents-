@@ -24,6 +24,7 @@ interface AppLayoutProps {
   activeView: AppView;
   networkStatus: NetworkStatus | null;
   profileId: string;
+  busyViews?: Partial<Record<AppView, boolean>>;
   onNavigate: (view: AppView) => void;
   onOpenPalette: () => void;
   onSignOut: () => void;
@@ -59,6 +60,7 @@ export function AppLayout({
   activeView,
   networkStatus,
   profileId,
+  busyViews,
   onNavigate,
   onOpenPalette,
   onSignOut,
@@ -165,6 +167,7 @@ export function AppLayout({
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeView === item.id;
+              const busy = Boolean(busyViews?.[item.id]);
               return (
                 <button
                   key={item.id}
@@ -188,6 +191,12 @@ export function AppLayout({
                       className="absolute top-1.5 bottom-1.5 left-0 w-[2.5px] rounded-full bg-[#09090b]"
                     />
                   )}
+                  {isCollapsed && busy && (
+                    <span
+                      className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[#2563eb] animate-soft-pulse"
+                      title="Running in background"
+                    />
+                  )}
                   <span className="flex min-w-0 items-center gap-2.5">
                     <Icon
                       className={`h-4 w-4 shrink-0 ${
@@ -196,6 +205,12 @@ export function AppLayout({
                     />
                     {!isCollapsed && (
                       <span className="truncate">{item.label}</span>
+                    )}
+                    {!isCollapsed && busy && (
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#2563eb] animate-soft-pulse"
+                        title="Running in background"
+                      />
                     )}
                   </span>
                   {!isCollapsed && (

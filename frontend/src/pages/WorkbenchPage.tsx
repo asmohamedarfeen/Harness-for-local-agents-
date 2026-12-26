@@ -77,6 +77,8 @@ export interface WorkbenchPageProps {
   onWorkspaceChange?: (info: WorkspaceInfo) => void;
   prefillPrompt?: string | null;
   onConsumePrefill?: () => void;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 interface AttachedImage {
@@ -262,6 +264,8 @@ export function WorkbenchPage({
   onWorkspaceChange,
   prefillPrompt,
   onConsumePrefill,
+  isActive = true,
+  onBusyChange,
 }: WorkbenchPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -460,6 +464,10 @@ export function WorkbenchPage({
   }, [prefillPrompt, onConsumePrefill]);
 
   useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
+  useEffect(() => {
     if (!busy) return;
     const t0 = Date.now();
     setElapsedSec(0);
@@ -478,6 +486,7 @@ export function WorkbenchPage({
 
   const latestLen = turns.length ? turns[turns.length - 1].content.length : 0;
   useEffect(() => {
+    if (!isActive) return;
     if ((busy || turns.length > 0) && stickRef.current) {
       if (busy) {
         const scrollToBottom = () => {
@@ -491,7 +500,7 @@ export function WorkbenchPage({
         threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
       }
     }
-  }, [busy, turns.length, latestLen]);
+  }, [isActive, busy, turns.length, latestLen]);
 
   function copyText(key: string, value: string) {
     if (!value) return;
@@ -1258,7 +1267,7 @@ export function WorkbenchPage({
   }
 
   useEffect(() => {
-    if (!workspaceOpen) return;
+    if (!isActive || !workspaceOpen) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         setWorkspaceOpen(false);
@@ -1266,7 +1275,7 @@ export function WorkbenchPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [workspaceOpen]);
+  }, [isActive, workspaceOpen]);
 
   const workspaceHasRoot = Boolean(workspaceInfo?.root);
   const workspaceDisplayName =
