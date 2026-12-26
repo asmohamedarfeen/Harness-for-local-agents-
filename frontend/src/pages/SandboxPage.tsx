@@ -860,7 +860,7 @@ export function SandboxPage({ session }: SandboxPageProps) {
       const res = await runWorker(session.token, { worker: "sandbox", action, args });
       setSandboxResult(res);
       const nextMode = extractIsolationMode(res);
-      if (nextMode) setIsolationMode(nextMode);
+      if (nextMode && nextMode !== "blocked") setIsolationMode(nextMode);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sandbox execution failed.");
     } finally {
@@ -1073,9 +1073,11 @@ export function SandboxPage({ session }: SandboxPageProps) {
             })}
           </div>
         </div>
-        <Badge tone={isolationPill.badgeTone} dot>
-          {isolationPill.shortLabel}
-        </Badge>
+        {tab === "sandbox" && (
+          <Badge tone={isolationPill.badgeTone} dot>
+            {isolationPill.shortLabel}
+          </Badge>
+        )}
       </header>
 
       {isReviewer && (
