@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,8 +20,8 @@ use crate::auth::{
     verify_jwt, JwtClaims,
 };
 use crate::{
-    compute_utilization_pct, derive_title, estimate_messages_tokens, format_memory_system_prefix,
-    sanitize_id, AppState,
+    compute_utilization_pct, derive_title, effective_num_ctx, estimate_messages_tokens,
+    format_memory_system_prefix, ollama_keep_alive, sanitize_id, AppState,
 };
 
 /// Parsed HTTP/1.1 request.
@@ -548,6 +549,8 @@ fn call_local_ollama(
     model_id: &str,
     prompt: &str,
     images: &[String],
+    num_ctx: u32,
+    think: bool,
 ) -> Result<(String, u64), String> {
     use std::net::TcpStream;
     use std::time::Duration;
@@ -579,10 +582,12 @@ fn call_local_ollama(
         format!(",\"images\":[{joined}]")
     };
 
+    let keep_alive = ollama_keep_alive();
     let payload = format!(
-        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":false{images_field},\"options\":{{\"num_predict\":8192,\"num_ctx\":16384,\"temperature\":0.25}}}}",
+        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"think\":{think},\"keep_alive\":\"{}\"{images_field},\"options\":{{\"num_predict\":8192,\"num_ctx\":{num_ctx},\"temperature\":0.25}}}}",
         escape_json(model_id),
-        escape_json(prompt)
+        escape_json(prompt),
+        escape_json(&keep_alive)
     );
     let request = format!(
         "POST /api/generate HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -717,8 +722,10 @@ fn handle_create_task(
     let mut reply_text: Option<String> = None;
 
     if is_live_llm_enabled() {
+        let num_ctx = effective_num_ctx(plan.context_limit, &state.router.profile().profile_id);
+        let think = plan.think.unwrap_or(false);
         state.egress.record_local_allowed();
-        match call_local_ollama(&plan.model_id, &prompt, &images) {
+        match call_local_ollama(&plan.model_id, &prompt, &images, num_ctx, think) {
             Ok((text, tokens_out)) => {
                 events.push(format_stream_event(
                     &trace_id,
@@ -1684,7 +1691,7 @@ fn handle_cancel_task(
     if let Err(resp) = require_auth(state, req, now_s) {
         return resp;
     }
-    state.cancelled_tasks.insert(task_id.to_string());
+    state.mark_task_cancelled(task_id);
     HttpResponse::json(
         200,
         format!(
@@ -1749,6 +1756,10 @@ pub fn handle_stream_chat(
         model_id,
         role_str,
         vram_gb,
+        num_ctx,
+        think,
+        keep_alive,
+        cancel_flag,
         prompt,
         images,
         conversation_id,
@@ -1840,6 +1851,10 @@ pub fn handle_stream_chat(
             .model_for(role)
             .and_then(|s| s.vram_gb)
             .unwrap_or(0.0);
+        let num_ctx = effective_num_ctx(plan.context_limit, &guard.router.profile().profile_id);
+        let think = plan.think.unwrap_or(false);
+        let keep_alive = ollama_keep_alive();
+        let cancel_flag = guard.register_cancel_flag(&task_id);
 
         let (history, updated_summary, pinned_system, mem_report) =
             guard.build_context_for_prompt(&conversation_id, &prompt, 6);
@@ -1862,6 +1877,10 @@ pub fn handle_stream_chat(
             plan.model_id,
             role.as_str().to_string(),
             vram_gb,
+            num_ctx,
+            think,
+            keep_alive,
+            cancel_flag,
             prompt,
             images,
             conversation_id,
@@ -1928,6 +1947,10 @@ pub fn handle_stream_chat(
     let mut full_reply = String::new();
     let mut cancelled = false;
     let mut tokens_out: u64 = 0;
+    let mut load_duration_ns: Option<u64> = None;
+    let mut prompt_eval_count: Option<u64> = None;
+    let mut prompt_eval_duration_ns: Option<u64> = None;
+    let mut eval_duration_ns: Option<u64> = None;
 
     if is_live_llm_enabled() {
         if let Ok(mut guard) = state.lock() {
@@ -2016,9 +2039,10 @@ pub fn handle_stream_chat(
                 );
             } else {
                 let payload = format!(
-                    "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":true,\"think\":false,\"options\":{{\"num_predict\":8192,\"num_ctx\":16384,\"temperature\":0.25}}}}",
+                    "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":true,\"think\":{think},\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":8192,\"num_ctx\":{num_ctx},\"temperature\":0.25}}}}",
                     escape_json(&model_id),
-                    msg_items.join(",")
+                    msg_items.join(","),
+                    escape_json(&keep_alive)
                 );
                 let http_req = format!(
                     "POST /api/chat HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -2046,11 +2070,9 @@ pub fn handle_stream_chat(
 
                         // Read NDJSON lines (handles optional HTTP chunked encoding lines too)
                         loop {
-                            if let Ok(guard) = state.lock() {
-                                if guard.cancelled_tasks.contains(&task_id) {
-                                    cancelled = true;
-                                    break;
-                                }
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                cancelled = true;
+                                break;
                             }
                             line.clear();
                             match reader.read_line(&mut line) {
@@ -2081,6 +2103,18 @@ pub fn handle_stream_chat(
                                     }
                                     if let Some(ev) = extract_json_u64(trimmed, "eval_count") {
                                         tokens_out = ev;
+                                    }
+                                    if let Some(ld) = extract_json_u64(trimmed, "load_duration") {
+                                        load_duration_ns = Some(ld);
+                                    }
+                                    if let Some(pec) = extract_json_u64(trimmed, "prompt_eval_count") {
+                                        prompt_eval_count = Some(pec);
+                                    }
+                                    if let Some(ped) = extract_json_u64(trimmed, "prompt_eval_duration") {
+                                        prompt_eval_duration_ns = Some(ped);
+                                    }
+                                    if let Some(ed) = extract_json_u64(trimmed, "eval_duration") {
+                                        eval_duration_ns = Some(ed);
                                     }
                                     if extract_json_bool(trimmed, "done") == Some(true) {
                                         break;
@@ -2131,6 +2165,7 @@ pub fn handle_stream_chat(
     }
 
     if let Ok(mut guard) = state.lock() {
+        guard.remove_cancel_flag(&task_id);
         guard.cancelled_tasks.remove(&task_id);
         if !full_reply.is_empty() && !cancelled {
             let _ = guard.record_exchange(
@@ -2157,6 +2192,20 @@ pub fn handle_stream_chat(
         );
     }
 
+    let mut timing_fields = String::new();
+    if let Some(v) = load_duration_ns {
+        timing_fields.push_str(&format!(",\"load_duration_ns\":{v}"));
+    }
+    if let Some(v) = prompt_eval_count {
+        timing_fields.push_str(&format!(",\"prompt_eval_count\":{v}"));
+    }
+    if let Some(v) = prompt_eval_duration_ns {
+        timing_fields.push_str(&format!(",\"prompt_eval_duration_ns\":{v}"));
+    }
+    if let Some(v) = eval_duration_ns {
+        timing_fields.push_str(&format!(",\"eval_duration_ns\":{v}"));
+    }
+
     let _ = write_sse_chunk(
         out,
         &trace_id,
@@ -2164,7 +2213,7 @@ pub fn handle_stream_chat(
         &ts,
         "task_completed",
         &format!(
-            "{{\"model\":\"{}\",\"tokens_out\":{tokens_out},\"cancelled\":{cancelled},\"conversation_id\":\"{}\"}}",
+            "{{\"model\":\"{}\",\"tokens_out\":{tokens_out},\"cancelled\":{cancelled},\"conversation_id\":\"{}\"{timing_fields}}}",
             escape_json(&model_id),
             escape_json(&conversation_id)
         ),

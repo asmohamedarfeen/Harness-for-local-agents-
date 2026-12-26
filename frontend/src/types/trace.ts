@@ -39,7 +39,12 @@ export interface RunTrace {
   currentStep: number;
   maxSteps: number;
   startedAtMs: number;
+  firstTokenAtMs?: number;
   durationSec?: number;
+  loadDurationMs?: number;
+  promptEvalMs?: number;
+  evalDurationMs?: number;
+  decodeTokPerSec?: number;
   tokensOut?: number;
   thinkingText: string;
   isThinkingOpen: boolean;
