@@ -19,6 +19,13 @@ import type {
   UserRole,
   WorkerPayload,
   WorkerResponse,
+  WorkspaceFileResponse,
+  WorkspaceInfo,
+  WorkspacePickResponse,
+  WorkspaceSearchResponse,
+  WorkspaceTreeResponse,
+  WorkspaceUndoResponse,
+  WorkspaceWriteResponse,
 } from "../types/api";
 
 const STORAGE_KEY_API = "localcodex.apiBaseUrl";
@@ -561,5 +568,154 @@ export function getMemoryStats(token: string): Promise<MemoryStats> {
   return request<MemoryStats>("/api/memory/stats", {
     method: "GET",
     token,
+  });
+}
+
+function resolveToken(explicit?: string | null): string | null {
+  if (explicit) return explicit;
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem("localcodex.session");
+      if (raw) {
+        const parsed = JSON.parse(raw) as { token?: string };
+        if (parsed.token) return parsed.token;
+      }
+    } catch {
+      // ignore corrupt session storage
+    }
+  }
+  return null;
+}
+
+export function getWorkspace(token?: string): Promise<WorkspaceInfo> {
+  return request<WorkspaceInfo>("/api/workspace", {
+    method: "GET",
+    token: resolveToken(token),
+  });
+}
+
+export function setWorkspace(path: string, token?: string): Promise<WorkspaceInfo> {
+  return request<WorkspaceInfo>("/api/workspace", {
+    method: "POST",
+    token: resolveToken(token),
+    body: { path },
+  });
+}
+
+export function pickWorkspaceFolder(token?: string): Promise<WorkspacePickResponse> {
+  return request<WorkspacePickResponse>("/api/workspace/pick", {
+    method: "POST",
+    token: resolveToken(token),
+  });
+}
+
+export async function clearWorkspace(token?: string): Promise<void> {
+  const resolved = resolveToken(token);
+  const headers: Record<string, string> = {};
+  if (resolved) {
+    headers.Authorization = `Bearer ${resolved}`;
+  }
+  const response = await fetch(`${baseUrl}/api/workspace`, {
+    method: "DELETE",
+    headers,
+  });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const text = await response.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as {
+            detail?: string;
+            error?: string;
+            message?: string;
+          };
+          detail = parsed.detail || parsed.error || parsed.message || detail;
+        } catch {
+          detail = text.slice(0, 240);
+        }
+      }
+    } catch {
+      // keep HTTP status fallback
+    }
+    handleUnauthorizedIfNeeded(response.status, Boolean(resolved));
+    const err = new Error(detail) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
+  }
+}
+
+export function getWorkspaceTree(
+  dir?: string,
+  depth?: number,
+  token?: string,
+): Promise<WorkspaceTreeResponse> {
+  const params = new URLSearchParams();
+  if (dir !== undefined && dir !== "") {
+    params.set("dir", dir);
+  }
+  if (depth !== undefined) {
+    params.set("depth", String(depth));
+  }
+  const qs = params.toString();
+  return request<WorkspaceTreeResponse>(`/api/workspace/tree${qs ? `?${qs}` : ""}`, {
+    method: "GET",
+    token: resolveToken(token),
+  });
+}
+
+export function readWorkspaceFile(
+  path: string,
+  token?: string,
+): Promise<WorkspaceFileResponse> {
+  return request<WorkspaceFileResponse>(
+    `/api/workspace/file?path=${encodeURIComponent(path)}`,
+    {
+      method: "GET",
+      token: resolveToken(token),
+    },
+  );
+}
+
+export function writeWorkspaceFile(
+  path: string,
+  content: string,
+  token?: string,
+): Promise<WorkspaceWriteResponse> {
+  return request<WorkspaceWriteResponse>("/api/workspace/file", {
+    method: "POST",
+    token: resolveToken(token),
+    body: { path, content },
+  });
+}
+
+export function searchWorkspace(
+  query: string,
+  path?: string,
+  token?: string,
+): Promise<WorkspaceSearchResponse> {
+  const body: { query: string; path?: string } = { query };
+  if (path !== undefined && path !== "") {
+    body.path = path;
+  }
+  return request<WorkspaceSearchResponse>("/api/workspace/search", {
+    method: "POST",
+    token: resolveToken(token),
+    body,
+  });
+}
+
+export function undoWorkspace(
+  path?: string,
+  token?: string,
+): Promise<WorkspaceUndoResponse> {
+  const body: { path?: string } = {};
+  if (path !== undefined && path !== "") {
+    body.path = path;
+  }
+  return request<WorkspaceUndoResponse>("/api/workspace/undo", {
+    method: "POST",
+    token: resolveToken(token),
+    body,
   });
 }

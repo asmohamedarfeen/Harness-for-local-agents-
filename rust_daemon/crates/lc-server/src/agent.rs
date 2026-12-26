@@ -16,12 +16,13 @@ use lc_core::{escape_json, TraceContext};
 use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, TaskHints};
 
-use crate::auth::{extract_json_string, role_to_str};
+use crate::auth::{extract_json_string, extract_json_u64, role_to_str};
 use crate::routes::{
     allowed_loopback_origin, current_unix_ms, current_unix_s, format_iso8601_utc,
     is_live_llm_enabled, require_auth, resolve_repo_root, write_sse_chunk, HttpRequest,
     HttpResponse,
 };
+use crate::workspace;
 use crate::{
     effective_num_ctx, format_memory_system_prefix, ollama_keep_alive, sanitize_id, AppState,
     ChatMessage,
@@ -102,6 +103,177 @@ fn extract_raw_object(json: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_workspace_tool(tool: &str) -> bool {
+    matches!(tool, "fs.list" | "fs.read" | "fs.search" | "fs.write" | "fs.edit")
+}
+
+fn execute_workspace_tool(
+    state: &Arc<Mutex<AppState>>,
+    root: &PathBuf,
+    trace_id: &str,
+    task_id: &str,
+    tool: &str,
+    args_json: &str,
+    now_ms: u64,
+) -> (bool, String, Option<String>) {
+    match tool {
+        "fs.list" => {
+            let dir = extract_json_string(args_json, "dir").unwrap_or_default();
+            let depth = extract_json_u64(args_json, "depth")
+                .map(|n| n as usize)
+                .unwrap_or(workspace::DEFAULT_TREE_DEPTH);
+            let max_entries = extract_json_u64(args_json, "max_entries")
+                .map(|n| n as usize)
+                .unwrap_or(workspace::DEFAULT_TREE_MAX_ENTRIES);
+            match workspace::list_tree(root, &dir, depth, max_entries) {
+                Ok(entries) => {
+                    let items: Vec<String> = entries
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "{{\"name\":\"{}\",\"path\":\"{}\",\"kind\":\"{}\",\"size_bytes\":{}}}",
+                                escape_json(&e.name),
+                                escape_json(&e.path),
+                                e.kind,
+                                e.size_bytes
+                            )
+                        })
+                        .collect();
+                    (true, format!("{{\"entries\":[{}]}}", items.join(",")), None)
+                }
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "fs.read" => {
+            let path = extract_json_string(args_json, "path").unwrap_or_default();
+            match workspace::read_file_text(root, &path) {
+                Ok(res) => (
+                    true,
+                    format!(
+                        "{{\"path\":\"{}\",\"language\":\"{}\",\"size_bytes\":{},\"truncated\":{},\"content\":\"{}\"}}",
+                        escape_json(&res.path),
+                        res.language,
+                        res.size_bytes,
+                        res.truncated,
+                        escape_json(&res.content)
+                    ),
+                    None,
+                ),
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "fs.search" => {
+            let query = extract_json_string(args_json, "query").unwrap_or_default();
+            let dir = extract_json_string(args_json, "path").unwrap_or_default();
+            let max_results = extract_json_u64(args_json, "max_results")
+                .map(|n| n as usize)
+                .unwrap_or(workspace::DEFAULT_SEARCH_MAX_RESULTS);
+            match workspace::search_text(root, &query, &dir, max_results) {
+                Ok(matches) => {
+                    let items: Vec<String> = matches
+                        .iter()
+                        .map(|m| {
+                            format!(
+                                "{{\"path\":\"{}\",\"line\":{},\"text\":\"{}\"}}",
+                                escape_json(&m.path),
+                                m.line,
+                                escape_json(&m.text)
+                            )
+                        })
+                        .collect();
+                    (true, format!("{{\"matches\":[{}]}}", items.join(",")), None)
+                }
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "fs.write" => {
+            let path = extract_json_string(args_json, "path").unwrap_or_default();
+            let content = match extract_json_string(args_json, "content") {
+                Some(c) => c,
+                None => return (false, "{\"error\":\"missing 'content'\"}".into(), None),
+            };
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(_) => return (false, "{\"error\":\"state lock error\"}".into(), None),
+            };
+            match workspace::write_file_with_backup(root, &mut guard.workspace_backups, &path, &content, now_ms) {
+                Ok(res) => {
+                    let ctx = TraceContext::new(trace_id, task_id);
+                    guard.append_audit(
+                        &ctx,
+                        now_ms,
+                        "agent_workspace_write",
+                        format!(
+                            "{{\"tool\":\"fs.write\",\"path\":\"{}\",\"size_bytes\":{}}}",
+                            escape_json(&res.path),
+                            res.size_bytes
+                        ),
+                    );
+                    let p = res.path.clone();
+                    (
+                        true,
+                        format!(
+                            "{{\"path\":\"{}\",\"size_bytes\":{},\"backed_up\":{}}}",
+                            escape_json(&res.path),
+                            res.size_bytes,
+                            res.backed_up
+                        ),
+                        Some(p),
+                    )
+                }
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "fs.edit" => {
+            let path = extract_json_string(args_json, "path").unwrap_or_default();
+            let target = match extract_json_string(args_json, "target") {
+                Some(t) => t,
+                None => return (false, "{\"error\":\"missing 'target'\"}".into(), None),
+            };
+            let replacement = match extract_json_string(args_json, "replacement") {
+                Some(r) => r,
+                None => return (false, "{\"error\":\"missing 'replacement'\"}".into(), None),
+            };
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(_) => return (false, "{\"error\":\"state lock error\"}".into(), None),
+            };
+            match workspace::edit_file_with_backup(root, &mut guard.workspace_backups, &path, &target, &replacement, now_ms) {
+                Ok(res) => {
+                    let ctx = TraceContext::new(trace_id, task_id);
+                    guard.append_audit(
+                        &ctx,
+                        now_ms,
+                        "agent_workspace_edit",
+                        format!(
+                            "{{\"tool\":\"fs.edit\",\"path\":\"{}\",\"size_bytes\":{}}}",
+                            escape_json(&res.path),
+                            res.size_bytes
+                        ),
+                    );
+                    let p = res.path.clone();
+                    (
+                        true,
+                        format!(
+                            "{{\"path\":\"{}\",\"size_bytes\":{},\"backed_up\":{}}}",
+                            escape_json(&res.path),
+                            res.size_bytes,
+                            res.backed_up
+                        ),
+                        Some(p),
+                    )
+                }
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        _ => (
+            false,
+            format!("{{\"error\":\"unsupported workspace tool '{}'\"}}", escape_json(tool)),
+            None,
+        ),
+    }
 }
 
 fn map_tool_to_worker(tool: &str, args_json: &str, task_id: &str) -> Option<(&'static str, &'static str, String)> {
@@ -257,6 +429,7 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         pinned_system,
         pinned_facts_count,
         mem_report,
+        workspace_root,
     ) = {
         let mut guard = match state.lock() {
             Ok(g) => g,
@@ -336,6 +509,7 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         let (compacted_history, updated_summary, pinned_system, mem_report) =
             guard.build_context_for_prompt(&conversation_id, &prompt, 6);
         let pinned_facts_count = guard.memory_facts.len();
+        let workspace_root = guard.workspace_root.clone();
 
         let ctx = TraceContext::new(&trace_id, &task_id);
         guard.append_audit(
@@ -368,6 +542,7 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
             pinned_system,
             pinned_facts_count,
             mem_report,
+            workspace_root,
         )
     };
 
@@ -417,9 +592,22 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         ),
     );
 
+    let mut base_prompt = AGENT_SYSTEM_PROMPT.to_string();
+    if let Some(ref ws_root) = workspace_root {
+        base_prompt.push_str(&format!(
+            "\n\nActive workspace folder: {}\n\
+Workspace tools (strictly jailed to this folder; writes/edits auto-apply with backup):\n\
+- fs.list: List files/dirs. args: {{\"dir\": \"\", \"depth\": 2}}\n\
+- fs.read: Read UTF-8 text file. args: {{\"path\": \"src/main.rs\"}}\n\
+- fs.search: Case-insensitive text search. args: {{\"query\": \"...\", \"path\": \"\"}}\n\
+- fs.write: Create or overwrite file (auto-backed up). args: {{\"path\": \"...\", \"content\": \"...\"}}\n\
+- fs.edit: Replace exact text in existing file (auto-backed up). args: {{\"path\": \"...\", \"target\": \"...\", \"replacement\": \"...\"}}",
+            workspace::display_path(ws_root)
+        ));
+    }
     let system_prompt = match format_memory_system_prefix(pinned_system.as_deref(), &updated_summary) {
-        Some(prefix) => format!("{AGENT_SYSTEM_PROMPT}\n\n{prefix}"),
-        None => AGENT_SYSTEM_PROMPT.to_string(),
+        Some(prefix) => format!("{base_prompt}\n\n{prefix}"),
+        None => base_prompt,
     };
     let mut messages = vec![ChatMessage {
         role: "system".into(),
@@ -497,34 +685,61 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
                     ),
                 );
 
-                let policy_tool = match call.tool.as_str() {
-                    "sandbox.run" | "sandbox.check" => "sandbox.run",
-                    "deliverable.docx" => "deliverable.create",
-                    "ocr.validate" => "ocr.read",
-                    _ => "unknown.tool",
-                };
-                let outcome = lc_policy::evaluate(user_role, mode, &ToolRequest::new(policy_tool, &call.tool));
-                if outcome.decision == Decision::Deny {
-                    let err = format!("{{\"error\":\"policy denied: {}\"}}", escape_json(outcome.reason));
-                    let _ = write_sse_chunk(
-                        out,
+                let start = Instant::now();
+                let (ok, result_json, artifact_path, is_ws_file) = if is_workspace_tool(&call.tool) {
+                    let Some(ref ws_root) = workspace_root else {
+                        let err = "{\"error\":\"no workspace folder selected\"}".to_string();
+                        let _ = write_sse_chunk(
+                            out,
+                            &trace_id,
+                            &task_id,
+                            &ts,
+                            "tool_result",
+                            &format!(
+                                "{{\"tool\":\"{}\",\"ok\":false,\"duration_ms\":0,\"result\":{err}}}",
+                                escape_json(&call.tool)
+                            ),
+                        );
+                        messages.push(ChatMessage { role: "assistant".into(), content: reply });
+                        messages.push(ChatMessage { role: "user".into(), content: format!("Tool error: {err}") });
+                        continue;
+                    };
+                    let (ok, res, written_rel) = execute_workspace_tool(
+                        state,
+                        ws_root,
                         &trace_id,
                         &task_id,
-                        &ts,
-                        "tool_result",
-                        &format!(
-                            "{{\"tool\":\"{}\",\"ok\":false,\"result\":{err}}}",
-                            escape_json(&call.tool)
-                        ),
+                        &call.tool,
+                        &call.args_json,
+                        current_unix_ms(),
                     );
-                    messages.push(ChatMessage { role: "assistant".into(), content: reply });
-                    messages.push(ChatMessage { role: "user".into(), content: format!("Tool error: {err}") });
-                    continue;
-                }
-
-                let start = Instant::now();
-                let (ok, result_json, artifact_path) =
-                    match map_tool_to_worker(&call.tool, &call.args_json, &task_id) {
+                    (ok, res, written_rel, true)
+                } else {
+                    let policy_tool = match call.tool.as_str() {
+                        "sandbox.run" | "sandbox.check" => "sandbox.run",
+                        "deliverable.docx" => "deliverable.create",
+                        "ocr.validate" => "ocr.read",
+                        _ => "unknown.tool",
+                    };
+                    let outcome = lc_policy::evaluate(user_role, mode, &ToolRequest::new(policy_tool, &call.tool));
+                    if outcome.decision == Decision::Deny {
+                        let err = format!("{{\"error\":\"policy denied: {}\"}}", escape_json(outcome.reason));
+                        let _ = write_sse_chunk(
+                            out,
+                            &trace_id,
+                            &task_id,
+                            &ts,
+                            "tool_result",
+                            &format!(
+                                "{{\"tool\":\"{}\",\"ok\":false,\"result\":{err}}}",
+                                escape_json(&call.tool)
+                            ),
+                        );
+                        messages.push(ChatMessage { role: "assistant".into(), content: reply });
+                        messages.push(ChatMessage { role: "user".into(), content: format!("Tool error: {err}") });
+                        continue;
+                    }
+                    let (ok, res, ap) = match map_tool_to_worker(&call.tool, &call.args_json, &task_id) {
                         Some((worker, action, args_json)) => {
                             run_python_worker(&trace_id, &task_id, worker, action, &args_json)
                         }
@@ -534,13 +749,17 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
                             None,
                         ),
                     };
+                    (ok, res, ap, false)
+                };
                 let duration_ms = start.elapsed().as_millis();
 
                 if let Some(ap) = &artifact_path {
-                    let full = resolve_repo_root()
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join(ap);
-                    created_artifacts.push(full);
+                    if !is_ws_file {
+                        let full = resolve_repo_root()
+                            .unwrap_or_else(|| PathBuf::from("."))
+                            .join(ap);
+                        created_artifacts.push(full);
+                    }
                     let _ = write_sse_chunk(
                         out,
                         &trace_id,

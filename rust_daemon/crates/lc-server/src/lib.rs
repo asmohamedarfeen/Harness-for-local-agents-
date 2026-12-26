@@ -6,6 +6,7 @@ pub mod agent;
 pub mod auth;
 pub mod memory;
 pub mod routes;
+pub mod workspace;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -65,6 +66,8 @@ pub struct AppState {
     pub cancelled_tasks: HashSet<String>,
     pub cancel_flags: HashMap<String, Arc<AtomicBool>>,
     pub undo_paths: HashMap<String, Vec<PathBuf>>,
+    pub workspace_root: Option<PathBuf>,
+    pub workspace_backups: Vec<workspace::WorkspaceBackup>,
     pub next_task_seq: u64,
 }
 
@@ -127,6 +130,8 @@ impl AppState {
             cancelled_tasks: HashSet::new(),
             cancel_flags: HashMap::new(),
             undo_paths: HashMap::new(),
+            workspace_root: None,
+            workspace_backups: Vec::new(),
             next_task_seq: 1,
         }
     }

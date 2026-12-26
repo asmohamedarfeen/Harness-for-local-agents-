@@ -43,6 +43,7 @@ import {
   getConversation,
   listArtifacts,
   listMemoryFacts,
+  pickWorkspaceFolder,
   streamAgentRun,
   streamChat,
   undoTask,
@@ -57,6 +58,7 @@ import type {
   Session,
   TaskMode,
   ToolCallTrace,
+  WorkspaceInfo,
 } from "../types/api";
 import {
   deriveStageLabel,
@@ -65,11 +67,14 @@ import {
   type RunTrace,
   type TraceEventEntry,
 } from "../types/trace";
+import { WorkspacePage } from "./WorkspacePage";
 
 export interface WorkbenchPageProps {
   session: Session;
   onRefreshNetwork: () => void;
   onNavigate?: (view: AppView) => void;
+  workspaceInfo?: WorkspaceInfo | null;
+  onWorkspaceChange?: (info: WorkspaceInfo) => void;
   prefillPrompt?: string | null;
   onConsumePrefill?: () => void;
 }
@@ -248,6 +253,8 @@ function readAttachedImage(file: File): Promise<AttachedImage> {
 export function WorkbenchPage({
   session,
   onRefreshNetwork,
+  workspaceInfo,
+  onWorkspaceChange,
   prefillPrompt,
   onConsumePrefill,
 }: WorkbenchPageProps) {
@@ -274,6 +281,8 @@ export function WorkbenchPage({
   const [isDragging, setIsDragging] = useState(false);
 
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
   const [memoryRefreshSignal, setMemoryRefreshSignal] = useState(0);
   const [pinnedFactsCount, setPinnedFactsCount] = useState(0);
   const [conversationSummary, setConversationSummary] = useState("");
@@ -1177,6 +1186,45 @@ export function WorkbenchPage({
     }
   }
 
+  useEffect(() => {
+    if (!workspaceOpen) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setWorkspaceOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [workspaceOpen]);
+
+  const workspaceHasRoot = Boolean(workspaceInfo?.root);
+  const workspaceDisplayName =
+    workspaceInfo?.name ||
+    (workspaceInfo?.root
+      ? workspaceInfo.root.split(/[/\\]/).filter(Boolean).pop() || workspaceInfo.root
+      : null);
+
+  async function handleOpenFolderClick() {
+    if (workspaceHasRoot) {
+      setWorkspaceOpen((v) => !v);
+      return;
+    }
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const res = await pickWorkspaceFolder(session.token);
+      if (!res.cancelled && res.root) {
+        onWorkspaceChange?.(res);
+        setWorkspaceOpen(true);
+      }
+    } catch {
+      // Fallback for headless/non-GUI environments: open drawer so user can enter a path manually.
+      setWorkspaceOpen(true);
+    } finally {
+      setPickingFolder(false);
+    }
+  }
+
   async function handleDownload(item: ArtifactItem) {
     try {
       await downloadArtifact(session.token, item.path, item.name);
@@ -1918,6 +1966,51 @@ export function WorkbenchPage({
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              disabled={pickingFolder}
+              aria-pressed={workspaceHasRoot ? workspaceOpen : undefined}
+              onClick={() => void handleOpenFolderClick()}
+              title={
+                workspaceHasRoot
+                  ? `Active workspace: ${workspaceInfo?.root ?? workspaceDisplayName} (toggle Files & Editor)`
+                  : "Open a local project folder"
+              }
+              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors disabled:opacity-60 ${
+                workspaceHasRoot
+                  ? workspaceOpen
+                    ? "border-[#09090b] bg-[#09090b] font-medium text-white"
+                    : "border-[#e4e4e7] bg-white font-medium text-[#27272a] hover:bg-[#f4f4f5] hover:text-[#09090b]"
+                  : "border-[#e4e4e7] bg-white text-[#52525b] hover:bg-[#f4f4f5] hover:text-[#09090b]"
+              }`}
+            >
+              {workspaceHasRoot && (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#22c55e]"
+                />
+              )}
+              <svg
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0"
+              >
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+              </svg>
+              <span className="max-w-[140px] truncate">
+                {pickingFolder
+                  ? "Opening…"
+                  : workspaceHasRoot
+                    ? `Folder: ${workspaceDisplayName}`
+                    : "Open Folder"}
+              </span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
@@ -2053,6 +2146,32 @@ export function WorkbenchPage({
               liveElapsedSec={elapsedSec}
               isRunning={isSelectedRunning}
               onClose={() => setTraceOpen(false)}
+            />
+          </aside>
+        </div>
+      )}
+      {workspaceOpen && (
+        <div
+          className="fixed inset-0 z-40 flex justify-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Workspace files and code editor"
+        >
+          <div
+            className="absolute inset-0 bg-[#09090b]/28 backdrop-blur-[2px]"
+            onClick={() => setWorkspaceOpen(false)}
+          />
+          <aside className="relative z-10 flex h-full w-full max-w-5xl flex-col overflow-hidden border-l border-[#e4e4e7] bg-white shadow-2xl">
+            <WorkspacePage
+              session={session}
+              compact
+              onClose={() => setWorkspaceOpen(false)}
+              onWorkspaceChange={onWorkspaceChange}
+              onAskWorkbench={(nextPrompt) => {
+                setPrompt(nextPrompt);
+                setWorkspaceOpen(false);
+                window.setTimeout(() => textareaRef.current?.focus(), 20);
+              }}
             />
           </aside>
         </div>

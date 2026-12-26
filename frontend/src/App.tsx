@@ -8,8 +8,14 @@ import { ModelsPage } from "./pages/ModelsPage";
 import { OcrPage } from "./pages/OcrPage";
 import { SandboxPage } from "./pages/SandboxPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
-import { getHealth, getNetworkStatus, setApiBaseUrl, setUnauthorizedHandler } from "./services/api";
-import type { AppView, NetworkStatus, Session } from "./types/api";
+import {
+  getHealth,
+  getNetworkStatus,
+  getWorkspace,
+  setApiBaseUrl,
+  setUnauthorizedHandler,
+} from "./services/api";
+import type { AppView, NetworkStatus, Session, WorkspaceInfo } from "./types/api";
 
 const SESSION_KEY = "localcodex.session";
 
@@ -34,6 +40,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
   const [profileId, setProfileId] = useState("metal-24gb");
+  const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo | null>(null);
   const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
 
   const refreshStatus = useCallback(async () => {
@@ -41,6 +48,12 @@ export function App() {
       const [net, health] = await Promise.all([getNetworkStatus(), getHealth()]);
       setNetworkStatus(net);
       setProfileId(health.profile_id || "metal-24gb");
+      try {
+        const ws = await getWorkspace();
+        setWorkspaceInfo(ws);
+      } catch {
+        // older daemon or unavailable workspace endpoint
+      }
     } catch {
       // daemon temporarily unreachable
     }
@@ -88,6 +101,7 @@ export function App() {
   const handleSignOut = useCallback(() => {
     setSession(null);
     setNetworkStatus(null);
+    setWorkspaceInfo(null);
     setPaletteOpen(false);
     setPrefillPrompt(null);
     window.sessionStorage.removeItem(SESSION_KEY);
@@ -123,6 +137,8 @@ export function App() {
             session={session}
             onRefreshNetwork={() => void refreshStatus()}
             onNavigate={setActiveView}
+            workspaceInfo={workspaceInfo}
+            onWorkspaceChange={setWorkspaceInfo}
             prefillPrompt={prefillPrompt}
             onConsumePrefill={() => setPrefillPrompt(null)}
           />
