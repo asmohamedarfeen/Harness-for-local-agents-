@@ -79,6 +79,10 @@ export interface WorkbenchPageProps {
   onConsumePrefill?: () => void;
   isActive?: boolean;
   onBusyChange?: (busy: boolean) => void;
+  selectConversationRequest?: { id: string; seq: number } | null;
+  newChatSignal?: number;
+  onActiveConversationChange?: (id: string | null) => void;
+  onConversationsChanged?: () => void;
 }
 
 interface AttachedImage {
@@ -266,6 +270,10 @@ export function WorkbenchPage({
   onConsumePrefill,
   isActive = true,
   onBusyChange,
+  selectConversationRequest,
+  newChatSignal,
+  onActiveConversationChange,
+  onConversationsChanged,
 }: WorkbenchPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -278,6 +286,8 @@ export function WorkbenchPage({
   const restoredConvRef = useRef(false);
   const pinnedFactsCountRef = useRef(0);
   const compactTimerRef = useRef<number | null>(null);
+  const lastSelectSeqRef = useRef<number>(0);
+  const lastNewChatSignalRef = useRef<number>(0);
 
   const [conversationId, setConversationId] = useState(
     () => readSavedConversationId() || newConversationId(),
@@ -468,6 +478,39 @@ export function WorkbenchPage({
   }, [busy, onBusyChange]);
 
   useEffect(() => {
+    onActiveConversationChange?.(conversationId || null);
+  }, [conversationId, onActiveConversationChange]);
+
+  useEffect(() => {
+    if (!selectConversationRequest) return;
+    if (selectConversationRequest.seq === lastSelectSeqRef.current) return;
+    lastSelectSeqRef.current = selectConversationRequest.seq;
+    if (busy) return;
+    let cancelled = false;
+    void getConversation(session.token, selectConversationRequest.id)
+      .then((detail) => {
+        if (cancelled || !detail) return;
+        applyConversationDetail(detail, true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(
+          err instanceof Error ? err.message : "Could not load selected conversation.",
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectConversationRequest, busy, session.token, applyConversationDetail]);
+
+  useEffect(() => {
+    if (!newChatSignal || newChatSignal === lastNewChatSignalRef.current) return;
+    lastNewChatSignalRef.current = newChatSignal;
+    handleNewChat();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [newChatSignal]);
+
+  useEffect(() => {
     if (!busy) return;
     const t0 = Date.now();
     setElapsedSec(0);
@@ -602,6 +645,7 @@ export function WorkbenchPage({
     setLivePhase("");
     setConfirmUndoTaskId(null);
     stickRef.current = true;
+    onConversationsChanged?.();
     window.setTimeout(() => textareaRef.current?.focus(), 20);
   }
 
@@ -613,11 +657,14 @@ export function WorkbenchPage({
   function handleDeletedConversation(id: string) {
     if (id === conversationId) {
       handleNewChat();
+    } else {
+      onConversationsChanged?.();
     }
   }
 
   function handleCompacted(result: CompactionResult) {
     setMemoryRefreshSignal((n) => n + 1);
+    onConversationsChanged?.();
     if (result.id && result.id !== conversationId) {
       return;
     }
@@ -1104,6 +1151,7 @@ export function WorkbenchPage({
         });
         void refreshArtifacts();
         setMemoryRefreshSignal((n) => n + 1);
+        onConversationsChanged?.();
         onRefreshNetwork();
         if (!cancelled) {
           void getConversation(session.token, conversationId)

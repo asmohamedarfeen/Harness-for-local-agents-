@@ -441,15 +441,28 @@
 }
 
 .animate-enter {
-  animation: fadeEnter 160ms var(--ease-out) both;
+  animation: fadeEnter 160ms var(--ease-out) backwards;
 }
 
 .animate-fade {
   animation: fadeIn 130ms var(--ease-out) both;
 }
 
+@keyframes drawerInRight {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
 .animate-drawer-in {
   animation: drawerIn 180ms var(--ease-out) both;
+}
+
+.animate-drawer-in-right {
+  animation: drawerInRight 180ms var(--ease-out) both;
 }
 
 .animate-shimmer {

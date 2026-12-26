@@ -6,6 +6,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   addMemoryFact,
   compactConversation,
@@ -494,16 +495,16 @@ export function MemoryDrawer({
   const factCount = stats?.fact_count ?? facts.length;
   const diskLabel = formatBytes(stats?.disk_bytes ?? 0);
 
-  return (
+  return createPortal(
     <div
-      className="animate-fade fixed inset-0 z-50 flex bg-[#09090b]/20 backdrop-blur-[1px]"
+      className="animate-fade fixed inset-0 z-50 flex justify-end bg-[#09090b]/20 backdrop-blur-[1px]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Memory drawer"
     >
       <aside
-        className="animate-drawer-in flex h-full w-[min(380px,92vw)] flex-col border-r border-[#e4e4e7] bg-white shadow-[0_20px_44px_-14px_rgba(9,9,11,0.22),0_4px_12px_-4px_rgba(9,9,11,0.08)]"
+        className="animate-drawer-in-right flex h-full w-[min(380px,92vw)] flex-col border-l border-[#e4e4e7] bg-white shadow-[-16px_0_40px_-14px_rgba(9,9,11,0.18),0_4px_12px_-4px_rgba(9,9,11,0.08)]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -1017,6 +1018,7 @@ export function MemoryDrawer({
           </button>
         </footer>
       </aside>
-    </div>
+    </div>,
+    document.body,
   );
 }
