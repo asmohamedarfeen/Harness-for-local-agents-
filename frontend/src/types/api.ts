@@ -156,11 +156,25 @@ export interface StreamEvent {
   payload?: Record<string, unknown>;
 }
 
+export type SandboxIsolationMode =
+  | "docker_isolated"
+  | "subprocess_restricted"
+  | "blocked";
+
+export interface SandboxRuntimeStatus {
+  isolation_mode?: SandboxIsolationMode;
+  docker_available?: boolean;
+  network_disabled?: boolean;
+  ast_guard_enabled?: boolean;
+  detail?: string;
+}
+
 export interface WorkerResponse {
   ok?: boolean;
   status?: string;
   worker?: string;
   action?: string;
+  isolation_mode?: SandboxIsolationMode;
   result?: unknown;
   artifact?: {
     name?: string;

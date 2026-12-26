@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -22,7 +23,11 @@ import {
   TerminalIcon,
 } from "../components/Icons";
 import { downloadArtifact, runWorker } from "../services/api";
-import type { Session, WorkerResponse } from "../types/api";
+import type {
+  SandboxIsolationMode,
+  Session,
+  WorkerResponse,
+} from "../types/api";
 
 export interface SandboxPageProps {
   session: Session;
@@ -512,6 +517,71 @@ function formatCalcNumber(n: number): string {
   return String(Number(n.toFixed(4)));
 }
 
+function extractIsolationMode(res: unknown): SandboxIsolationMode | null {
+  if (!res || typeof res !== "object") return null;
+  const obj = res as Record<string, unknown>;
+  const candidates: unknown[] = [obj.isolation_mode];
+  if (obj.result && typeof obj.result === "object") {
+    candidates.push((obj.result as Record<string, unknown>).isolation_mode);
+  }
+  if (obj.data && typeof obj.data === "object") {
+    candidates.push((obj.data as Record<string, unknown>).isolation_mode);
+  }
+  for (const val of candidates) {
+    if (
+      val === "docker_isolated" ||
+      val === "subprocess_restricted" ||
+      val === "blocked"
+    ) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function getIsolationPill(mode: SandboxIsolationMode | null): {
+  label: string;
+  dotCls: string;
+  pillCls: string;
+  badgeTone: "green" | "yellow" | "red" | "neutral";
+  shortLabel: string;
+} {
+  if (mode === "docker_isolated") {
+    return {
+      label: "Docker · --network none",
+      dotCls: "bg-[#22c55e]",
+      pillCls: "border-[#22c55e]/35 bg-[#22c55e]/12 text-[#86efac]",
+      badgeTone: "green",
+      shortLabel: "docker · no-network",
+    };
+  }
+  if (mode === "subprocess_restricted") {
+    return {
+      label: "Subprocess Restricted · AST",
+      dotCls: "bg-[#f59e0b]",
+      pillCls: "border-[#f59e0b]/35 bg-[#f59e0b]/12 text-[#fcd34d]",
+      badgeTone: "yellow",
+      shortLabel: "subprocess · AST",
+    };
+  }
+  if (mode === "blocked") {
+    return {
+      label: "Blocked by Policy",
+      dotCls: "bg-[#ef4444]",
+      pillCls: "border-[#ef4444]/35 bg-[#ef4444]/12 text-[#fca5a5]",
+      badgeTone: "red",
+      shortLabel: "blocked",
+    };
+  }
+  return {
+    label: "Checking isolation...",
+    dotCls: "bg-[#71717a]",
+    pillCls: "border-[#3f3f46]/60 bg-[#27272a]/70 text-[#a1a1aa]",
+    badgeTone: "neutral",
+    shortLabel: "checking isolation",
+  };
+}
+
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="block space-y-1.5 text-[11.5px] font-medium text-[#52525b]">
@@ -540,7 +610,28 @@ export function SandboxPage({ session }: SandboxPageProps) {
   const [lastCmd, setLastCmd] = useState<string>("");
   const [sandboxActionKind, setSandboxActionKind] = useState<"run_calc" | "check_safety" | "docker_cmd" | null>(null);
   const [sandboxResult, setSandboxResult] = useState<WorkerResponse | null>(null);
+  const [isolationMode, setIsolationMode] = useState<SandboxIsolationMode | null>(null);
   const [workbookCheck, setWorkbookCheck] = useState<Record<string, unknown> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    runWorker(session.token, {
+      worker: "sandbox",
+      action: "runtime_status",
+      args: {},
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const mode = extractIsolationMode(res);
+        if (mode) setIsolationMode(mode);
+      })
+      .catch(() => {
+        /* best-effort runtime check; silently ignore if unavailable */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.token]);
 
   const [docTitle, setDocTitle] = useState("Inspection Approval Note");
   const [docSummary, setDocSummary] = useState(
@@ -730,9 +821,10 @@ export function SandboxPage({ session }: SandboxPageProps) {
         action === "docker_cmd"
           ? { script_path: filename, memory_mb: 2048, cpus: 2.0, pids_limit: 128 }
           : { code, timeout_s: 10 };
-      setSandboxResult(
-        await runWorker(session.token, { worker: "sandbox", action, args }),
-      );
+      const res = await runWorker(session.token, { worker: "sandbox", action, args });
+      setSandboxResult(res);
+      const nextMode = extractIsolationMode(res);
+      if (nextMode) setIsolationMode(nextMode);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sandbox execution failed.");
     } finally {
@@ -841,8 +933,14 @@ export function SandboxPage({ session }: SandboxPageProps) {
         duration_ms?: number;
         violations?: string[];
         command?: string[];
+        isolation_mode?: SandboxIsolationMode;
       })
     : null;
+
+  const resultIsolationMode = sandboxResult ? extractIsolationMode(sandboxResult) : null;
+  const liveIsolationMode = resultIsolationMode ?? isolationMode;
+  const isolationPill = getIsolationPill(liveIsolationMode);
+  const resultIsolationPill = resultIsolationMode ? getIsolationPill(resultIsolationMode) : null;
 
   const sandboxOutputText = sandboxPayload
     ? Array.isArray(sandboxPayload.command)
@@ -917,8 +1015,8 @@ export function SandboxPage({ session }: SandboxPageProps) {
             })}
           </div>
         </div>
-        <Badge tone="green" dot>
-          no-network
+        <Badge tone={isolationPill.badgeTone} dot>
+          {isolationPill.shortLabel}
         </Badge>
       </header>
 
@@ -1137,6 +1235,17 @@ export function SandboxPage({ session }: SandboxPageProps) {
                       {sandboxPill.label}
                     </span>
                   )}
+                  {resultIsolationPill && (
+                    <span
+                      className={`font-mono-data hidden items-center gap-1.5 rounded border px-1.5 py-[1px] text-[10px] font-medium xl:inline-flex ${resultIsolationPill.pillCls}`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-1.5 w-1.5 rounded-full ${resultIsolationPill.dotCls}`}
+                      />
+                      <span>{resultIsolationPill.label}</span>
+                    </span>
+                  )}
                   {typeof sandboxPayload?.exit_code === "number" && (
                     <span
                       className={`font-mono-data text-[10.5px] tabular-nums ${
@@ -1197,7 +1306,11 @@ export function SandboxPage({ session }: SandboxPageProps) {
                     </div>
                     <div className="animate-shimmer h-3 w-3/5 rounded bg-[#1c202a]" />
                     <div className="text-[11px] text-[#64748b]">
-                      Executing inside isolated --network none runtime…
+                      {liveIsolationMode === "docker_isolated"
+                        ? "Executing inside isolated Docker (--network none) runtime…"
+                        : liveIsolationMode === "subprocess_restricted"
+                          ? "Executing inside AST-restricted subprocess runtime…"
+                          : "Checking runtime isolation and executing…"}
                     </div>
                   </div>
                 ) : !sandboxPayload ? (
@@ -1298,11 +1411,20 @@ export function SandboxPage({ session }: SandboxPageProps) {
           <div className="font-mono-data flex h-7 items-center justify-between gap-3 border-t border-[#252a34] bg-[#161920] px-3.5 text-[11px] text-[#8b949e]">
             <div className="flex min-w-0 items-center gap-2 truncate">
               <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#22c55e]"
-              />
-              <span className="truncate">
-                Python 3.12 · isolated · --network none · 2048 MB · 2 vCPU
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-1.5 py-[1px] text-[10.5px] font-medium ${isolationPill.pillCls}`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${isolationPill.dotCls}`}
+                />
+                <span>{isolationPill.label}</span>
+              </span>
+              <span className="hidden truncate text-[#64748b] sm:inline">
+                {liveIsolationMode === "docker_isolated"
+                  ? "Python 3.12 · 2048 MB · 2 vCPU"
+                  : liveIsolationMode === "subprocess_restricted"
+                    ? "Python 3.12 · local restricted"
+                    : "Python 3.12"}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-3 tabular-nums">

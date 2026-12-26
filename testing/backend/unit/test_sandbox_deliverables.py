@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 from backend.deliverables.service import (
@@ -18,6 +19,8 @@ from backend.deliverables.service import (
     sha256_file,
 )
 from backend.sandbox.service import (
+    SandboxService,
+    _InMemorySandboxRepository,
     build_docker_sandbox_cmd,
     check_script_safety,
     dispatch_sandbox_action,
@@ -108,9 +111,71 @@ class TestSandboxService(unittest.TestCase):
         calc_res = dispatch_sandbox_action("run_calc", {"code": "print(6 * 7)"})
         self.assertTrue(calc_res["ok"])
         self.assertEqual(calc_res["stdout"].strip(), "42")
+        self.assertIn("isolation_mode", calc_res)
+
+        status_res = dispatch_sandbox_action("runtime_status", {})
+        self.assertIn("available", status_res)
+        self.assertIn("allow_subprocess_fallback", status_res)
 
         with self.assertRaises(ValueError):
             dispatch_sandbox_action("unknown_action", {})
+
+    def test_build_docker_sandbox_cmd_supports_runtime_and_non_root_user(self) -> None:
+        cmd = build_docker_sandbox_cmd(
+            script_path="/tmp/calc.py",
+            runtime="runsc",
+        )
+        rt_idx = cmd.index("--runtime")
+        self.assertEqual(cmd[rt_idx + 1], "runsc")
+        user_idx = cmd.index("--user")
+        self.assertEqual(cmd[user_idx + 1], "65534:65534")
+
+    def test_check_script_safety_blocks_dynamic_bypasses(self) -> None:
+        for bad_code, expected in (
+            ("eval('1+1')\n", "eval"),
+            ("exec('x=1')\n", "exec"),
+            ("getattr(object, '__class__')\n", "getattr"),
+            ("globals()\n", "globals"),
+        ):
+            safe, violations = check_script_safety(bad_code)
+            self.assertFalse(safe, f"Expected unsafe for: {bad_code!r}")
+            self.assertTrue(any(expected in v for v in violations), violations)
+
+    def test_run_python_calc_fail_closed_when_fallback_disabled(self) -> None:
+        with (
+            patch(
+                "backend.sandbox.service.detect_docker_runtime",
+                return_value={"available": False, "runtime": None, "image": "localcodex-sandbox:local"},
+            ),
+            patch.dict("os.environ", {"LC_ALLOW_SUBPROCESS_SANDBOX": "0"}),
+        ):
+            res = run_python_calc("print(1 + 1)", timeout_s=5.0)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["rejected"])
+        self.assertEqual(res["isolation_mode"], "blocked")
+        self.assertIn("LC_ALLOW_SUBPROCESS_SANDBOX=0", res["stderr"])
+
+    def test_shadow_git_checkpoint_create_mutate_delete_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            target = ws / "spec.txt"
+            target.write_text("original content\n", encoding="utf-8")
+
+            service = SandboxService(repository=_InMemorySandboxRepository())
+            ckpt = service.create_checkpoint(task_id="task-1", workspace_path=str(ws), label="before edits")
+            self.assertTrue((ws / ".shadow_git").is_dir())
+            self.assertFalse((ws / ".git").exists())
+            self.assertTrue(len(ckpt.shadow_git_commit) >= 7)
+
+            target.write_text("mutated content\n", encoding="utf-8")
+            extra = ws / "unwanted.txt"
+            extra.write_text("delete me\n", encoding="utf-8")
+
+            restored = service.rollback_checkpoint(task_id="task-1", checkpoint_id=ckpt.checkpoint_id)
+            self.assertEqual(restored.checkpoint_id, ckpt.checkpoint_id)
+            self.assertEqual(target.read_text(encoding="utf-8"), "original content\n")
+            self.assertFalse(extra.exists())
+            self.assertTrue((ws / ".shadow_git").is_dir())
 
 
 class TestDeliverablesService(unittest.TestCase):

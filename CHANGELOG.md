@@ -4,6 +4,19 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 2 (`P3.2`): Real Docker `--network none` Sandbox & `.shadow_git/` Rollback (`v2.6.0`):**
+  - Added cached `detect_docker_runtime()` (checks `docker info`, honors `LC_DOCKER_RUNTIME=runsc` for gVisor and `LC_DOCKER_SANDBOX_IMAGE`) in `backend/sandbox/service.py`.
+  - Updated `build_docker_sandbox_cmd()` with optional `--runtime` and non-root `--user 65534:65534` alongside `--network none --cap-drop ALL --read-only --security-opt no-new-privileges`.
+  - Hardened `check_script_safety()` against dynamic bypasses (`eval`, `exec`, `compile`, `getattr`, `setattr`, `delattr`, `globals`, `locals`, `vars`, `__import__`, `open`).
+  - Updated `run_python_calc()` to execute in Docker when available and image exists (or `LC_USE_DOCKER_SANDBOX=1`), report explicit `isolation_mode` (`"docker_isolated"` | `"subprocess_restricted"` | `"blocked"`), and fail closed when `LC_ALLOW_SUBPROCESS_SANDBOX=0`.
+  - Implemented isolated `SandboxService.create_checkpoint()` and `rollback_checkpoint()` using `GIT_DIR=<workspace>/.shadow_git` and `GIT_WORK_TREE=<workspace>` without touching user `.git/`.
+  - Extended `dispatch_sandbox_action()` with `runtime_status`, `create_checkpoint`, and `rollback_checkpoint`.
+  - Wired live honest `isolation_mode` status pill into `frontend/src/pages/SandboxPage.tsx` (`Docker · --network none` vs amber `Subprocess Restricted · AST` vs `Blocked by Policy`) and added `SandboxIsolationMode` / `SandboxRuntimeStatus` types in `frontend/src/types/api.ts`.
+  - **15/15** tests passing in `testing/backend/unit/test_sandbox_deliverables.py`.
+
 ## [2.5.0] - 2026-12-26
 
 ### Added
