@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 DocType = Literal["sop", "manual", "inspection", "pid", "correspondence"]
-ClassificationLevel = Literal["confidential", "internal", "public"]
+ClassificationLevel = Literal["public", "internal", "confidential", "restricted"]
+RoleName = Literal["admin", "engineer", "reviewer"]
 
 
 @dataclass(slots=True)
@@ -17,6 +18,8 @@ class KbIngestRequest:
     source_path: str
     doc_type: DocType = "sop"
     classification: ClassificationLevel = "confidential"
+    department: str = "general"
+    allowed_roles: list[str] = field(default_factory=lambda: ["admin", "engineer", "reviewer"])
 
 
 @dataclass(slots=True)
@@ -32,6 +35,25 @@ class KbChunk:
 
 
 @dataclass(slots=True)
+class KbCitation:
+    """Rich citation payload returned for hybrid RAG search results."""
+
+    chunk_id: str
+    document_id: str
+    filename: str
+    page_no: int
+    content: str
+    tags: list[str]
+    score: float
+    bm25_score: float
+    vector_score: float
+    department: str
+    classification: str
+    sha256: str
+    tile_ref: str | None = None
+
+
+@dataclass(slots=True)
 class KbSearchQuery:
     """Hybrid search request executed by ``kb.search``."""
 
@@ -39,6 +61,10 @@ class KbSearchQuery:
     top_k: int = 8
     doc_types: list[DocType] = field(default_factory=list)
     rrf_k: int = 60
+    department: str | None = None
+    role: str = "admin"
+    document_ids: list[str] = field(default_factory=list)
+    min_score: float = 0.0
 
 
 @dataclass(slots=True)

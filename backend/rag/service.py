@@ -236,15 +236,69 @@ def reciprocal_rank_fusion(
     return sorted(fused.items(), key=lambda pair: (-pair[1], pair[0]))
 
 
+def _apply_tag_boost(
+    scores: dict[str, float],
+    query: str,
+    by_id: dict[str, dict[str, Any]],
+    tag_boost: float = 2.0,
+) -> dict[str, float]:
+    """Boost lexical scores by ``tag_boost`` for each exact equipment tag match."""
+    query_tags = set(EQUIPMENT_TAG_PATTERN.findall(query))
+    if not query_tags:
+        return scores
+    boosted = dict(scores)
+    for cid, chunk in by_id.items():
+        content = str(chunk.get("content", ""))
+        chunk_tags = set(chunk.get("tags") or extract_equipment_tags(content))
+        bonus = sum(tag_boost for tag in query_tags if tag in chunk_tags or tag in content)
+        if bonus > 0.0:
+            boosted[cid] = boosted.get(cid, 0.0) + bonus
+    return boosted
+
+
+def _build_hit(
+    cid: str,
+    score: float,
+    chunk: dict[str, Any],
+    lex_scores: dict[str, float],
+    vec_scores: dict[str, float],
+) -> dict[str, Any]:
+    return {
+        "chunk_id": cid,
+        "document_id": chunk.get("document_id"),
+        "filename": chunk.get("filename", chunk.get("document_id")),
+        "page_no": chunk.get("page_no", 1),
+        "content": chunk.get("content", ""),
+        "tags": chunk.get("tags", []),
+        "score": score,
+        "bm25_score": lex_scores.get(cid, 0.0),
+        "vector_score": vec_scores.get(cid, 0.0),
+        "department": chunk.get("department", "general"),
+        "classification": chunk.get("classification", "internal"),
+        "sha256": chunk.get("sha256", ""),
+    }
+
+
 def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch RAG actions backed by optional durable SQLite + local Ollama embeddings."""
+    """Dispatch RAG actions backed by durable SQLite FTS5 + float32 vectors + RBAC."""
     from backend.rag.store import (
+        count_documents,
         delete_document,
         fetch_local_embedding,
+        fetch_local_embeddings_batch,
+        fts_search,
+        get_chunk,
+        get_document,
+        kb_stats,
         list_documents,
-        load_all_chunks,
+        load_candidate_chunks,
+        normalize_role,
         upsert_document,
     )
+
+    db_path = args.get("db_path")
+    raw_role = str(args.get("user_role") or args.get("role") or "admin")
+    norm_role = normalize_role(raw_role)
 
     if action == "chunk":
         chunks = chunk_document(
@@ -269,15 +323,28 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
             max_chars=int(args.get("max_chars", 900)),
         )
         embed_flag = bool(args.get("embed", True))
+        skip_if_unchanged = bool(args.get("skip_if_unchanged", False))
+        embeddings = (
+            fetch_local_embeddings_batch([str(c.get("content", "")) for c in chunks])
+            if embed_flag and chunks
+            else None
+        )
         meta = upsert_document(
             doc_id,
             filename,
             raw_text,
             chunks,
             embed=embed_flag,
-            db_path=args.get("db_path"),
+            embeddings=embeddings,
+            doc_type=str(args.get("doc_type", "sop")),
+            department=str(args.get("department", "general")),
+            classification=str(args.get("classification", "internal")),
+            allowed_roles=args.get("allowed_roles"),
+            source_path=str(args.get("source_path", "")),
+            skip_if_unchanged=skip_if_unchanged,
+            db_path=db_path,
         )
-        return {**meta, "chunks": chunks}
+        return {**meta, "chunks": [] if meta.get("skipped") else chunks}
 
     if action == "index_file":
         import base64
@@ -291,53 +358,131 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
             raw_b64 = raw_b64.split(",", 1)[1]
         data = base64.b64decode(raw_b64)
         raw_text, extract_meta = extract_text_from_bytes(filename, data)
+        indexed_text = raw_text[:200_000]
         chunks = chunk_document(
-            text=raw_text[:200_000],
+            text=indexed_text,
             document_id=doc_id,
             page_no=int(args.get("page_no", 1)),
             max_chars=int(args.get("max_chars", 900)),
         )
         embed_flag = bool(args.get("embed", True))
+        skip_if_unchanged = bool(args.get("skip_if_unchanged", False))
+        embeddings = (
+            fetch_local_embeddings_batch([str(c.get("content", "")) for c in chunks])
+            if embed_flag and chunks
+            else None
+        )
         meta = upsert_document(
             doc_id,
             filename,
-            raw_text[:200_000],
+            indexed_text,
             chunks,
             embed=embed_flag,
-            db_path=args.get("db_path"),
+            embeddings=embeddings,
+            doc_type=str(args.get("doc_type", "sop")),
+            department=str(args.get("department", "general")),
+            classification=str(args.get("classification", "internal")),
+            allowed_roles=args.get("allowed_roles"),
+            source_path=str(args.get("source_path", "")),
+            skip_if_unchanged=skip_if_unchanged,
+            db_path=db_path,
         )
-        return {**meta, **extract_meta, "extracted_chars": len(raw_text), "chunks": chunks}
+        return {
+            **meta,
+            **extract_meta,
+            "extracted_chars": len(raw_text),
+            "chunks": [] if meta.get("skipped") else chunks,
+        }
 
     if action == "list_docs":
-        docs = list_documents(db_path=args.get("db_path"))
-        return {"documents": docs, "count": len(docs)}
+        department = args.get("department")
+        classification = args.get("classification")
+        search = args.get("search")
+        limit = int(args["limit"]) if args.get("limit") is not None else None
+        offset = int(args.get("offset", 0))
+        docs = list_documents(
+            role=raw_role,
+            department=department,
+            classification=classification,
+            search=search,
+            limit=limit,
+            offset=offset,
+            db_path=db_path,
+        )
+        total = count_documents(role=raw_role, department=department, db_path=db_path)
+        return {"documents": docs, "count": len(docs), "total": total}
+
+    if action == "get_doc":
+        doc = get_document(str(args["document_id"]), role=raw_role, db_path=db_path)
+        return {"document": doc, "found": doc is not None}
+
+    if action == "get_chunk":
+        chunk = get_chunk(
+            str(args["document_id"]),
+            str(args["chunk_id"]),
+            role=raw_role,
+            db_path=db_path,
+        )
+        return {"chunk": chunk, "found": chunk is not None}
+
+    if action == "stats":
+        return kb_stats(role=raw_role, db_path=db_path)
 
     if action == "delete_doc":
-        deleted = delete_document(str(args["document_id"]), db_path=args.get("db_path"))
+        explicit_role = str(args.get("user_role") or args.get("role") or "").strip().lower()
+        if explicit_role == "reviewer":
+            raise PermissionError("reviewer role cannot delete documents")
+        deleted = delete_document(str(args["document_id"]), db_path=db_path)
         return {"document_id": str(args["document_id"]), "deleted": deleted}
 
     if action == "hybrid_search":
         query = str(args.get("query", ""))
-        supplied_chunks = args.get("chunks")
-        chunks = (
-            list(supplied_chunks)
-            if isinstance(supplied_chunks, list) and supplied_chunks
-            else load_all_chunks(db_path=args.get("db_path"))
-        )
+        department = args.get("department")
+        document_ids = args.get("document_ids")
         top_k = int(args.get("top_k", 8))
         rrf_k = int(args.get("rrf_k", 60))
-        query_embedding = args.get("query_embedding")
-        if query_embedding is None and any(c.get("embedding") for c in chunks):
-            query_embedding = fetch_local_embedding(query)
+        min_score = float(args.get("min_score", 0.0))
+        supplied_chunks = args.get("chunks")
+        used_fts = False
 
-        by_id = {str(c["chunk_id"]): c for c in chunks}
-        lex_scores = bm25_scores(query, chunks)
+        if isinstance(supplied_chunks, list) and supplied_chunks:
+            chunks = list(supplied_chunks)
+            by_id = {str(c["chunk_id"]): c for c in chunks}
+            lex_scores = bm25_scores(query, chunks)
+        else:
+            chunks = load_candidate_chunks(
+                role=raw_role,
+                department=department,
+                document_ids=document_ids,
+                include_embeddings=True,
+                db_path=db_path,
+            )
+            by_id = {str(c["chunk_id"]): c for c in chunks}
+            fts_hits = fts_search(
+                query,
+                role=raw_role,
+                department=department,
+                document_ids=document_ids,
+                limit=max(top_k * 5, 50),
+                db_path=db_path,
+            )
+            if fts_hits:
+                used_fts = True
+                base_scores = {cid: score for cid, score in fts_hits if cid in by_id}
+                lex_scores = _apply_tag_boost(base_scores, query, by_id, tag_boost=2.0)
+            else:
+                lex_scores = bm25_scores(query, chunks)
+
         lexical_ids = [
             cid
             for cid, _ in sorted(
                 lex_scores.items(), key=lambda pair: (-pair[1], pair[0])
             )
         ]
+
+        query_embedding = args.get("query_embedding")
+        if query_embedding is None and any(c.get("embedding") for c in chunks):
+            query_embedding = fetch_local_embedding(query)
 
         vec_scores: dict[str, float] = {}
         vector_ids: list[str] = []
@@ -357,25 +502,30 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
                 )
             ]
 
-        fused = reciprocal_rank_fusion(lexical_ids, vector_ids, k=rrf_k)[:top_k]
-        hits = []
-        for cid, score in fused:
-            chunk = by_id[cid]
-            hits.append(
-                {
-                    "chunk_id": cid,
-                    "document_id": chunk.get("document_id"),
-                    "page_no": chunk.get("page_no", 1),
-                    "content": chunk.get("content", ""),
-                    "tags": chunk.get("tags", []),
-                    "score": score,
-                    "bm25_score": lex_scores.get(cid, 0.0),
-                    "vector_score": vec_scores.get(cid, 0.0),
-                }
-            )
+        used_vec = bool(vector_ids)
+        if used_fts and used_vec:
+            search_mode = "fts5_hybrid"
+        elif used_fts:
+            search_mode = "fts5_lexical"
+        elif used_vec:
+            search_mode = "bm25_hybrid"
+        else:
+            search_mode = "bm25_lexical"
+
+        fused = [
+            (cid, score)
+            for cid, score in reciprocal_rank_fusion(lexical_ids, vector_ids, k=rrf_k)
+            if score >= min_score and cid in by_id
+        ][:top_k]
+        hits = [
+            _build_hit(cid, score, by_id[cid], lex_scores, vec_scores)
+            for cid, score in fused
+        ]
         return {
             "hits": hits,
             "count": len(hits),
+            "search_mode": search_mode,
+            "role": norm_role,
         }
 
     raise ValueError(f"Unsupported RAG action: {action!r}")
