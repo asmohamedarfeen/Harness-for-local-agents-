@@ -4,6 +4,17 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-26
+
+### Added
+- **Phase 3 — Stage 4 (`P3.4`): LibreOffice QA & Corporate Templates (`v2.8.0`):**
+  - Added corporate metadata templates in `config/templates/`: `approval_note.json`, `engineering_sheet.json`, and `board_deck.json` (`CONFIDENTIAL — ON-PREMISE ONLY`).
+  - Added `load_deliverable_template()`, `verify_deliverable_qa()` (isolated temp LibreOffice profile, scrubbed offline env, `.xlsx` formula recalc, `.docx`/`.pptx` PDF `%PDF-` check, honest `qa_mode: "structural_only"` fallback when `soffice` is absent), and `"verify_qa"` dispatch action in `backend/deliverables/service.py`.
+  - Implemented `DeliverableService.verify_with_libreoffice()` returning `QaVerificationReport`.
+  - Appended classification footer from template in `build_docx_approval_note()`.
+  - Updated `frontend/src/pages/SandboxPage.tsx` with honest `LibreOffice Verified` / `XML Structure Only` badge, `Verify QA` button, and Carbon Obsidian `QA VERIFICATION` JSON panel.
+  - **19/19** tests passing in `testing/backend/unit/test_sandbox_deliverables.py`.
+
 ## [2.7.0] - 2026-12-26
 
 ### Added

@@ -1,0 +1,15 @@
+{
+  "name": "board_deck",
+  "format": "pptx",
+  "classification": "CONFIDENTIAL — ON-PREMISE ONLY",
+  "header": "LocalCodex · Engineering Approval Note",
+  "footer": "CONFIDENTIAL — ON-PREMISE ONLY · Generated offline by LocalCodex Sovereign Workbench",
+  "slide_structure": [
+    "Title & Classification",
+    "Executive Summary",
+    "Key Findings & Risk Matrix",
+    "Technical Analysis & Evidence",
+    "Recommendations & Action Plan",
+    "Approval & Next Steps"
+  ]
+}

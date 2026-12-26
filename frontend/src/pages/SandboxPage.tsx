@@ -517,6 +517,39 @@ function formatCalcNumber(n: number): string {
   return String(Number(n.toFixed(4)));
 }
 
+type DeliverableQaMode = "libreoffice_verified" | "structural_only";
+
+function extractQaMode(res: unknown): DeliverableQaMode | null {
+  if (!res || typeof res !== "object") return null;
+  const obj = res as Record<string, unknown>;
+  const candidates: unknown[] = [obj.qa_mode];
+  if (obj.result && typeof obj.result === "object") {
+    candidates.push((obj.result as Record<string, unknown>).qa_mode);
+  }
+  if (obj.data && typeof obj.data === "object") {
+    candidates.push((obj.data as Record<string, unknown>).qa_mode);
+  }
+  if (obj.qa && typeof obj.qa === "object") {
+    candidates.push((obj.qa as Record<string, unknown>).qa_mode);
+  }
+  for (const val of candidates) {
+    if (val === "libreoffice_verified" || val === "structural_only") {
+      return val;
+    }
+  }
+  return null;
+}
+
+function getQaModeBadge(mode: DeliverableQaMode): {
+  tone: "green" | "yellow";
+  label: string;
+} {
+  if (mode === "libreoffice_verified") {
+    return { tone: "green", label: "LibreOffice Verified" };
+  }
+  return { tone: "yellow", label: "XML Structure Only" };
+}
+
 function extractIsolationMode(res: unknown): SandboxIsolationMode | null {
   if (!res || typeof res !== "object") return null;
   const obj = res as Record<string, unknown>;
@@ -612,6 +645,8 @@ export function SandboxPage({ session }: SandboxPageProps) {
   const [sandboxResult, setSandboxResult] = useState<WorkerResponse | null>(null);
   const [isolationMode, setIsolationMode] = useState<SandboxIsolationMode | null>(null);
   const [workbookCheck, setWorkbookCheck] = useState<Record<string, unknown> | null>(null);
+  const [qaCheck, setQaCheck] = useState<Record<string, unknown> | null>(null);
+  const [qaBusy, setQaBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -792,6 +827,7 @@ export function SandboxPage({ session }: SandboxPageProps) {
     if (isReviewer || busy) return;
     setError("");
     setWorkbookCheck(null);
+    setQaCheck(null);
     setBusy(true);
     try {
       setDeliverableResult(
@@ -847,6 +883,26 @@ export function SandboxPage({ session }: SandboxPageProps) {
       setError(err instanceof Error ? err.message : "Workbook verification failed.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleVerifyQa(path: string) {
+    if (isReviewer || busy || qaBusy) return;
+    setError("");
+    setQaBusy(true);
+    try {
+      const res = await runWorker(session.token, {
+        worker: "deliverables",
+        action: "verify_qa",
+        args: { path },
+      });
+      setQaCheck((res.result ?? res) as Record<string, unknown>);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Deliverable QA verification failed.",
+      );
+    } finally {
+      setQaBusy(false);
     }
   }
 
@@ -922,6 +978,8 @@ export function SandboxPage({ session }: SandboxPageProps) {
       : typeof deliverableResult?.artifact?.sha256 === "string"
         ? deliverableResult.artifact.sha256
         : null;
+  const qaMode = extractQaMode(qaCheck) ?? extractQaMode(deliverableResult);
+  const qaBadge = qaMode ? getQaModeBadge(qaMode) : null;
 
   const sandboxPayload = sandboxResult
     ? ((sandboxResult.result ?? sandboxResult) as {
@@ -1879,8 +1937,13 @@ export function SandboxPage({ session }: SandboxPageProps) {
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <Badge tone={deliverableResult.status === "ok" ? "green" : "red"} dot>
-                {deliverableResult.status === "ok" ? "QA Verified" : "Error"}
+                {deliverableResult.status === "ok" ? "Generated" : "Error"}
               </Badge>
+              {qaBadge && (
+                <Badge tone={qaBadge.tone} dot>
+                  {qaBadge.label}
+                </Badge>
+              )}
               {artifactPath && (
                 <span className="font-mono-data truncate text-[12px] font-medium text-[#09090b]">
                   {artifactPath}
@@ -1923,6 +1986,17 @@ export function SandboxPage({ session }: SandboxPageProps) {
               {artifactPath && (
                 <button
                   type="button"
+                  disabled={isReviewer || busy || qaBusy}
+                  onClick={() => void handleVerifyQa(artifactPath)}
+                  className="btn-press btn-secondary inline-flex items-center gap-1 rounded-md border-[#e4e4e7] bg-white px-2.5 py-1 text-[12px] font-medium text-[#27272a] hover:bg-[#f1f1f3] disabled:opacity-45"
+                >
+                  <ShieldIcon className="h-3.5 w-3.5 text-[#52525b]" />
+                  <span>{qaBusy ? "Verifying…" : "Verify QA"}</span>
+                </button>
+              )}
+              {artifactPath && (
+                <button
+                  type="button"
                   onClick={() => {
                     const rel = artifactPath.replace(/^artifacts\//, "");
                     void downloadArtifact(
@@ -1953,6 +2027,34 @@ export function SandboxPage({ session }: SandboxPageProps) {
               </button>
             </div>
           </div>
+
+          {qaCheck && (
+            <div className="border-t border-[#252a34] bg-[#0b0d11] px-4 py-3">
+              <div
+                className={`mb-1.5 font-mono-data text-[10px] font-semibold tracking-[0.06em] ${
+                  qaMode === "libreoffice_verified"
+                    ? "text-[#86efac]"
+                    : qaMode === "structural_only"
+                      ? "text-[#fcd34d]"
+                      : "text-[#94a3b8]"
+                }`}
+              >
+                QA VERIFICATION
+                {qaBadge ? ` · ${qaBadge.label.toUpperCase()}` : ""}
+              </div>
+              <pre
+                className={`font-mono-data overflow-x-auto text-[11.5px] leading-relaxed ${
+                  qaMode === "libreoffice_verified"
+                    ? "text-[#86efac]"
+                    : qaMode === "structural_only"
+                      ? "text-[#fcd34d]"
+                      : "text-[#cbd5e1]"
+                }`}
+              >
+                {JSON.stringify(qaCheck, null, 2)}
+              </pre>
+            </div>
+          )}
 
           {workbookCheck && (
             <div className="border-t border-[#252a34] bg-[#0b0d11] px-4 py-3">
