@@ -10,14 +10,21 @@ import {
   MarkIcon,
   MenuIcon,
   ModelsIcon,
+  PlusIcon,
   SandboxIcon,
   ScanIcon,
   SearchIcon,
   SidebarIcon,
+  TrashIcon,
   WorkbenchIcon,
 } from "../components/Icons";
 import { logout } from "../services/api";
-import type { AppView, NetworkStatus, Session } from "../types/api";
+import type {
+  AppView,
+  ConversationSummary,
+  NetworkStatus,
+  Session,
+} from "../types/api";
 
 interface AppLayoutProps {
   session: Session;
@@ -25,6 +32,11 @@ interface AppLayoutProps {
   networkStatus: NetworkStatus | null;
   profileId: string;
   busyViews?: Partial<Record<AppView, boolean>>;
+  conversations?: ConversationSummary[];
+  activeConversationId?: string | null;
+  onSelectConversation?: (id: string) => void;
+  onNewChat?: () => void;
+  onDeleteConversation?: (id: string) => void;
   onNavigate: (view: AppView) => void;
   onOpenPalette: () => void;
   onSignOut: () => void;
@@ -61,6 +73,11 @@ export function AppLayout({
   networkStatus,
   profileId,
   busyViews,
+  conversations = [],
+  activeConversationId = null,
+  onSelectConversation,
+  onNewChat,
+  onDeleteConversation,
   onNavigate,
   onOpenPalette,
   onSignOut,
@@ -68,6 +85,11 @@ export function AppLayout({
 }: AppLayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const sortedConversations = [...conversations].sort(
+    (a, b) => b.updated_at_ms - a.updated_at_ms,
+  );
+  const canDeleteChat = session.role !== "reviewer" && Boolean(onDeleteConversation);
 
   const activeMeta =
     NAV_ITEMS.find((item) => item.id === activeView) ?? NAV_ITEMS[0];
@@ -161,9 +183,13 @@ export function AppLayout({
           </button>
         </div>
 
-        {/* Primary navigation */}
-        <nav className="flex-1 overflow-y-auto px-2.5 py-3" aria-label="Primary">
-          <div className="space-y-0.5">
+        {/* Primary navigation + Chat History */}
+        <div
+          className={`flex min-h-0 flex-1 flex-col px-2.5 py-3 ${
+            isCollapsed ? "overflow-y-auto" : ""
+          }`}
+        >
+          <nav className="shrink-0 space-y-0.5" aria-label="Primary">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeView === item.id;
@@ -225,8 +251,87 @@ export function AppLayout({
                 </button>
               );
             })}
-          </div>
-        </nav>
+          </nav>
+
+          {!isCollapsed && (
+            <section
+              aria-label="Chats"
+              className="mt-3 flex min-h-0 flex-1 flex-col border-t border-[#e4e4e7] pt-3"
+            >
+              <div className="flex shrink-0 items-center justify-between px-1">
+                <span className="text-[10.5px] font-semibold tracking-wider text-[#71717a] uppercase">
+                  Chats
+                </span>
+                {onNewChat && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNewChat();
+                      if (isMobileDrawer) setMobileOpen(false);
+                    }}
+                    className="btn-press inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[#52525b] hover:bg-[#f1f1f3] hover:text-[#09090b]"
+                    title="Start a new chat"
+                  >
+                    <PlusIcon className="h-3 w-3" />
+                    <span>New</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="mt-1.5 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
+                {sortedConversations.length === 0 ? (
+                  <div className="px-2 py-2 text-[11.5px] text-[#a1a1aa]">
+                    No chats yet
+                  </div>
+                ) : (
+                  sortedConversations.map((conv) => {
+                    const isActive = conv.id === activeConversationId;
+                    const label = conv.title?.trim() || "Untitled chat";
+                    return (
+                      <div
+                        key={conv.id}
+                        className="group relative flex items-center"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectConversation?.(conv.id);
+                            if (isMobileDrawer) setMobileOpen(false);
+                          }}
+                          title={label}
+                          aria-current={isActive ? "true" : undefined}
+                          className={`flex w-full items-center rounded-md px-2 py-1.5 text-left text-[12px] transition-colors ${
+                            canDeleteChat ? "pr-7" : ""
+                          } ${
+                            isActive
+                              ? "bg-[#f1f1f3] font-medium text-[#09090b]"
+                              : "text-[#52525b] hover:bg-[#f6f6f7] hover:text-[#09090b]"
+                          }`}
+                        >
+                          <span className="truncate">{label}</span>
+                        </button>
+                        {canDeleteChat && (
+                          <button
+                            type="button"
+                            aria-label="Delete chat"
+                            title="Delete chat"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteConversation?.(conv.id);
+                            }}
+                            className="absolute right-1 flex h-5 w-5 items-center justify-center rounded text-[#71717a] opacity-0 transition-opacity hover:bg-[#e4e4e7]/80 hover:text-[#dc2626] focus-visible:opacity-100 group-hover:opacity-100"
+                          >
+                            <TrashIcon className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+          )}
+        </div>
 
         {/* Runtime status block + Account footer */}
         <div className="shrink-0 space-y-2 border-t border-[#e4e4e7] p-2.5">

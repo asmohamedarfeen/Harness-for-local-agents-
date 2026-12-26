@@ -9,13 +9,21 @@ import { OcrPage } from "./pages/OcrPage";
 import { SandboxPage } from "./pages/SandboxPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
 import {
+  deleteConversation,
   getHealth,
   getNetworkStatus,
   getWorkspace,
+  listConversations,
   setApiBaseUrl,
   setUnauthorizedHandler,
 } from "./services/api";
-import type { AppView, NetworkStatus, Session, WorkspaceInfo } from "./types/api";
+import type {
+  AppView,
+  ConversationSummary,
+  NetworkStatus,
+  Session,
+  WorkspaceInfo,
+} from "./types/api";
 
 const SESSION_KEY = "localcodex.session";
 
@@ -48,6 +56,25 @@ export function App() {
   const [profileId, setProfileId] = useState("metal-24gb");
   const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo | null>(null);
   const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(
+    null,
+  );
+  const [newChatCounter, setNewChatCounter] = useState(0);
+  const [selectConvRequest, setSelectConvRequest] = useState<{
+    id: string;
+    seq: number;
+  } | null>(null);
+
+  const refreshConversations = useCallback(async () => {
+    if (!session) return;
+    try {
+      const res = await listConversations(session.token);
+      setConversations(res.conversations ?? []);
+    } catch {
+      // daemon temporarily unreachable or older backend
+    }
+  }, [session]);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -60,10 +87,11 @@ export function App() {
       } catch {
         // older daemon or unavailable workspace endpoint
       }
+      await refreshConversations();
     } catch {
       // daemon temporarily unreachable
     }
-  }, []);
+  }, [refreshConversations]);
 
   useEffect(() => {
     if (!session) return;
@@ -123,6 +151,9 @@ export function App() {
     setActiveView("workbench");
     setMountedViews(new Set(["workbench"]));
     setBusyViews({});
+    setConversations([]);
+    setActiveConversationId(null);
+    setSelectConvRequest(null);
   }
 
   const handleSignOut = useCallback(() => {
@@ -131,10 +162,41 @@ export function App() {
     setWorkspaceInfo(null);
     setPaletteOpen(false);
     setPrefillPrompt(null);
+    setConversations([]);
+    setActiveConversationId(null);
+    setSelectConvRequest(null);
     setMountedViews(new Set(["workbench"]));
     setBusyViews({});
     window.sessionStorage.removeItem(SESSION_KEY);
   }, []);
+
+  const handleNewChat = useCallback(() => {
+    setNewChatCounter((c) => c + 1);
+    setActiveConversationId(null);
+    setActiveView("workbench");
+  }, []);
+
+  const handleSelectConversation = useCallback((id: string) => {
+    setActiveConversationId(id);
+    setSelectConvRequest((p) => ({ id, seq: (p?.seq ?? 0) + 1 }));
+    setActiveView("workbench");
+  }, []);
+
+  const handleDeleteConversation = useCallback(
+    async (id: string) => {
+      if (!session) return;
+      try {
+        await deleteConversation(session.token, id);
+        await refreshConversations();
+        if (activeConversationId === id) {
+          handleNewChat();
+        }
+      } catch {
+        // keep current state on failure
+      }
+    },
+    [session, refreshConversations, activeConversationId, handleNewChat],
+  );
 
   useEffect(() => {
     setUnauthorizedHandler(handleSignOut);
@@ -158,6 +220,11 @@ export function App() {
         networkStatus={networkStatus}
         profileId={profileId}
         busyViews={busyViews}
+        conversations={conversations}
+        activeConversationId={activeConversationId}
+        onSelectConversation={handleSelectConversation}
+        onNewChat={handleNewChat}
+        onDeleteConversation={(id) => void handleDeleteConversation(id)}
         onNavigate={setActiveView}
         onOpenPalette={() => setPaletteOpen(true)}
         onSignOut={handleSignOut}
@@ -177,6 +244,10 @@ export function App() {
               onConsumePrefill={() => setPrefillPrompt(null)}
               isActive={activeView === "workbench"}
               onBusyChange={handleWorkbenchBusy}
+              selectConversationRequest={selectConvRequest}
+              newChatSignal={newChatCounter}
+              onActiveConversationChange={setActiveConversationId}
+              onConversationsChanged={() => void refreshConversations()}
             />
           </div>
         )}
