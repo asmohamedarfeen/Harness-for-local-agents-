@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ToolCallTrace } from "../types/api";
+import type { KbCitation, ToolCallTrace } from "../types/api";
 import { deriveStageLabel, type RunStage, type RunTrace, type TraceEventEntry } from "../types/trace";
 import { Badge, type BadgeTone } from "./Badge";
 import {
@@ -16,6 +16,7 @@ export interface RunTracePanelProps {
   liveElapsedSec: number;
   isRunning: boolean;
   onClose?: () => void;
+  onSelectCitation?: (citation: KbCitation) => void;
 }
 
 type NodeKey = "route" | "plan" | "think" | "tools" | "stream";
@@ -336,6 +337,7 @@ export function RunTracePanel({
   liveElapsedSec,
   isRunning,
   onClose,
+  onSelectCitation,
 }: RunTracePanelProps) {
   const [thinkingManual, setThinkingManual] = useState<{ turnId: string; open: boolean } | null>(
     null,
@@ -789,6 +791,93 @@ export function RunTracePanel({
             </div>
           )}
         </section>
+
+        {/* 5.5. KB Hits Section */}
+        {trace.kbCitations !== undefined &&
+          (() => {
+            const kbHits = trace.kbCitations;
+            const kbCount = kbHits.length;
+            return (
+              <section className="px-3.5 py-2.5 border-b border-[#e4e4e7]">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[#52525b]">
+                      KB HITS
+                    </span>
+                    {trace.kbSearchMode && (
+                      <span className="rounded bg-[#f1f1f3] border border-[#e4e4e7] px-1.5 py-[1px] font-mono-data text-[9.5px] text-[#52525b] truncate">
+                        {trace.kbSearchMode}
+                      </span>
+                    )}
+                  </div>
+                  <Badge tone={kbCount > 0 ? "green" : "neutral"} size="sm">
+                    {kbCount} hits
+                  </Badge>
+                </div>
+
+                {kbCount === 0 ? (
+                  <p className="text-[11.5px] text-[#71717a]">No KB hits</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {kbHits.map((cit) => {
+                      const label = cit.filename || cit.document_id;
+                      const pageLabel = `p.${cit.page_no ?? 1}`;
+                      const scoreLabel =
+                        typeof cit.score === "number" && Number.isFinite(cit.score)
+                          ? cit.score.toFixed(3)
+                          : null;
+                      const rowContent = (
+                        <>
+                          <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                            <FileTextIcon className="w-3 h-3 text-[#52525b] shrink-0" />
+                            <span className="font-mono-data text-[11px] font-medium text-[#09090b] truncate">
+                              {label}
+                            </span>
+                            <span className="font-mono-data text-[10px] text-[#71717a] shrink-0">
+                              {pageLabel}
+                            </span>
+                            {cit.department && (
+                              <span className="rounded bg-[#f4f4f5] border border-[#e4e4e7] px-1 py-[0.5px] font-mono-data text-[9.5px] text-[#52525b] shrink-0 truncate max-w-[90px]">
+                                {cit.department}
+                              </span>
+                            )}
+                          </div>
+                          {scoreLabel !== null && (
+                            <span className="font-mono-data tabular-nums text-[10.5px] text-[#52525b] shrink-0">
+                              {scoreLabel}
+                            </span>
+                          )}
+                        </>
+                      );
+
+                      if (onSelectCitation) {
+                        return (
+                          <button
+                            key={`${cit.document_id}:${cit.chunk_id}`}
+                            type="button"
+                            onClick={() => onSelectCitation(cit)}
+                            className="w-full rounded-lg border border-[#e4e4e7] bg-white px-2.5 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-[#fafafa] hover:border-[#d4d4d8] transition-colors cursor-pointer"
+                            title={`Inspect ${label} (${pageLabel})`}
+                          >
+                            {rowContent}
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={`${cit.document_id}:${cit.chunk_id}`}
+                          className="w-full rounded-lg border border-[#e4e4e7] bg-white px-2.5 py-1.5 flex items-center justify-between gap-2"
+                        >
+                          {rowContent}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
 
         {/* 6. Chronological Process Log */}
         <section className="px-3.5 py-2.5">

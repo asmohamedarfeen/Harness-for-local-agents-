@@ -138,6 +138,8 @@ export interface ChatTurn {
   taskId?: string;
   toolCalls?: ToolCallTrace[];
   hasArtifacts?: boolean;
+  kbCitations?: KbCitation[];
+  kbSearchMode?: string;
 }
 
 export interface ArtifactItem {
@@ -353,4 +355,74 @@ export interface WorkspaceUndoResponse {
   restored: boolean;
   path: string | null;
   remaining_backups: number;
+}
+
+export type ClassificationLevel =
+  | "public"
+  | "internal"
+  | "confidential"
+  | "restricted";
+
+export interface KbCitation {
+  chunk_id: string;
+  document_id: string;
+  filename?: string;
+  page_no?: number;
+  content?: string;
+  snippet?: string;
+  tags?: string[];
+  score?: number;
+  bm25_score?: number;
+  vector_score?: number;
+  department?: string;
+  classification?: string;
+  sha256?: string;
+  tile_ref?: string | null;
+}
+
+export interface KbDocument {
+  document_id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  chunk_count: number;
+  embedded: boolean;
+  created_at: number;
+  updated_at?: number;
+  doc_type?: string;
+  department?: string;
+  classification?: string;
+  allowed_roles?: string[];
+  source_path?: string;
+}
+
+export interface KbIngestJob {
+  job_id: string;
+  status:
+    | "pending"
+    | "queued"
+    | "running"
+    | "completed"
+    | "failed"
+    | "cancelled";
+  source_path?: string;
+  folder_path?: string;
+  total_files: number;
+  processed_files: number;
+  indexed_files: number;
+  skipped_files: number;
+  failed_files: number;
+  errors?: Array<{ file?: string; error?: string }>;
+  department?: string;
+  classification?: string;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface KbStats {
+  documents: number;
+  chunks: number;
+  embedded_documents: number;
+  fts5_enabled: boolean;
+  db_bytes: number;
 }

@@ -6,6 +6,10 @@ import type {
   ConversationDetail,
   ConversationSummary,
   HealthResponse,
+  KbCitation,
+  KbDocument,
+  KbIngestJob,
+  KbStats,
   LoginResponse,
   MemoryFact,
   MemoryFactCategory,
@@ -349,7 +353,14 @@ export function undoTask(
 
 export async function streamAgentRun(
   token: string,
-  payload: { prompt: string; mode?: TaskMode; conversation_id?: string },
+  payload: {
+    prompt: string;
+    mode?: TaskMode;
+    conversation_id?: string;
+    use_kb?: boolean;
+    kb_department?: string;
+    document_ids?: string[];
+  },
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -357,12 +368,24 @@ export async function streamAgentRun(
     prompt: string;
     mode: TaskMode;
     conversation_id?: string;
+    use_kb?: boolean;
+    kb_department?: string;
+    document_ids?: string[];
   } = {
     prompt: payload.prompt,
     mode: payload.mode || "sandbox_auto",
   };
   if (payload.conversation_id) {
     bodyPayload.conversation_id = payload.conversation_id;
+  }
+  if (payload.use_kb !== undefined) {
+    bodyPayload.use_kb = payload.use_kb;
+  }
+  if (payload.kb_department !== undefined && payload.kb_department !== "") {
+    bodyPayload.kb_department = payload.kb_department;
+  }
+  if (payload.document_ids !== undefined) {
+    bodyPayload.document_ids = payload.document_ids;
   }
 
   const response = await fetch(`${baseUrl}/api/agent/run`, {
@@ -417,23 +440,44 @@ export async function streamChat(
     conversation_id: string;
     images?: string[];
     has_image_or_pdf?: boolean;
+    use_kb?: boolean;
+    kb_department?: string;
+    document_ids?: string[];
   },
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const images = payload.images ?? [];
+  const bodyPayload: {
+    prompt: string;
+    conversation_id: string;
+    images: string[];
+    has_image_or_pdf: boolean;
+    use_kb?: boolean;
+    kb_department?: string;
+    document_ids?: string[];
+  } = {
+    prompt: payload.prompt,
+    conversation_id: payload.conversation_id,
+    images,
+    has_image_or_pdf: Boolean(payload.has_image_or_pdf) || images.length > 0,
+  };
+  if (payload.use_kb !== undefined) {
+    bodyPayload.use_kb = payload.use_kb;
+  }
+  if (payload.kb_department !== undefined && payload.kb_department !== "") {
+    bodyPayload.kb_department = payload.kb_department;
+  }
+  if (payload.document_ids !== undefined) {
+    bodyPayload.document_ids = payload.document_ids;
+  }
   const response = await fetch(`${baseUrl}/api/chat/stream`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({
-      prompt: payload.prompt,
-      conversation_id: payload.conversation_id,
-      images,
-      has_image_or_pdf: Boolean(payload.has_image_or_pdf) || images.length > 0,
-    }),
+    body: JSON.stringify(bodyPayload),
     signal,
   });
 
@@ -743,5 +787,102 @@ export function undoWorkspace(
     method: "POST",
     token: resolveToken(token),
     body,
+  });
+}
+
+export function listKbDocuments(
+  token: string,
+  params?: {
+    department?: string;
+    classification?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  },
+): Promise<{ documents: KbDocument[]; count: number; total: number }> {
+  const qs = new URLSearchParams();
+  if (params?.department) qs.set("department", params.department);
+  if (params?.classification) qs.set("classification", params.classification);
+  if (params?.search) qs.set("search", params.search);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  return request<{ documents: KbDocument[]; count: number; total: number }>(
+    `/api/kb/documents${query ? `?${query}` : ""}`,
+    {
+      method: "GET",
+      token,
+    },
+  );
+}
+
+export function deleteKbDocument(
+  token: string,
+  documentId: string,
+): Promise<{ document_id: string; deleted: boolean }> {
+  return request<{ document_id: string; deleted: boolean }>(
+    `/api/kb/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: "DELETE",
+      token,
+    },
+  );
+}
+
+export function getKbChunk(
+  token: string,
+  documentId: string,
+  chunkId: string,
+): Promise<KbCitation> {
+  return request<KbCitation>(
+    `/api/kb/documents/${encodeURIComponent(documentId)}/chunk/${encodeURIComponent(chunkId)}`,
+    {
+      method: "GET",
+      token,
+    },
+  );
+}
+
+export function ingestKbFolder(
+  token: string,
+  payload: {
+    folder_path: string;
+    department?: string;
+    classification?: string;
+    doc_type?: string;
+    allowed_roles?: string[];
+    recursive?: boolean;
+    embed?: boolean;
+    ocr_fallback?: boolean;
+    max_files?: number;
+  },
+): Promise<KbIngestJob> {
+  return request<KbIngestJob>("/api/kb/ingest-folder", {
+    method: "POST",
+    token,
+    body: payload,
+  });
+}
+
+export function listKbJobs(
+  token: string,
+  limit?: number,
+): Promise<{ jobs: KbIngestJob[]; count: number }> {
+  const qs = new URLSearchParams();
+  if (limit !== undefined) qs.set("limit", String(limit));
+  const query = qs.toString();
+  return request<{ jobs: KbIngestJob[]; count: number }>(
+    `/api/kb/jobs${query ? `?${query}` : ""}`,
+    {
+      method: "GET",
+      token,
+    },
+  );
+}
+
+export function getKbStats(token: string): Promise<KbStats> {
+  return request<KbStats>("/api/kb/stats", {
+    method: "GET",
+    token,
   });
 }
