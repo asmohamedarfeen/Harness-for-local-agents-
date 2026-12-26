@@ -350,9 +350,17 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         ocr_fallback: ocrFallback,
       });
       setFolderPath("");
-      setIndexNote(`Queued bulk ingest job ${job.job_id.slice(0, 8)}…`);
+      setIndexNote(
+        job.status === "completed"
+          ? `Ingested ${job.indexed_files} file(s) (${job.skipped_files} dedup skipped)`
+          : `Queued bulk ingest job ${job.job_id.slice(0, 8)}…`,
+      );
       setJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)].slice(0, 10));
-      void refreshJobs();
+      if (job.status === "completed" || job.status === "failed") {
+        await refreshAll();
+      } else {
+        void refreshJobs();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start bulk folder ingest.");
     } finally {
@@ -516,7 +524,11 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
               dot
               className="font-mono-data text-[11px]"
             >
-              {kbStats?.fts5_enabled ? "FTS5 Indexed" : "FTS5 Off"}
+              {kbStats === null
+                ? "FTS5 …"
+                : kbStats.fts5_enabled
+                  ? "FTS5 Indexed"
+                  : "FTS5 Off"}
             </Badge>
           </div>
           <button

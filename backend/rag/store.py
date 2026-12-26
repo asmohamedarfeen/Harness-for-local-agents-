@@ -310,7 +310,7 @@ def fetch_local_embedding(
     *,
     base_url: str | None = None,
     model_id: str = _DEFAULT_EMBED_MODEL,
-    timeout_s: float = 10.0,
+    timeout_s: float = 25.0,
 ) -> list[float] | None:
     """Fetch a 768-dim embedding from loopback Ollama; return ``None`` if unavailable."""
     url = (base_url or os.getenv("LC_OLLAMA_BASE_URL") or _DEFAULT_OLLAMA_URL).rstrip("/")

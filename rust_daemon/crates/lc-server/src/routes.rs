@@ -1496,8 +1496,10 @@ fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
             .or_else(|| extract_json_string(obj, "doc_id"))
             .or_else(|| extract_json_string(obj, "document_id"))
             .unwrap_or_else(|| "document".to_string());
-        let page = extract_json_u64(obj, "page")
+        let page = extract_json_u64(obj, "page_no")
+            .or_else(|| extract_json_u64(obj, "page"))
             .map(|p| p.to_string())
+            .or_else(|| extract_json_string(obj, "page_no"))
             .or_else(|| extract_json_string(obj, "page"))
             .unwrap_or_else(|| "?".to_string());
         let dept = extract_json_string(obj, "department").unwrap_or_else(|| "general".to_string());
