@@ -4,7 +4,10 @@
 //! Built strictly on Rust `std` plus `lc-core`, `lc-policy`, and `lc-sovereignty`.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::File;
+#[cfg(not(windows))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -93,13 +96,45 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8;
     t
 }
 
-/// Reads 16 cryptographically random bytes from `/dev/urandom`.
+/// Reads 16 cryptographically random bytes from the OS CSPRNG
+/// (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows).
+#[cfg(not(windows))]
 pub fn random_bytes_16() -> Result<[u8; 16], LcError> {
     let mut file = File::open("/dev/urandom")
         .map_err(|e| LcError::Io(format!("failed to open /dev/urandom: {e}")))?;
     let mut buf = [0u8; 16];
     file.read_exact(&mut buf)
         .map_err(|e| LcError::Io(format!("failed to read /dev/urandom: {e}")))?;
+    Ok(buf)
+}
+
+#[cfg(windows)]
+pub fn random_bytes_16() -> Result<[u8; 16], LcError> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            hAlgorithm: *mut core::ffi::c_void,
+            pbBuffer: *mut u8,
+            cbBuffer: u32,
+            dwFlags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut buf = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(LcError::Io(format!(
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        )));
+    }
     Ok(buf)
 }
 

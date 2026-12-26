@@ -97,7 +97,10 @@ models:
     fn test_detect_profile_id_returns_known() {
         let id = detect_profile_id();
         assert!(
-            matches!(id, "metal-24gb" | "cuda-24gb" | "cuda-48gb" | "cuda-80gb"),
+            matches!(
+                id,
+                "metal-24gb" | "cuda-8gb" | "cuda-24gb" | "cuda-48gb" | "cuda-80gb"
+            ),
             "unexpected detected profile: {id}"
         );
     }

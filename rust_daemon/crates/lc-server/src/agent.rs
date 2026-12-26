@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,10 @@ use crate::routes::{
     is_live_llm_enabled, require_auth, resolve_repo_root, write_sse_chunk, HttpRequest,
     HttpResponse,
 };
-use crate::{format_memory_system_prefix, sanitize_id, AppState, ChatMessage};
+use crate::{
+    effective_num_ctx, format_memory_system_prefix, ollama_keep_alive, sanitize_id, AppState,
+    ChatMessage,
+};
 
 const MAX_AGENT_TURNS: u32 = 6;
 
@@ -170,7 +174,12 @@ fn run_python_worker(
     (ok, body, artifact_path)
 }
 
-fn call_ollama_chat(model_id: &str, messages: &[ChatMessage]) -> Result<String, String> {
+fn call_ollama_chat(
+    model_id: &str,
+    messages: &[ChatMessage],
+    num_ctx: u32,
+    think: bool,
+) -> Result<String, String> {
     let base_url = std::env::var("LC_OLLAMA_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
     let host_port = base_url
@@ -194,10 +203,12 @@ fn call_ollama_chat(model_id: &str, messages: &[ChatMessage]) -> Result<String, 
             )
         })
         .collect();
+    let keep_alive = ollama_keep_alive();
     let payload = format!(
-        "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":false,\"think\":false,\"options\":{{\"num_predict\":2048,\"num_ctx\":16384,\"temperature\":0.2}}}}",
+        "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":false,\"think\":{think},\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":2048,\"num_ctx\":{num_ctx},\"temperature\":0.2}}}}",
         escape_json(model_id),
-        msg_json.join(",")
+        msg_json.join(","),
+        escape_json(&keep_alive)
     );
     let http_req = format!(
         "POST /api/chat HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -234,6 +245,9 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         trace_id,
         model_id,
         role_str,
+        num_ctx,
+        think,
+        cancel_flag,
         user_role,
         prompt,
         mode,
@@ -315,6 +329,9 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         guard.next_task_seq += 1;
         let task_id = format!("agent-{seq}");
         let trace_id = format!("tr-agent-{seq}");
+        let num_ctx = effective_num_ctx(plan.context_limit, &guard.router.profile().profile_id);
+        let think = plan.think.unwrap_or(false);
+        let cancel_flag = guard.register_cancel_flag(&task_id);
 
         let (compacted_history, updated_summary, pinned_system, mem_report) =
             guard.build_context_for_prompt(&conversation_id, &prompt, 6);
@@ -339,6 +356,9 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
             trace_id,
             plan.model_id,
             model_role.as_str().to_string(),
+            num_ctx,
+            think,
+            cancel_flag,
             claims.role,
             prompt,
             mode,
@@ -428,11 +448,9 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         );
     } else {
         for turn in 1..=MAX_AGENT_TURNS {
-            if let Ok(st) = state.lock() {
-                if st.cancelled_tasks.contains(&task_id) {
-                    cancelled = true;
-                    break;
-                }
+            if cancel_flag.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
             }
             if guard_loop.next_turn().is_err() {
                 break;
@@ -449,7 +467,7 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
                 st.egress.record_local_allowed();
             }
 
-            let reply = match call_ollama_chat(&model_id, &messages) {
+            let reply = match call_ollama_chat(&model_id, &messages, num_ctx, think) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = write_sse_chunk(
@@ -580,6 +598,7 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
     }
 
     if let Ok(mut st) = state.lock() {
+        st.remove_cancel_flag(&task_id);
         st.cancelled_tasks.remove(&task_id);
         if !created_artifacts.is_empty() {
             st.undo_paths.insert(task_id.clone(), created_artifacts);

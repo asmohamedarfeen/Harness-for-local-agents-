@@ -1,4 +1,4 @@
-# One-command offline launcher for LocalCodex (Windows RTX 4060 8 GB).
+# One-command offline launcher for LocalCodex (Windows).
 param(
   [switch]$Rebuild,
   [switch]$DevAuth
@@ -9,15 +9,47 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $Root
 
+$Version = "0.0.0"
 $VersionFile = Join-Path $Root "VERSION"
-$Version = if (Test-Path $VersionFile) { (Get-Content -Path $VersionFile -Raw).Trim() } else { "0.0.0" }
+if (Test-Path $VersionFile) {
+  $RawVersion = (Get-Content -Path $VersionFile -Raw).Trim()
+  if (-not [string]::IsNullOrWhiteSpace($RawVersion)) {
+    $Version = $RawVersion
+  }
+}
 
-$Profile = if ($env:HARDWARE_PROFILE) { $env:HARDWARE_PROFILE } else { "cuda-8gb" }
+$Profile = $env:HARDWARE_PROFILE
+if ([string]::IsNullOrWhiteSpace($Profile)) {
+  $Profile = "cuda-8gb"
+  try {
+    $SmiOutput = & nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null
+    if ($LASTEXITCODE -eq 0 -and $SmiOutput) {
+      $FirstLine = (($SmiOutput | Out-String) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" } | Select-Object -First 1)
+      $VramMb = 0
+      if ([int]::TryParse($FirstLine, [ref]$VramMb)) {
+        if ($VramMb -ge 70000) { $Profile = "cuda-80gb" }
+        elseif ($VramMb -ge 40000) { $Profile = "cuda-48gb" }
+        elseif ($VramMb -ge 20000) { $Profile = "cuda-24gb" }
+        else { $Profile = "cuda-8gb" }
+      }
+    }
+  } catch {
+    $Profile = "cuda-8gb"
+  }
+}
 $ApiPort = if ($env:LC_PORT) { $env:LC_PORT } else { "8080" }
 $UiPort  = if ($env:LC_UI_PORT) { $env:LC_UI_PORT } else { "3000" }
 $OllamaUrl = if ($env:LC_OLLAMA_BASE_URL) { $env:LC_OLLAMA_BASE_URL } else { "http://127.0.0.1:11434" }
 
+$DefaultMaxModels = if ($Profile -eq "cuda-8gb") { "1" } else { "2" }
+if ([string]::IsNullOrWhiteSpace($env:OLLAMA_FLASH_ATTENTION)) { $env:OLLAMA_FLASH_ATTENTION = "1" }
+if ([string]::IsNullOrWhiteSpace($env:OLLAMA_KV_CACHE_TYPE)) { $env:OLLAMA_KV_CACHE_TYPE = "q8_0" }
+if ([string]::IsNullOrWhiteSpace($env:OLLAMA_NUM_PARALLEL)) { $env:OLLAMA_NUM_PARALLEL = "1" }
+if ([string]::IsNullOrWhiteSpace($env:OLLAMA_MAX_LOADED_MODELS)) { $env:OLLAMA_MAX_LOADED_MODELS = $DefaultMaxModels }
+if ([string]::IsNullOrWhiteSpace($env:LC_OLLAMA_KEEP_ALIVE)) { $env:LC_OLLAMA_KEEP_ALIVE = "30m" }
+
 Write-Host "=== LocalCodex v$Version (profile=$Profile) ==="
+Write-Host "Ollama tuning: flash_attn=$($env:OLLAMA_FLASH_ATTENTION), kv_cache=$($env:OLLAMA_KV_CACHE_TYPE), num_parallel=$($env:OLLAMA_NUM_PARALLEL), max_loaded=$($env:OLLAMA_MAX_LOADED_MODELS), keep_alive=$($env:LC_OLLAMA_KEEP_ALIVE)"
 
 Write-Host "Building lc-server..."
 Push-Location "$Root\rust_daemon"

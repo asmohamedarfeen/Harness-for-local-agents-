@@ -875,6 +875,7 @@ export function WorkbenchPage({
         );
         patchTrace(assistantId, (prev) => ({
           ...prev,
+          firstTokenAtMs: prev.firstTokenAtMs ?? Date.now(),
           stage: nextStage,
           thinkingText: parsed.thinking,
           isThinkingOpen: parsed.isThinkingOpen,
@@ -966,12 +967,34 @@ export function WorkbenchPage({
         }));
       } else if (name === "task_completed") {
         traceFinalized = true;
+        const now = Date.now();
         const dur = atSec;
         const cancelled = Boolean(payload.cancelled);
         const tokensOut =
           typeof payload.tokens_out === "number" && Number.isFinite(payload.tokens_out)
             ? payload.tokens_out
             : undefined;
+        const loadDurationNs =
+          typeof payload.load_duration_ns === "number" &&
+          Number.isFinite(payload.load_duration_ns)
+            ? payload.load_duration_ns
+            : undefined;
+        const promptEvalNs =
+          typeof payload.prompt_eval_duration_ns === "number" &&
+          Number.isFinite(payload.prompt_eval_duration_ns)
+            ? payload.prompt_eval_duration_ns
+            : undefined;
+        const evalDurationNs =
+          typeof payload.eval_duration_ns === "number" &&
+          Number.isFinite(payload.eval_duration_ns)
+            ? payload.eval_duration_ns
+            : undefined;
+        const loadDurationMs =
+          loadDurationNs !== undefined ? Math.round(loadDurationNs / 1e6) : undefined;
+        const promptEvalMs =
+          promptEvalNs !== undefined ? Math.round(promptEvalNs / 1e6) : undefined;
+        const evalDurationMs =
+          evalDurationNs !== undefined ? Math.round(evalDurationNs / 1e6) : undefined;
         const finalStage: RunStage = cancelled ? "stopped" : traceError ? "error" : "done";
         setTurns((prev) =>
           prev.map((t) =>
@@ -982,6 +1005,31 @@ export function WorkbenchPage({
         );
         patchTrace(assistantId, (prev) => {
           const alreadyStopped = prev.stage === "stopped" && cancelled;
+          const resolvedTokensOut = tokensOut ?? prev.tokensOut;
+          let decodeTokPerSec: number | undefined;
+          if (
+            evalDurationNs !== undefined &&
+            evalDurationNs > 0 &&
+            resolvedTokensOut !== undefined &&
+            resolvedTokensOut > 0
+          ) {
+            decodeTokPerSec = Math.round(resolvedTokensOut / (evalDurationNs / 1e9));
+          } else if (
+            prev.firstTokenAtMs !== undefined &&
+            now - prev.firstTokenAtMs > 50 &&
+            resolvedTokensOut !== undefined &&
+            resolvedTokensOut > 0
+          ) {
+            decodeTokPerSec = Math.round(
+              resolvedTokensOut / ((now - prev.firstTokenAtMs) / 1000),
+            );
+          }
+          const summaryParts = [`done · ${dur.toFixed(1)}s`];
+          if (resolvedTokensOut !== undefined) summaryParts.push(`${resolvedTokensOut} tok`);
+          if (decodeTokPerSec !== undefined) summaryParts.push(`${decodeTokPerSec} tok/s`);
+          if (loadDurationMs !== undefined && loadDurationMs > 100) {
+            summaryParts.push(`load ${loadDurationMs}ms`);
+          }
           const nextEvents = alreadyStopped
             ? prev.events
             : [
@@ -993,7 +1041,7 @@ export function WorkbenchPage({
                     ? "cancelled"
                     : traceError
                       ? "completed with error"
-                      : `done · ${dur.toFixed(1)}s${tokensOut !== undefined ? ` · ${tokensOut} tok` : ""}`,
+                      : summaryParts.join(" · "),
                   cancelled ? "yellow" : traceError ? "red" : "green",
                 ),
               ];
@@ -1001,7 +1049,11 @@ export function WorkbenchPage({
             ...prev,
             stage: finalStage,
             durationSec: dur,
-            tokensOut: tokensOut ?? prev.tokensOut,
+            loadDurationMs: loadDurationMs ?? prev.loadDurationMs,
+            promptEvalMs: promptEvalMs ?? prev.promptEvalMs,
+            evalDurationMs: evalDurationMs ?? prev.evalDurationMs,
+            decodeTokPerSec: decodeTokPerSec ?? prev.decodeTokPerSec,
+            tokensOut: resolvedTokensOut,
             isThinkingOpen: false,
             events: nextEvents,
           };
@@ -1448,7 +1500,7 @@ export function WorkbenchPage({
             const isTraceSelected = traceOpen && selectedTraceTurnId === turn.id;
             const tokSec = turn.streaming
               ? null
-              : estTokPerSec(turn.content, turn.durationSec);
+              : (turnTrace?.decodeTokPerSec ?? estTokPerSec(turn.content, turn.durationSec));
             const canUndo = Boolean(
               turn.hasArtifacts && turn.taskId && !turn.streaming && !isReviewer,
             );

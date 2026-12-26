@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -62,6 +63,7 @@ pub struct AppState {
     pub next_fact_seq: u64,
     pub default_budget_tokens: usize,
     pub cancelled_tasks: HashSet<String>,
+    pub cancel_flags: HashMap<String, Arc<AtomicBool>>,
     pub undo_paths: HashMap<String, Vec<PathBuf>>,
     pub next_task_seq: u64,
 }
@@ -123,6 +125,7 @@ impl AppState {
             next_fact_seq: 1,
             default_budget_tokens,
             cancelled_tasks: HashSet::new(),
+            cancel_flags: HashMap::new(),
             undo_paths: HashMap::new(),
             next_task_seq: 1,
         }
@@ -417,6 +420,51 @@ impl AppState {
             self.memory_store.save_facts(&self.memory_facts)?;
         }
         Ok(deleted)
+    }
+
+    /// Registers a lock-free cancellation flag for `task_id` and returns a handle to it.
+    pub fn register_cancel_flag(&mut self, task_id: &str) -> Arc<AtomicBool> {
+        let already_cancelled = self.cancelled_tasks.contains(task_id);
+        let flag = Arc::new(AtomicBool::new(already_cancelled));
+        self.cancel_flags
+            .insert(task_id.to_string(), Arc::clone(&flag));
+        flag
+    }
+
+    /// Marks `task_id` as cancelled in both the legacy set and its lock-free atomic flag.
+    pub fn mark_task_cancelled(&mut self, task_id: &str) {
+        self.cancelled_tasks.insert(task_id.to_string());
+        if let Some(flag) = self.cancel_flags.get(task_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Removes the lock-free cancellation flag associated with `task_id`.
+    pub fn remove_cancel_flag(&mut self, task_id: &str) {
+        self.cancel_flags.remove(task_id);
+    }
+}
+
+/// Returns the configured Ollama `keep_alive` value from `LC_OLLAMA_KEEP_ALIVE` or `"30m"`.
+pub fn ollama_keep_alive() -> String {
+    std::env::var("LC_OLLAMA_KEEP_ALIVE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "30m".to_string())
+}
+
+/// Resolves the effective `num_ctx` window for an Ollama request, capped at 24576.
+pub fn effective_num_ctx(context_limit: Option<u32>, profile_id: &str) -> u32 {
+    if let Some(v) = context_limit {
+        if v > 0 {
+            return v.min(24576);
+        }
+    }
+    if profile_id == "cuda-8gb" {
+        8192
+    } else {
+        16384
     }
 }
 

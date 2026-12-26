@@ -1,14 +1,17 @@
 //! Entrypoint for the LocalCodex sovereign HTTP/1.1 daemon (`lc-server`).
 
 use std::env;
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
-use lc_core::{format_log_json, TraceContext};
-use lc_router::{detect_profile_id, load_hardware_profile};
-use lc_server::{serve_listener, AppState};
+use lc_core::{escape_json, format_log_json, TraceContext};
+use lc_router::{detect_profile_id, load_hardware_profile, ModelRole};
+use lc_server::{effective_num_ctx, ollama_keep_alive, serve_listener, AppState};
 
 fn resolve_profile_path(profile_id: &str) -> PathBuf {
     let filename = format!("{profile_id}.yaml");
@@ -82,6 +85,20 @@ fn main() {
         }
     };
 
+    let memory_gb_display = profile
+        .memory_gb
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let warmup_planner = profile
+        .model_for(ModelRole::Planner)
+        .or_else(|| profile.model_for(ModelRole::Coder))
+        .map(|spec| {
+            (
+                spec.model_id.clone(),
+                effective_num_ctx(spec.context_limit, &profile.profile_id),
+            )
+        });
+
     println!(
         "{}",
         format_log_json(
@@ -90,13 +107,112 @@ fn main() {
             "startup",
             &startup_ctx,
             &format!(
-                "listening on http://{bind_addr} with profile={} backend={} swap_policy={}",
+                "listening on http://{bind_addr} with profile={} backend={} memory_gb={} swap_policy={} os={} arch={}",
                 profile.profile_id,
                 profile.backend,
-                profile.swap_policy.as_str()
+                memory_gb_display,
+                profile.swap_policy.as_str(),
+                env::consts::OS,
+                env::consts::ARCH
             ),
         )
     );
+
+    if env::var("LC_DRY_RUN").as_deref() == Ok("0") {
+        if let Some((planner_model, warmup_ctx)) = warmup_planner {
+            let keep_alive = ollama_keep_alive();
+            thread::spawn(move || {
+                let ctx = TraceContext::new("startup", "warmup");
+                let base_url = env::var("LC_OLLAMA_BASE_URL")
+                    .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+                let without_scheme = match base_url.strip_prefix("http://") {
+                    Some(rest) => rest,
+                    None => {
+                        eprintln!(
+                            "{}",
+                            format_log_json(
+                                "WARN",
+                                "lc-server",
+                                "warmup_skipped",
+                                &ctx,
+                                "LC_OLLAMA_BASE_URL must use loopback http://",
+                            )
+                        );
+                        return;
+                    }
+                };
+                let host_port = without_scheme.split('/').next().unwrap_or("127.0.0.1:11434");
+                let host = host_port.split(':').next().unwrap_or("");
+                if !matches!(host, "127.0.0.1" | "localhost") {
+                    eprintln!(
+                        "{}",
+                        format_log_json(
+                            "WARN",
+                            "lc-server",
+                            "warmup_blocked",
+                            &ctx,
+                            &format!("blocked non-loopback Ollama host: {host}"),
+                        )
+                    );
+                    return;
+                }
+                let payload = format!(
+                    "{{\"model\":\"{}\",\"prompt\":\"\",\"stream\":false,\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":0,\"num_ctx\":{warmup_ctx}}}}}",
+                    escape_json(&planner_model),
+                    escape_json(&keep_alive)
+                );
+                let req = format!(
+                    "POST /api/generate HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                match TcpStream::connect(host_port) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                        if let Err(e) = stream.write_all(req.as_bytes()) {
+                            eprintln!(
+                                "{}",
+                                format_log_json(
+                                    "WARN",
+                                    "lc-server",
+                                    "warmup_failed",
+                                    &ctx,
+                                    &format!("failed sending warm-up request to Ollama: {e}"),
+                                )
+                            );
+                            return;
+                        }
+                        let _ = stream.flush();
+                        println!(
+                            "{}",
+                            format_log_json(
+                                "INFO",
+                                "lc-server",
+                                "warmup_dispatched",
+                                &ctx,
+                                &format!(
+                                    "dispatched Ollama warm-up for model={} num_ctx={} keep_alive={}",
+                                    planner_model, warmup_ctx, keep_alive
+                                ),
+                            )
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "{}",
+                            format_log_json(
+                                "WARN",
+                                "lc-server",
+                                "warmup_unreachable",
+                                &ctx,
+                                &format!("Ollama unreachable at {host_port} during warm-up: {e}"),
+                            )
+                        );
+                    }
+                }
+            });
+        }
+    }
 
     let memory_dir = env::var("LOCALCODEX_MEMORY_DIR")
         .ok()
