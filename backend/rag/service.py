@@ -428,6 +428,33 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if action == "stats":
         return kb_stats(role=raw_role, db_path=db_path)
 
+    if action == "ingest_folder":
+        from backend.rag.ingest_queue import ingest_folder
+
+        return ingest_folder(
+            folder_path=args["folder_path"],
+            department=str(args.get("department", "general")),
+            classification=str(args.get("classification", "internal")),
+            allowed_roles=args.get("allowed_roles"),
+            doc_type=str(args.get("doc_type", "sop")),
+            recursive=bool(args.get("recursive", True)),
+            embed=bool(args.get("embed", True)),
+            ocr_fallback=bool(args.get("ocr_fallback", True)),
+            max_files=int(args.get("max_files", 500)),
+            user_role=raw_role,
+            db_path=db_path,
+        )
+
+    if action == "list_jobs":
+        from backend.rag.ingest_queue import list_jobs
+
+        return list_jobs(limit=int(args.get("limit", 25)), db_path=db_path)
+
+    if action == "get_job":
+        from backend.rag.ingest_queue import get_job
+
+        return get_job(job_id=str(args["job_id"]), db_path=db_path)
+
     if action == "delete_doc":
         explicit_role = str(args.get("user_role") or args.get("role") or "").strip().lower()
         if explicit_role == "reviewer":

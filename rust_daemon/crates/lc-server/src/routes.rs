@@ -365,6 +365,25 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("GET", "/api/memory/facts") => handle_list_memory_facts(&guard, req, now_s),
         ("POST", "/api/memory/facts") => handle_add_memory_fact(&mut guard, req, now_s, now_ms),
         ("GET", "/api/memory/stats") => handle_memory_stats(&guard, req, now_s),
+        ("GET", "/api/kb/documents") => handle_kb_list_documents(&mut guard, req, now_s),
+        ("GET", path) if path.starts_with("/api/kb/documents/") && path.contains("/chunk/") => {
+            let rest = &path["/api/kb/documents/".len()..];
+            match rest.split_once("/chunk/") {
+                Some((raw_id, raw_chunk_id)) => {
+                    handle_kb_get_chunk(&mut guard, req, raw_id, raw_chunk_id, now_s)
+                }
+                None => HttpResponse::error_json(400, "invalid chunk route"),
+            }
+        }
+        ("DELETE", path) if path.starts_with("/api/kb/documents/") => {
+            let raw_id = &path["/api/kb/documents/".len()..];
+            handle_kb_delete_document(&mut guard, req, raw_id, now_s, now_ms)
+        }
+        ("POST", "/api/kb/ingest-folder") => {
+            handle_kb_ingest_folder(&mut guard, req, now_s, now_ms)
+        }
+        ("GET", "/api/kb/jobs") => handle_kb_list_jobs(&mut guard, req, now_s),
+        ("GET", "/api/kb/stats") => handle_kb_stats(&mut guard, req, now_s),
         ("POST", path) if path.starts_with("/api/conversations/") && path.ends_with("/rename") => {
             let conv_id = &path["/api/conversations/".len()..path.len() - "/rename".len()];
             handle_rename_conversation(&mut guard, req, conv_id, now_s, now_ms)
@@ -1192,11 +1211,6 @@ fn extract_json_object_raw(json: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Public crate wrapper around [`extract_json_object_raw`].
-pub(crate) fn extract_json_object_raw_pub(json: &str, key: &str) -> Option<String> {
-    extract_json_object_raw(json, key)
-}
-
 /// Extracts the raw JSON array slice for `key` (e.g. `"hits": [ ... ]`).
 fn extract_json_array_raw(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", escape_json(key));
@@ -1807,7 +1821,9 @@ fn artifacts_root_dir() -> PathBuf {
 
 pub(crate) fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return Some(url_decode(v));
         }
@@ -2178,6 +2194,292 @@ fn handle_memory_stats(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpR
             "{{\"conversation_count\":{conversation_count},\"message_count\":{message_count},\"total_tokens\":{total_tokens},\"fact_count\":{fact_count},\"disk_bytes\":{disk_bytes},\"budget_tokens\":{budget_tokens}}}"
         ),
     )
+}
+
+fn next_kb_trace(state: &mut AppState) -> (String, String) {
+    let seq = state.next_task_seq;
+    state.next_task_seq += 1;
+    (format!("tr-kb-{seq}"), format!("task-kb-{seq}"))
+}
+
+fn validate_kb_path_id(raw: &str, label: &str) -> Result<String, HttpResponse> {
+    let decoded = url_decode(raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || decoded.contains("..")
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+    {
+        return Err(HttpResponse::error_json(400, &format!("invalid {label}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn handle_kb_list_documents(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let mut parts = vec![format!("\"user_role\":\"{}\"", role_to_str(claims.role))];
+    for key in ["department", "classification", "search"] {
+        if let Some(val) = query_param(&req.query, key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("\"{key}\":\"{}\"", escape_json(&val)));
+        }
+    }
+    if let Some(limit) = query_param(&req.query, "limit").and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        parts.push(format!("\"limit\":{}", limit.clamp(1, 1000)));
+    }
+    if let Some(offset) =
+        query_param(&req.query, "offset").and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        parts.push(format!("\"offset\":{offset}"));
+    }
+
+    let args = format!("{{{}}}", parts.join(","));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "list_docs", &args);
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_kb_get_chunk(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    raw_chunk_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let doc_id = match validate_kb_path_id(raw_id, "document id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let chunk_id = match validate_kb_path_id(raw_chunk_id, "chunk id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let args = format!(
+        "{{\"user_role\":\"{}\",\"document_id\":\"{}\",\"chunk_id\":\"{}\"}}",
+        role_to_str(claims.role),
+        escape_json(&doc_id),
+        escape_json(&chunk_id)
+    );
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "get_chunk", &args);
+    if !ok {
+        return HttpResponse::json(500, result_json);
+    }
+
+    let chunk_obj = extract_json_object_raw(&result_json, "chunk");
+    let found = extract_json_bool(&result_json, "found") == Some(true);
+    if let Some(chunk) = chunk_obj {
+        HttpResponse::json(200, chunk)
+    } else if found {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::error_json(404, "chunk not found")
+    }
+}
+
+fn handle_kb_delete_document(
+    state: &mut AppState,
+    req: &HttpRequest,
+    raw_id: &str,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot delete KB documents");
+    }
+    let doc_id = match validate_kb_path_id(raw_id, "document id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let args = format!(
+        "{{\"user_role\":\"{}\",\"document_id\":\"{}\"}}",
+        role_to_str(claims.role),
+        escape_json(&doc_id)
+    );
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "delete_doc", &args);
+    let deleted = ok && extract_json_bool(&result_json, "deleted").unwrap_or(false);
+
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = if ok { "OK" } else { "ERROR" };
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "kb_document_deleted",
+        format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"document_id\":\"{}\",\"deleted\":{deleted},\"status\":\"{audit_status}\"}}",
+            escape_json(&claims.sub),
+            role_to_str(claims.role),
+            escape_json(&doc_id)
+        ),
+    );
+
+    if ok {
+        HttpResponse::json(
+            200,
+            format!(
+                "{{\"document_id\":\"{}\",\"deleted\":{deleted}}}",
+                escape_json(&doc_id)
+            ),
+        )
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_kb_ingest_folder(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot ingest KB folders");
+    }
+
+    let folder_path = match extract_json_string(&req.body, "folder_path") {
+        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        _ => return HttpResponse::error_json(400, "missing or empty 'folder_path'"),
+    };
+    let recursive = extract_json_bool(&req.body, "recursive").unwrap_or(true);
+    let embed = extract_json_bool(&req.body, "embed").unwrap_or(true);
+    let ocr_fallback = extract_json_bool(&req.body, "ocr_fallback").unwrap_or(true);
+
+    let mut parts = vec![
+        format!("\"user_role\":\"{}\"", role_to_str(claims.role)),
+        format!("\"folder_path\":\"{}\"", escape_json(&folder_path)),
+    ];
+    for key in ["department", "classification", "doc_type"] {
+        if let Some(val) = extract_json_string(&req.body, key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("\"{key}\":\"{}\"", escape_json(&val)));
+        }
+    }
+    let allowed_roles = extract_json_string_array(&req.body, "allowed_roles");
+    if !allowed_roles.is_empty() {
+        let joined = allowed_roles
+            .iter()
+            .map(|r| format!("\"{}\"", escape_json(r)))
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("\"allowed_roles\":[{joined}]"));
+    }
+    parts.push(format!("\"recursive\":{recursive}"));
+    parts.push(format!("\"embed\":{embed}"));
+    parts.push(format!("\"ocr_fallback\":{ocr_fallback}"));
+    if let Some(max_files) = extract_json_u64(&req.body, "max_files") {
+        parts.push(format!("\"max_files\":{}", max_files.clamp(1, 5000)));
+    }
+
+    let args = format!("{{{}}}", parts.join(","));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "ingest_folder", &args);
+
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = if ok { "OK" } else { "ERROR" };
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "kb_ingest_folder",
+        format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"folder_path\":\"{}\",\"status\":\"{audit_status}\"}}",
+            escape_json(&claims.sub),
+            role_to_str(claims.role),
+            escape_json(&folder_path)
+        ),
+    );
+
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        let lower = result_json.to_lowercase();
+        let status = if lower.contains("invalid")
+            || lower.contains("not found")
+            || lower.contains("does not exist")
+            || lower.contains("required")
+        {
+            400
+        } else {
+            500
+        };
+        HttpResponse::json(status, result_json)
+    }
+}
+
+fn handle_kb_list_jobs(state: &mut AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let mut parts = vec![format!("\"user_role\":\"{}\"", role_to_str(claims.role))];
+    if let Some(limit) = query_param(&req.query, "limit").and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        parts.push(format!("\"limit\":{}", limit.clamp(1, 500)));
+    }
+
+    let args = format!("{{{}}}", parts.join(","));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "list_jobs", &args);
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_kb_stats(state: &mut AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let args = format!("{{\"user_role\":\"{}\"}}", role_to_str(claims.role));
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "stats", &args);
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
 }
 
 fn handle_list_artifacts(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
@@ -2918,5 +3220,78 @@ mod tests {
         assert!(block.starts_with("[KB_CONTEXT]\n"));
         assert!(block.contains("[sop_pump.pdf · p.3 | ops | internal | c-01]"));
         assert!(block.chars().count() <= 220);
+    }
+
+    fn test_state_and_token(role: Role) -> (Arc<Mutex<AppState>>, String) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config/profiles/metal-24gb.yaml");
+        let profile =
+            lc_router::load_hardware_profile(&path).expect("metal-24gb profile should load");
+        let secret = b"test-secret-for-kb-routes-unit-tests".to_vec();
+        let now_s = current_unix_s();
+        let claims = JwtClaims::new("tester".to_string(), role, now_s + 3600);
+        let token = issue_jwt(&claims, &secret).expect("issue test jwt");
+        let state = Arc::new(Mutex::new(AppState::new(profile, secret)));
+        (state, token)
+    }
+
+    fn make_req(method: &str, path: &str, token: Option<&str>, body: &str) -> HttpRequest {
+        let mut headers = Vec::new();
+        if let Some(t) = token {
+            headers.push(("Authorization".to_string(), format!("Bearer {t}")));
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers,
+            body: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn kb_documents_requires_auth() {
+        let (state, _token) = test_state_and_token(Role::Reviewer);
+        let req = make_req("GET", "/api/kb/documents", None, "");
+        let resp = route_request(&state, &req);
+        assert_eq!(resp.status, 401);
+    }
+
+    #[test]
+    fn kb_mutating_routes_reject_reviewer_with_403() {
+        let (state, token) = test_state_and_token(Role::Reviewer);
+
+        let del_req = make_req("DELETE", "/api/kb/documents/doc-1", Some(&token), "");
+        let del_resp = route_request(&state, &del_req);
+        assert_eq!(del_resp.status, 403);
+
+        let ingest_req = make_req(
+            "POST",
+            "/api/kb/ingest-folder",
+            Some(&token),
+            r#"{"folder_path":"/tmp/docs"}"#,
+        );
+        let ingest_resp = route_request(&state, &ingest_req);
+        assert_eq!(ingest_resp.status, 403);
+    }
+
+    #[test]
+    fn kb_path_validation_rejects_traversal_and_encoded_slash() {
+        let (state, token) = test_state_and_token(Role::Engineer);
+
+        let chunk_req = make_req("GET", "/api/kb/documents/bad..id/chunk/c0", Some(&token), "");
+        let chunk_resp = route_request(&state, &chunk_req);
+        assert_eq!(chunk_resp.status, 400);
+
+        let del_req = make_req("DELETE", "/api/kb/documents/bad%2fid", Some(&token), "");
+        let del_resp = route_request(&state, &del_req);
+        assert_eq!(del_resp.status, 400);
+    }
+
+    #[test]
+    fn url_decode_handles_percent_escapes_safely() {
+        assert_eq!(url_decode("hello%20world"), "hello world");
+        assert_eq!(url_decode("a%2Fb"), "a/b");
+        assert_eq!(url_decode("bad%ZZ%2"), "bad%ZZ%2");
     }
 }
