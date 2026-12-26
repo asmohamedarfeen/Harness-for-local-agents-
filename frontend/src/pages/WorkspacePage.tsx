@@ -25,6 +25,7 @@ import {
   clearWorkspace,
   getWorkspace,
   getWorkspaceTree,
+  pickWorkspaceFolder,
   readWorkspaceFile,
   searchWorkspace,
   setWorkspace,
@@ -40,6 +41,8 @@ import type {
 
 export interface WorkspacePageProps {
   session: Session;
+  compact?: boolean;
+  onClose?: () => void;
   onWorkspaceChange?: (info: WorkspaceInfo) => void;
   onAskWorkbench?: (prompt: string) => void;
 }
@@ -93,6 +96,8 @@ function FolderIcon({ open, className = "w-3.5 h-3.5" }: { open?: boolean; class
 
 export function WorkspacePage({
   session,
+  compact = false,
+  onClose,
   onWorkspaceChange,
   onAskWorkbench,
 }: WorkspacePageProps) {
@@ -102,7 +107,22 @@ export function WorkspacePage({
     can_undo_count: 0,
   });
   const [folderInput, setFolderInput] = useState("");
+  const [showPathInput, setShowPathInput] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
   const [busyWorkspace, setBusyWorkspace] = useState(false);
+
+  // Guard async responses against stale state / unmounted component
+  const mountedRef = useRef(true);
+  const fileReqIdRef = useRef(0);
+  const treeReqIdRef = useRef(0);
+  const pathInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Sidebar state
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("files");
@@ -144,14 +164,18 @@ export function WorkspacePage({
   const hasRoot = Boolean(info.root);
 
   const showNotice = useCallback((tone: StatusNotice["tone"], text: string) => {
+    if (!mountedRef.current) return;
     setNotice({ tone, text });
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setNotice(null);
       noticeTimerRef.current = null;
-    }, tone === "error" ? 6000 : 3200);
+    }
+    if (tone !== "error") {
+      noticeTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setNotice(null);
+        noticeTimerRef.current = null;
+      }, 3200);
+    }
   }, []);
 
   useEffect(() => {
@@ -172,25 +196,46 @@ export function WorkspacePage({
 
   const loadDirectory = useCallback(
     async (dir = "") => {
-      setLoadingDirs((prev) => ({ ...prev, [dir]: true }));
+      const reqId = ++treeReqIdRef.current;
+      if (mountedRef.current) {
+        setLoadingDirs((prev) => ({ ...prev, [dir]: true }));
+      }
       try {
         const res = await getWorkspaceTree(dir, 1, session.token);
+        if (!mountedRef.current) return;
+        if (dir === "" && reqId !== treeReqIdRef.current) return;
         setDirEntries((prev) => ({
           ...prev,
           [dir]: sortEntries(Array.isArray(res.entries) ? res.entries : []),
         }));
       } catch (err) {
+        if (!mountedRef.current) return;
         showNotice("error", err instanceof Error ? err.message : "Failed to load folder tree.");
       } finally {
-        setLoadingDirs((prev) => ({ ...prev, [dir]: false }));
+        if (mountedRef.current) {
+          setLoadingDirs((prev) => ({ ...prev, [dir]: false }));
+        }
       }
     },
     [session.token, showNotice],
   );
 
+  const resetEditorState = useCallback(() => {
+    fileReqIdRef.current += 1;
+    setDirEntries({});
+    setExpandedDirs({});
+    setSearchResults(null);
+    setActivePath(null);
+    setContent("");
+    setSavedContent("");
+    setTruncated(false);
+    setHasBackup(false);
+  }, []);
+
   const refreshWorkspace = useCallback(async () => {
     try {
       const next = await getWorkspace(session.token);
+      if (!mountedRef.current) return;
       updateWorkspaceInfo(next);
       if (next.root) {
         setFolderInput(next.root);
@@ -200,6 +245,7 @@ export function WorkspacePage({
         setExpandedDirs({});
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Failed to load workspace status.");
     }
   }, [session.token, updateWorkspaceInfo, loadDirectory, showNotice]);
@@ -215,6 +261,44 @@ export function WorkspacePage({
     }
   }, [creatingFile]);
 
+  useEffect(() => {
+    if (showPathInput) {
+      pathInputRef.current?.focus();
+    }
+  }, [showPathInput]);
+
+  const handlePickFolder = async () => {
+    if (pickingFolder || busyWorkspace) return;
+    setPickingFolder(true);
+    try {
+      const res = await pickWorkspaceFolder(session.token);
+      if (!mountedRef.current) return;
+      if (res.cancelled || !res.root) return;
+      const next: WorkspaceInfo = {
+        root: res.root,
+        name: res.name,
+        can_undo_count: res.can_undo_count,
+      };
+      updateWorkspaceInfo(next);
+      setFolderInput(next.root || "");
+      setShowPathInput(false);
+      resetEditorState();
+      await loadDirectory("");
+      showNotice("success", `Opened ${next.name || next.root}`);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setShowPathInput(true);
+      showNotice(
+        "error",
+        err instanceof Error
+          ? `${err.message} — enter a path manually.`
+          : "Could not open native folder picker. Enter a path manually.",
+      );
+    } finally {
+      if (mountedRef.current) setPickingFolder(false);
+    }
+  };
+
   const handleSetFolder = async (e?: FormEvent) => {
     e?.preventDefault();
     const target = folderInput.trim();
@@ -225,22 +309,18 @@ export function WorkspacePage({
     setBusyWorkspace(true);
     try {
       const next = await setWorkspace(target, session.token);
+      if (!mountedRef.current) return;
       updateWorkspaceInfo(next);
       setFolderInput(next.root || target);
-      setDirEntries({});
-      setExpandedDirs({});
-      setSearchResults(null);
-      setActivePath(null);
-      setContent("");
-      setSavedContent("");
-      setTruncated(false);
-      setHasBackup(false);
+      setShowPathInput(false);
+      resetEditorState();
       await loadDirectory("");
       showNotice("success", `Workspace set to ${next.name || next.root}`);
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Could not open folder.");
     } finally {
-      setBusyWorkspace(false);
+      if (mountedRef.current) setBusyWorkspace(false);
     }
   };
 
@@ -248,21 +328,16 @@ export function WorkspacePage({
     setBusyWorkspace(true);
     try {
       await clearWorkspace(session.token);
+      if (!mountedRef.current) return;
       updateWorkspaceInfo({ root: null, name: null, can_undo_count: 0 });
       setFolderInput("");
-      setDirEntries({});
-      setExpandedDirs({});
-      setSearchResults(null);
-      setActivePath(null);
-      setContent("");
-      setSavedContent("");
-      setTruncated(false);
-      setHasBackup(false);
+      resetEditorState();
       showNotice("info", "Workspace cleared.");
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Failed to clear workspace.");
     } finally {
-      setBusyWorkspace(false);
+      if (mountedRef.current) setBusyWorkspace(false);
     }
   };
 
@@ -270,6 +345,7 @@ export function WorkspacePage({
     setBusyWorkspace(true);
     try {
       const next = await getWorkspace(session.token);
+      if (!mountedRef.current) return;
       updateWorkspaceInfo(next);
       if (next.root) {
         const openDirs = Object.keys(expandedDirs).filter((k) => expandedDirs[k]);
@@ -277,9 +353,10 @@ export function WorkspacePage({
         showNotice("info", "Workspace refreshed.");
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Failed to refresh workspace.");
     } finally {
-      setBusyWorkspace(false);
+      if (mountedRef.current) setBusyWorkspace(false);
     }
   };
 
@@ -291,9 +368,11 @@ export function WorkspacePage({
         );
         if (!proceed) return;
       }
+      const reqId = ++fileReqIdRef.current;
       setLoadingFile(true);
       try {
         const res = await readWorkspaceFile(relPath, session.token);
+        if (!mountedRef.current || reqId !== fileReqIdRef.current) return;
         setActivePath(res.path);
         setContent(res.content);
         setSavedContent(res.content);
@@ -307,9 +386,12 @@ export function WorkspacePage({
           textareaRef.current.scrollLeft = 0;
         }
       } catch (err) {
+        if (!mountedRef.current || reqId !== fileReqIdRef.current) return;
         showNotice("error", err instanceof Error ? err.message : `Could not open ${relPath}`);
       } finally {
-        setLoadingFile(false);
+        if (mountedRef.current && reqId === fileReqIdRef.current) {
+          setLoadingFile(false);
+        }
       }
     },
     [activePath, content, savedContent, session.token, showNotice],
@@ -332,19 +414,22 @@ export function WorkspacePage({
     setSaving(true);
     try {
       const res = await writeWorkspaceFile(activePath, content, session.token);
+      if (!mountedRef.current) return;
       setSavedContent(content);
       setSizeBytes(res.size_bytes);
       setHasBackup(Boolean(res.has_backup));
       const updated = await getWorkspace(session.token);
+      if (!mountedRef.current) return;
       updateWorkspaceInfo(updated);
       showNotice(
         "success",
         `Saved ${res.path} (${formatBytes(res.size_bytes)})${res.backed_up ? " · backup created" : ""}`,
       );
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Failed to save file.");
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }, [activePath, content, saving, truncated, session.token, updateWorkspaceInfo, showNotice]);
 
@@ -354,6 +439,7 @@ export function WorkspacePage({
     if (!rel) return;
     try {
       await writeWorkspaceFile(rel, "", session.token);
+      if (!mountedRef.current) return;
       setNewFilePath("");
       setCreatingFile(false);
       await loadDirectory("");
@@ -364,9 +450,11 @@ export function WorkspacePage({
       }
       await openFile(rel);
       const updated = await getWorkspace(session.token);
+      if (!mountedRef.current) return;
       updateWorkspaceInfo(updated);
       showNotice("success", `Created ${rel}`);
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Could not create file.");
     }
   };
@@ -376,7 +464,9 @@ export function WorkspacePage({
     setUndoing(true);
     try {
       const res = await undoWorkspace(targetPath, session.token);
+      if (!mountedRef.current) return;
       const updated = await getWorkspace(session.token);
+      if (!mountedRef.current) return;
       updateWorkspaceInfo(updated);
       if (res.restored && res.path) {
         showNotice("success", `Restored previous version of ${res.path}`);
@@ -388,9 +478,10 @@ export function WorkspacePage({
         showNotice("info", "No backup available to restore.");
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Undo failed.");
     } finally {
-      setUndoing(false);
+      if (mountedRef.current) setUndoing(false);
     }
   };
 
@@ -401,11 +492,13 @@ export function WorkspacePage({
     setSearching(true);
     try {
       const res = await searchWorkspace(q, undefined, session.token);
+      if (!mountedRef.current) return;
       setSearchResults(Array.isArray(res.matches) ? res.matches : []);
     } catch (err) {
+      if (!mountedRef.current) return;
       showNotice("error", err instanceof Error ? err.message : "Search failed.");
     } finally {
-      setSearching(false);
+      if (mountedRef.current) setSearching(false);
     }
   };
 
@@ -414,12 +507,14 @@ export function WorkspacePage({
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void handleSave();
+        if (activePath && !truncated && content !== savedContent) {
+          void handleSave();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSave]);
+  }, [handleSave, activePath, truncated, content, savedContent]);
 
   const handleEditorScroll = (e: UIEvent<HTMLTextAreaElement>) => {
     if (gutterRef.current) {
@@ -472,79 +567,154 @@ export function WorkspacePage({
   }, [dirEntries, expandedDirs]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#fafafa] text-[#09090b]">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#fafafa] text-[#09090b]">
       {/* Top Folder Bar */}
-      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[#e4e4e7] bg-white px-4 py-2.5">
-        <form onSubmit={(e) => void handleSetFolder(e)} className="flex min-w-[240px] flex-1 items-center gap-2">
-          <div className="relative flex-1">
-            <input
-              type="text"
-              value={folderInput}
-              onChange={(e) => setFolderInput(e.target.value)}
-              placeholder="D:\project or /Users/.../project"
-              aria-label="Workspace folder path"
-              className="h-8 w-full rounded-md border border-[#e4e4e7] bg-[#fafafa] px-2.5 font-mono text-[12px] text-[#09090b] placeholder:text-[#a1a1aa] focus:border-[#09090b] focus:bg-white focus:outline-none"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={busyWorkspace}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[#09090b] px-3 text-[12px] font-medium text-white transition hover:bg-[#27272a] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Set Folder
-          </button>
-        </form>
-
-        <button
-          type="button"
-          onClick={() => void handleClearWorkspace()}
-          disabled={busyWorkspace || !hasRoot}
-          className="inline-flex h-8 items-center rounded-md px-2.5 text-[12px] font-medium text-[#52525b] transition hover:bg-[#f4f4f5] hover:text-[#09090b] disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          Clear
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void handleRefreshAll()}
-          disabled={busyWorkspace || !hasRoot}
-          title="Refresh workspace tree"
-          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#52525b] transition hover:bg-[#f4f4f5] hover:text-[#09090b] disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <RefreshIcon className={`h-3.5 w-3.5 ${busyWorkspace ? "animate-spin" : ""}`} />
-          <span className="hidden sm:inline">Refresh</span>
-        </button>
-
-        {hasRoot ? (
-          <Badge tone="green" dot title={`Active root: ${info.root}`}>
-            Auto R/W
-          </Badge>
-        ) : (
-          <Badge tone="neutral" dot>
-            No folder
-          </Badge>
-        )}
-
-        {info.can_undo_count > 0 && (
+      <header
+        className={`flex shrink-0 flex-wrap items-center gap-2 border-b border-[#e4e4e7] bg-white ${
+          compact ? "px-3 py-2" : "px-4 py-2.5"
+        }`}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
             type="button"
-            onClick={() => void handleUndo(undefined)}
-            disabled={undoing}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#09090b] transition hover:bg-[#f4f4f5] disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => void handlePickFolder()}
+            disabled={pickingFolder || busyWorkspace}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[#09090b] px-3 text-[12px] font-medium text-white transition hover:bg-[#27272a] disabled:cursor-not-allowed disabled:opacity-60"
           >
-            <UndoIcon className="h-3.5 w-3.5" />
-            Undo Last
-            <span className="rounded bg-[#f4f4f5] px-1.5 py-0.5 font-mono text-[10.5px] text-[#52525b]">
-              {info.can_undo_count}
-            </span>
+            <FolderIcon className="h-3.5 w-3.5" />
+            <span>{pickingFolder ? "Opening…" : "Open Folder"}</span>
           </button>
-        )}
+
+          {hasRoot && (
+            <span
+              title={info.root || ""}
+              className="hidden min-w-0 truncate font-mono text-[12px] font-medium text-[#09090b] sm:inline"
+            >
+              {info.name || info.root}
+            </span>
+          )}
+
+          {hasRoot ? (
+            <Badge tone="green" dot title={`Active root: ${info.root}`}>
+              Auto R/W
+            </Badge>
+          ) : (
+            <Badge tone="neutral" dot>
+              No folder
+            </Badge>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowPathInput((v) => !v)}
+            className="shrink-0 rounded px-1.5 py-1 text-[11.5px] font-medium text-[#71717a] transition hover:bg-[#f4f4f5] hover:text-[#09090b]"
+          >
+            {showPathInput ? "Hide path" : "Enter path"}
+          </button>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {info.can_undo_count > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleUndo(undefined)}
+              disabled={undoing}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#09090b] transition hover:bg-[#f4f4f5] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <UndoIcon className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Undo Last</span>
+              <span className="rounded bg-[#f4f4f5] px-1.5 py-0.5 font-mono text-[10.5px] text-[#52525b]">
+                {info.can_undo_count}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleRefreshAll()}
+            disabled={busyWorkspace || !hasRoot}
+            title="Refresh workspace tree"
+            aria-label="Refresh workspace tree"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#e4e4e7] bg-white px-2 text-[12px] font-medium text-[#52525b] transition hover:bg-[#f4f4f5] hover:text-[#09090b] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <RefreshIcon className={`h-3.5 w-3.5 ${busyWorkspace ? "animate-spin" : ""}`} />
+            {!compact && <span className="hidden sm:inline">Refresh</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleClearWorkspace()}
+            disabled={busyWorkspace || !hasRoot}
+            className="inline-flex h-8 items-center rounded-md px-2 text-[12px] font-medium text-[#52525b] transition hover:bg-[#f4f4f5] hover:text-[#09090b] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Clear
+          </button>
+
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close workspace drawer"
+              title="Close (Esc)"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#e4e4e7] bg-white text-[#52525b] transition hover:bg-[#f4f4f5] hover:text-[#09090b]"
+            >
+              <CloseIcon className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </header>
+
+      {/* Toggleable Inline Path Fallback Input */}
+      {showPathInput && (
+        <form
+          onSubmit={(e) => void handleSetFolder(e)}
+          className="flex shrink-0 items-center gap-2 border-b border-[#e4e4e7] bg-[#fafafa] px-3 py-2"
+        >
+          <input
+            ref={pathInputRef}
+            type="text"
+            value={folderInput}
+            onChange={(e) => setFolderInput(e.target.value)}
+            placeholder="D:\project or /Users/.../project"
+            aria-label="Workspace folder path"
+            className="h-8 min-w-0 flex-1 rounded-md border border-[#e4e4e7] bg-white px-2.5 font-mono text-[12px] text-[#09090b] placeholder:text-[#a1a1aa] focus:border-[#09090b] focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={busyWorkspace || !folderInput.trim()}
+            className="inline-flex h-8 shrink-0 items-center rounded-md bg-[#09090b] px-3 text-[12px] font-medium text-white transition hover:bg-[#27272a] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Set Path
+          </button>
+        </form>
+      )}
+
+      {/* Dismissible Inline Error Bar */}
+      {notice?.tone === "error" && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-3 py-1.5 text-[12px] text-[#991b1b]"
+        >
+          <span className="min-w-0 truncate">{notice.text}</span>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            onClick={() => setNotice(null)}
+            className="shrink-0 rounded p-0.5 text-[#991b1b] hover:bg-[#fecaca]/60"
+          >
+            <CloseIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Split Body */}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
         {/* Left Sidebar */}
-        <aside className="flex max-h-64 w-full shrink-0 flex-col border-b border-[#e4e4e7] bg-white md:max-h-none md:w-72 md:border-r md:border-b-0">
+        <aside
+          className={`flex w-full shrink-0 flex-col border-b border-[#e4e4e7] bg-white md:max-h-none md:border-r md:border-b-0 ${
+            compact ? "max-h-56 md:w-60" : "max-h-64 md:w-72"
+          }`}
+        >
           {/* Tabs */}
           <div className="flex shrink-0 border-b border-[#e4e4e7] px-2 pt-2">
             <button
@@ -827,9 +997,26 @@ export function WorkspacePage({
               </div>
               <h2 className="text-[14px] font-semibold text-[#09090b]">No workspace folder selected</h2>
               <p className="mt-1 max-w-sm text-[12.5px] text-[#71717a]">
-                Enter an absolute local directory path in the top bar and click{" "}
-                <span className="font-medium text-[#09090b]">Set Folder</span> to browse, search, and edit files locally with automatic backup/undo.
+                Open a local project folder to browse, search, and edit files with automatic backup and undo.
               </p>
+              <div className="mt-4 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handlePickFolder()}
+                  disabled={pickingFolder || busyWorkspace}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#09090b] px-3.5 text-[12px] font-medium text-white transition hover:bg-[#27272a] disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <FolderIcon className="h-3.5 w-3.5" />
+                  <span>{pickingFolder ? "Opening…" : "Open Folder"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPathInput(true)}
+                  className="inline-flex h-8 items-center rounded-md border border-[#e4e4e7] bg-white px-3 text-[12px] font-medium text-[#52525b] transition hover:bg-[#f4f4f5] hover:text-[#09090b]"
+                >
+                  Enter path
+                </button>
+              </div>
             </div>
           ) : loadingFile ? (
             <div className="flex flex-1 items-center justify-center text-[12.5px] text-[#71717a]">
@@ -877,16 +1064,14 @@ export function WorkspacePage({
             </div>
           )}
 
-          {/* Status / Toast Bar */}
-          {notice && (
+          {/* Status / Toast Bar (success/info; errors render under header) */}
+          {notice && notice.tone !== "error" && (
             <div
               role="status"
               className={`flex shrink-0 items-center justify-between gap-2 border-t px-4 py-1.5 text-[12px] ${
-                notice.tone === "error"
-                  ? "border-[#fecaca] bg-[#fef2f2] text-[#991b1b]"
-                  : notice.tone === "success"
-                    ? "border-[#bbf7d0] bg-[#f0fdf4] text-[#166534]"
-                    : "border-[#e4e4e7] bg-[#fafafa] text-[#52525b]"
+                notice.tone === "success"
+                  ? "border-[#bbf7d0] bg-[#f0fdf4] text-[#166534]"
+                  : "border-[#e4e4e7] bg-[#fafafa] text-[#52525b]"
               }`}
             >
               <span className="truncate">{notice.text}</span>

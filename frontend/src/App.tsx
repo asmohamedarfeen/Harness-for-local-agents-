@@ -8,7 +8,6 @@ import { ModelsPage } from "./pages/ModelsPage";
 import { OcrPage } from "./pages/OcrPage";
 import { SandboxPage } from "./pages/SandboxPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
-import { WorkspacePage } from "./pages/WorkspacePage";
 import {
   getHealth,
   getNetworkStatus,
@@ -88,7 +87,6 @@ export function App() {
       if (e.key === "4") setActiveView("sandbox");
       if (e.key === "5") setActiveView("models");
       if (e.key === "6") setActiveView("audit");
-      if (e.key === "7") setActiveView("workspace");
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -139,7 +137,8 @@ export function App() {
             session={session}
             onRefreshNetwork={() => void refreshStatus()}
             onNavigate={setActiveView}
-            workspaceName={workspaceInfo?.name ?? null}
+            workspaceInfo={workspaceInfo}
+            onWorkspaceChange={setWorkspaceInfo}
             prefillPrompt={prefillPrompt}
             onConsumePrefill={() => setPrefillPrompt(null)}
           />
@@ -154,13 +153,6 @@ export function App() {
           <OcrPage session={session} onAskWorkbench={handleAskWorkbench} />
         )}
         {activeView === "sandbox" && <SandboxPage session={session} />}
-        {activeView === "workspace" && (
-          <WorkspacePage
-            session={session}
-            onWorkspaceChange={setWorkspaceInfo}
-            onAskWorkbench={handleAskWorkbench}
-          />
-        )}
         {activeView === "models" && <ModelsPage />}
         {activeView === "audit" && <AuditPage session={session} />}
       </AppLayout>

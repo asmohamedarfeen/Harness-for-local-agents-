@@ -325,6 +325,14 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         return HttpResponse::no_content().with_cors_origin(cors_origin);
     }
 
+    // Handle native folder picker outside `state.lock()` so health polling stays responsive.
+    if req.method == "POST" && req.path == "/api/workspace/pick" {
+        let now_s = current_unix_s();
+        let now_ms = current_unix_ms();
+        return crate::workspace::handle_pick_workspace_unlocked(state, req, now_s, now_ms)
+            .with_cors_origin(cors_origin);
+    }
+
     let mut guard = match state.lock() {
         Ok(g) => g,
         Err(_) => {

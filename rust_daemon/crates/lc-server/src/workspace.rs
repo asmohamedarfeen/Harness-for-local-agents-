@@ -5,11 +5,13 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use lc_core::{escape_json, LcError, TraceContext};
 use lc_policy::Role;
 
-use crate::auth::{extract_json_string, extract_json_u64, role_to_str};
+use crate::auth::{extract_json_string, extract_json_u64, role_to_str, JwtClaims};
 use crate::routes::{query_param, require_auth, HttpRequest, HttpResponse};
 use crate::AppState;
 
@@ -816,6 +818,224 @@ pub(crate) fn handle_set_workspace(
             escape_json(&name)
         ),
     )
+}
+
+/// Opens the OS-native "Open Folder" dialog and returns the selected path,
+/// or `Ok(None)` if the user cancelled.
+pub fn pick_folder_native() -> Result<Option<String>, LcError> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select Workspace Folder'; $d.ShowNewFolderButton = $true; $d.AutoUpgradeEnabled = $true; $owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .map_err(|e| LcError::Io(format!("failed to launch folder picker: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(LcError::Io(if stderr.is_empty() {
+                "folder picker exited with an error".into()
+            } else {
+                format!("folder picker failed: {stderr}")
+            }));
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("osascript")
+            .args([
+                "-e",
+                "try",
+                "-e",
+                "POSIX path of (choose folder with prompt \"Select Workspace Folder\")",
+                "-e",
+                "on error",
+                "-e",
+                "return \"\"",
+                "-e",
+                "end try",
+            ])
+            .output()
+            .map_err(|e| LcError::Io(format!("failed to launch folder picker: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(LcError::Io(if stderr.is_empty() {
+                "folder picker exited with an error".into()
+            } else {
+                format!("folder picker failed: {stderr}")
+            }));
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path))
+        }
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            (
+                "zenity",
+                &[
+                    "--file-selection",
+                    "--directory",
+                    "--title=Select Workspace Folder",
+                ],
+            ),
+            ("kdialog", &["--getexistingdirectory", "."]),
+        ];
+        for (cmd, args) in candidates {
+            match Command::new(cmd).args(*args).output() {
+                Ok(output) => {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !output.status.success() || path.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(LcError::Io(format!(
+                        "failed to launch folder picker '{cmd}': {e}"
+                    )));
+                }
+            }
+        }
+        Err(LcError::Io(
+            "no native folder picker found; enter path manually".into(),
+        ))
+    }
+}
+
+fn apply_picked_folder(
+    state: &mut AppState,
+    claims: &JwtClaims,
+    picked: Result<Option<String>, LcError>,
+    now_ms: u64,
+) -> HttpResponse {
+    match picked {
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
+        Ok(None) => {
+            let count = state.workspace_backups.len();
+            match &state.workspace_root {
+                Some(root) => {
+                    let root_str = display_path(root);
+                    let name = folder_name(root);
+                    HttpResponse::json(
+                        200,
+                        format!(
+                            "{{\"cancelled\":true,\"root\":\"{}\",\"name\":\"{}\",\"can_undo_count\":{count}}}",
+                            escape_json(&root_str),
+                            escape_json(&name)
+                        ),
+                    )
+                }
+                None => HttpResponse::json(
+                    200,
+                    format!(
+                        "{{\"cancelled\":true,\"root\":null,\"name\":null,\"can_undo_count\":{count}}}"
+                    ),
+                ),
+            }
+        }
+        Ok(Some(raw_path)) => {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return apply_picked_folder(state, claims, Ok(None), now_ms);
+            }
+            let canonical = match fs::canonicalize(trimmed) {
+                Ok(p) if p.is_dir() => p,
+                Ok(_) => return HttpResponse::error_json(400, "path is not a directory"),
+                Err(e) => {
+                    return HttpResponse::error_json(400, &format!("invalid workspace path: {e}"))
+                }
+            };
+            let root_str = display_path(&canonical);
+            let name = folder_name(&canonical);
+            state.workspace_root = Some(canonical);
+            state.workspace_backups.clear();
+
+            let ctx = TraceContext::new("workspace", "open");
+            state.append_audit(
+                &ctx,
+                now_ms,
+                "workspace_opened",
+                format!(
+                    "{{\"actor\":\"{}\",\"role\":\"{}\",\"root\":\"{}\"}}",
+                    escape_json(&claims.sub),
+                    role_to_str(claims.role),
+                    escape_json(&root_str)
+                ),
+            );
+
+            HttpResponse::json(
+                200,
+                format!(
+                    "{{\"cancelled\":false,\"root\":\"{}\",\"name\":\"{}\",\"can_undo_count\":0}}",
+                    escape_json(&root_str),
+                    escape_json(&name)
+                ),
+            )
+        }
+    }
+}
+
+/// Handles `POST /api/workspace/pick` with an already-locked [`AppState`].
+pub fn handle_pick_workspace(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !matches!(claims.role, Role::Admin | Role::Engineer) {
+        return HttpResponse::error_json(403, "admin or engineer role required to pick workspace");
+    }
+    let picked = pick_folder_native();
+    apply_picked_folder(state, &claims, picked, now_ms)
+}
+
+/// Handles `POST /api/workspace/pick` without holding the `AppState` mutex
+/// while the blocking native OS folder dialog is open.
+pub fn handle_pick_workspace_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = {
+        let guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+        };
+        match require_auth(&guard, req, now_s) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        }
+    };
+    if !matches!(claims.role, Role::Admin | Role::Engineer) {
+        return HttpResponse::error_json(403, "admin or engineer role required to pick workspace");
+    }
+
+    // Drop the lock while the blocking OS dialog is displayed so `/api/health` stays responsive.
+    let picked = pick_folder_native();
+
+    let mut guard = match state.lock() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+    };
+    apply_picked_folder(&mut guard, &claims, picked, now_ms)
 }
 
 pub(crate) fn handle_clear_workspace(

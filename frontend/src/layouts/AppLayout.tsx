@@ -30,23 +30,6 @@ interface AppLayoutProps {
   children: ReactNode;
 }
 
-function WorkspaceIcon({ className = "w-4 h-4" }: { className?: string }) {
-  return (
-    <svg
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-    </svg>
-  );
-}
-
 const NAV_ITEMS: Array<{
   id: AppView;
   label: string;
@@ -57,7 +40,6 @@ const NAV_ITEMS: Array<{
   { id: "knowledge", label: "Knowledge", icon: KnowledgeIcon, shortcut: "2" },
   { id: "ocr", label: "OCR Studio", icon: ScanIcon, shortcut: "3" },
   { id: "sandbox", label: "Sandbox", icon: SandboxIcon, shortcut: "4" },
-  { id: "workspace", label: "Workspace", icon: WorkspaceIcon, shortcut: "7" },
   { id: "models", label: "Models", icon: ModelsIcon, shortcut: "5" },
   { id: "audit", label: "Audit", icon: AuditIcon, shortcut: "6" },
 ];

@@ -1,6 +1,6 @@
 export type UserRole = "engineer" | "admin" | "reviewer";
 
-export type AppView = "workbench" | "knowledge" | "ocr" | "sandbox" | "models" | "audit" | "workspace";
+export type AppView = "workbench" | "knowledge" | "ocr" | "sandbox" | "models" | "audit";
 
 export type TaskMode = "request_review" | "plan" | "sandbox_auto";
 
@@ -294,6 +294,10 @@ export interface WorkspaceInfo {
   root: string | null;
   name: string | null;
   can_undo_count: number;
+}
+
+export interface WorkspacePickResponse extends WorkspaceInfo {
+  cancelled: boolean;
 }
 
 export interface WorkspaceTreeEntry {

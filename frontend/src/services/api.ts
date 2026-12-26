@@ -21,6 +21,7 @@ import type {
   WorkerResponse,
   WorkspaceFileResponse,
   WorkspaceInfo,
+  WorkspacePickResponse,
   WorkspaceSearchResponse,
   WorkspaceTreeResponse,
   WorkspaceUndoResponse,
@@ -598,6 +599,13 @@ export function setWorkspace(path: string, token?: string): Promise<WorkspaceInf
     method: "POST",
     token: resolveToken(token),
     body: { path },
+  });
+}
+
+export function pickWorkspaceFolder(token?: string): Promise<WorkspacePickResponse> {
+  return request<WorkspacePickResponse>("/api/workspace/pick", {
+    method: "POST",
+    token: resolveToken(token),
   });
 }
 
