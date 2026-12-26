@@ -398,6 +398,7 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("GET", "/api/workspace") => crate::workspace::handle_get_workspace(&guard, req, now_s),
         ("POST", "/api/workspace") => crate::workspace::handle_set_workspace(&mut guard, req, now_s, now_ms),
         ("DELETE", "/api/workspace") => crate::workspace::handle_clear_workspace(&mut guard, req, now_s),
+        ("GET", "/api/workspace/browse") => crate::workspace::handle_browse_folders(&guard, req, now_s),
         ("GET", "/api/workspace/tree") => crate::workspace::handle_workspace_tree(&guard, req, now_s),
         ("GET", "/api/workspace/file") => crate::workspace::handle_workspace_read_file(&guard, req, now_s),
         ("POST", "/api/workspace/file") => crate::workspace::handle_workspace_write_file(&mut guard, req, now_s, now_ms),

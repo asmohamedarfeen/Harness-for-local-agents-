@@ -4,6 +4,15 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1] - 2026-12-26
+
+### Fixed
+- **Workspace & Folder Opening (`bugfix/open-folder`):**
+  - Fixed Windows native folder picker in `lc-server` (`pick_folder_native()`): added `CREATE_NO_WINDOW`, properly shown/activated owner form, and process timeout cleanup (`wait_child_with_timeout`) so `powershell.exe` never hangs invisibly or orphans.
+  - Added `can_undo_count` to `POST /api/workspace` response for consistent `WorkspaceInfo` contract.
+  - Added `GET /api/workspace/browse` (`handle_browse_folders`) for instant in-app local directory browsing (quick locations, drives, parent navigation, subfolder listing).
+  - Updated `WorkbenchPage` **Open Folder** button to open the workspace drawer immediately (no 15s/60s hang), with `Native Picker`, in-app local folder browser, and manual path input all accessible in one place, plus `AbortController` timeout cleanup in `pickWorkspaceFolder`.
+
 ## [3.0.0] - 2026-12-26
 
 ### Added

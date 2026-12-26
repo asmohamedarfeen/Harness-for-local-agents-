@@ -5,8 +5,9 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use lc_core::{escape_json, LcError, TraceContext};
 use lc_policy::Role;
@@ -813,23 +814,63 @@ pub(crate) fn handle_set_workspace(
     HttpResponse::json(
         200,
         format!(
-            "{{\"root\":\"{}\",\"name\":\"{}\"}}",
+            "{{\"root\":\"{}\",\"name\":\"{}\",\"can_undo_count\":0}}",
             escape_json(&root_str),
             escape_json(&name)
         ),
     )
 }
 
+/// Runs a spawned native picker process with a timeout, killing it on timeout
+/// so orphaned dialog processes cannot accumulate.
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::Output, LcError> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| LcError::Io(format!("failed reading folder picker output: {e}")));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(LcError::Io("folder picker timed out".into()));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LcError::Io(format!("failed waiting on folder picker: {e}")));
+            }
+        }
+    }
+}
+
 /// Opens the OS-native "Open Folder" dialog and returns the selected path,
 /// or `Ok(None)` if the user cancelled.
 pub fn pick_folder_native() -> Result<Option<String>, LcError> {
+    let picker_timeout = Duration::from_secs(60);
+
     #[cfg(windows)]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select Workspace Folder'; $d.ShowNewFolderButton = $true; $d.AutoUpgradeEnabled = $true; $owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
-        let output = Command::new("powershell")
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $owner = New-Object System.Windows.Forms.Form; $owner.StartPosition = 'Manual'; $owner.Location = New-Object System.Drawing.Point(-32000, -32000); $owner.Size = New-Object System.Drawing.Size(1, 1); $owner.ShowInTaskbar = $false; $owner.TopMost = $true; $owner.Show(); $owner.Activate(); $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select Workspace Folder'; $d.ShowNewFolderButton = $true; $d.AutoUpgradeEnabled = $true; try { if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath } } finally { $owner.Close(); $owner.Dispose() }";
+        let child = Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| LcError::Io(format!("failed to launch folder picker: {e}")))?;
+        let output = wait_child_with_timeout(child, picker_timeout)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(LcError::Io(if stderr.is_empty() {
@@ -1053,6 +1094,126 @@ pub(crate) fn handle_clear_workspace(
     state.workspace_root = None;
     state.workspace_backups.clear();
     HttpResponse::json(200, "{\"cleared\":true}")
+}
+
+/// Lists local directories for the in-app folder browser (`GET /api/workspace/browse?path=...`).
+pub(crate) fn handle_browse_folders(
+    state: &AppState,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !matches!(claims.role, Role::Admin | Role::Engineer) {
+        return HttpResponse::error_json(403, "admin or engineer role required to browse folders");
+    }
+
+    let raw_path = query_param(&req.query, "path")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    if raw_path.is_empty() {
+        let mut roots: Vec<(String, String)> = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            let p = display_path(&cwd);
+            let label = format!("Current ({})", folder_name(&cwd));
+            roots.push((label, p));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+        {
+            if home.is_dir() {
+                let p = display_path(&home);
+                if !roots.iter().any(|(_, existing)| existing == &p) {
+                    roots.push((format!("Home ({})", folder_name(&home)), p));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            for letter in b'A'..=b'Z' {
+                let drive = format!("{}:\\", letter as char);
+                let path = Path::new(&drive);
+                if path.exists() && !roots.iter().any(|(_, existing)| existing == &drive) {
+                    roots.push((drive.clone(), drive));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if !roots.iter().any(|(_, existing)| existing == "/") {
+                roots.push(("/".to_string(), "/".to_string()));
+            }
+        }
+
+        let items: Vec<String> = roots
+            .into_iter()
+            .map(|(name, path)| {
+                format!(
+                    "{{\"name\":\"{}\",\"path\":\"{}\"}}",
+                    escape_json(&name),
+                    escape_json(&path)
+                )
+            })
+            .collect();
+        return HttpResponse::json(
+            200,
+            format!("{{\"current\":null,\"parent\":null,\"dirs\":[{}]}}", items.join(",")),
+        );
+    }
+
+    let canonical = match fs::canonicalize(&raw_path) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => return HttpResponse::error_json(400, "path is not a directory"),
+        Err(e) => return HttpResponse::error_json(400, &format!("invalid folder path: {e}")),
+    };
+
+    let current_str = display_path(&canonical);
+    let parent_json = match canonical.parent() {
+        Some(p) if !display_path(p).is_empty() && display_path(p) != current_str => {
+            format!("\"{}\"", escape_json(&display_path(p)))
+        }
+        _ => "null".to_string(),
+    };
+
+    let mut dirs: Vec<(String, String)> = Vec::new();
+    if let Ok(read_dir) = fs::read_dir(&canonical) {
+        for entry in read_dir.flatten() {
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let full = display_path(&entry.path());
+                    dirs.push((name, full));
+                }
+            }
+        }
+    }
+    dirs.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    dirs.truncate(200);
+
+    let items: Vec<String> = dirs
+        .into_iter()
+        .map(|(name, path)| {
+            format!(
+                "{{\"name\":\"{}\",\"path\":\"{}\"}}",
+                escape_json(&name),
+                escape_json(&path)
+            )
+        })
+        .collect();
+
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"current\":\"{}\",\"parent\":{parent_json},\"dirs\":[{}]}}",
+            escape_json(&current_str),
+            items.join(",")
+        ),
+    )
 }
 
 pub(crate) fn handle_workspace_tree(

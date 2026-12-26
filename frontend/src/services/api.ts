@@ -22,6 +22,7 @@ import type {
   WorkspaceFileResponse,
   WorkspaceInfo,
   WorkspacePickResponse,
+  BrowseFoldersResponse,
   WorkspaceSearchResponse,
   WorkspaceTreeResponse,
   WorkspaceUndoResponse,
@@ -92,6 +93,7 @@ interface RequestOptions {
   token?: string | null;
   body?: unknown;
   rawText?: boolean;
+  signal?: AbortSignal;
 }
 
 let onUnauthorized: (() => void) | null = null;
@@ -107,7 +109,7 @@ function handleUnauthorizedIfNeeded(status: number, hadToken: boolean): void {
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const { method = "GET", token = null, body = null, rawText = false } = opts;
+  const { method = "GET", token = null, body = null, rawText = false, signal } = opts;
   const headers: Record<string, string> = {};
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -120,6 +122,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     method,
     headers,
     body: body !== null && body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
 
   if (!response.ok) {
@@ -602,9 +605,32 @@ export function setWorkspace(path: string, token?: string): Promise<WorkspaceInf
   });
 }
 
-export function pickWorkspaceFolder(token?: string): Promise<WorkspacePickResponse> {
-  return request<WorkspacePickResponse>("/api/workspace/pick", {
-    method: "POST",
+export async function pickWorkspaceFolder(token?: string): Promise<WorkspacePickResponse> {
+  const controller = new AbortController();
+  const timeoutMs = 62000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await request<WorkspacePickResponse>("/api/workspace/pick", {
+      method: "POST",
+      token: resolveToken(token),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("Folder picker timed out");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function browseFolders(path?: string, token?: string): Promise<BrowseFoldersResponse> {
+  const params = new URLSearchParams();
+  if (path) params.set("path", path);
+  const qs = params.toString();
+  return request<BrowseFoldersResponse>(`/api/workspace/browse${qs ? `?${qs}` : ""}`, {
+    method: "GET",
     token: resolveToken(token),
   });
 }

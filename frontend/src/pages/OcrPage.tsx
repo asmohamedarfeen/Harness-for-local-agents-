@@ -8,6 +8,7 @@ import type { OcrDocumentResult, OcrPageResult, Session } from "../types/api";
 interface OcrPageProps {
   session: Session;
   onAskWorkbench: (prompt: string) => void;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 interface TileRect {
@@ -121,7 +122,7 @@ function dedupeTags(lists: Array<string[] | undefined>): string[] {
   return out;
 }
 
-export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
+export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -159,6 +160,10 @@ export function OcrPage({ session, onAskWorkbench }: OcrPageProps) {
   const [routeSelectable, setRouteSelectable] = useState(true);
   const [routeTable, setRouteTable] = useState(false);
   const [routeDecision, setRouteDecision] = useState<{ engine?: string; escalate_vlm?: boolean } | null>(null);
+
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
 
   useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
 

@@ -43,7 +43,7 @@ import {
   getConversation,
   listArtifacts,
   listMemoryFacts,
-  pickWorkspaceFolder,
+  runWorker,
   streamAgentRun,
   streamChat,
   undoTask,
@@ -77,6 +77,8 @@ export interface WorkbenchPageProps {
   onWorkspaceChange?: (info: WorkspaceInfo) => void;
   prefillPrompt?: string | null;
   onConsumePrefill?: () => void;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 interface AttachedImage {
@@ -86,6 +88,7 @@ interface AttachedImage {
   dataUrl: string;
   base64: string;
   isHeic: boolean;
+  isPdf: boolean;
 }
 
 const MODES: Array<{ value: TaskMode; label: string }> = [
@@ -133,6 +136,9 @@ const isImageFile = (f: File) =>
   f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(f.name);
 const isHeicFile = (f: File) =>
   f.type === "image/heic" || f.type === "image/heif" || /\.(heic|heif)$/i.test(f.name);
+const isPdfFile = (f: File) =>
+  f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+const isAttachableFile = (f: File) => isImageFile(f) || isPdfFile(f);
 const newConversationId = () =>
   `conv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const formatBytes = (b: number) =>
@@ -244,6 +250,7 @@ function readAttachedImage(file: File): Promise<AttachedImage> {
         dataUrl,
         base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
         isHeic: isHeicFile(file),
+        isPdf: isPdfFile(file),
       });
     };
     reader.readAsDataURL(file);
@@ -257,6 +264,8 @@ export function WorkbenchPage({
   onWorkspaceChange,
   prefillPrompt,
   onConsumePrefill,
+  isActive = true,
+  onBusyChange,
 }: WorkbenchPageProps) {
   const isReviewer = session.role === "reviewer";
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -282,7 +291,8 @@ export function WorkbenchPage({
 
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [pickingFolder, setPickingFolder] = useState(false);
+  const [workspaceInitialShowPathInput, setWorkspaceInitialShowPathInput] = useState(false);
+  const [workspaceFallbackReason, setWorkspaceFallbackReason] = useState<string | null>(null);
   const [memoryRefreshSignal, setMemoryRefreshSignal] = useState(0);
   const [pinnedFactsCount, setPinnedFactsCount] = useState(0);
   const [conversationSummary, setConversationSummary] = useState("");
@@ -454,6 +464,10 @@ export function WorkbenchPage({
   }, [prefillPrompt, onConsumePrefill]);
 
   useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
+  useEffect(() => {
     if (!busy) return;
     const t0 = Date.now();
     setElapsedSec(0);
@@ -472,10 +486,21 @@ export function WorkbenchPage({
 
   const latestLen = turns.length ? turns[turns.length - 1].content.length : 0;
   useEffect(() => {
-    if (busy && stickRef.current) {
-      threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    if (!isActive) return;
+    if ((busy || turns.length > 0) && stickRef.current) {
+      if (busy) {
+        const scrollToBottom = () => {
+          window.scrollTo({
+            top: document.documentElement.scrollHeight,
+            behavior: "auto",
+          });
+        };
+        requestAnimationFrame(scrollToBottom);
+      } else {
+        threadEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      }
     }
-  }, [busy, turns.length, latestLen]);
+  }, [isActive, busy, turns.length, latestLen]);
 
   function copyText(key: string, value: string) {
     if (!value) return;
@@ -486,26 +511,30 @@ export function WorkbenchPage({
   }
 
   async function addImageFiles(files: FileList | File[]) {
-    const list = Array.from(files).filter(isImageFile);
+    const list = Array.from(files).filter(isAttachableFile);
     if (!list.length) return;
     setError("");
-    const oversized = list.find((f) => f.size > 8 * 1024 * 1024);
+    const oversized = list.find((f) => f.size > 16 * 1024 * 1024);
     if (oversized) {
-      setError(`"${oversized.name}" exceeds the 8 MB limit.`);
+      setError(`"${oversized.name}" exceeds the 16 MB limit.`);
       return;
     }
     try {
       const converted = await Promise.all(list.map(readAttachedImage));
       setImages((prev) => [...prev, ...converted].slice(0, 4));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to attach image.");
+      setError(err instanceof Error ? err.message : "Failed to attach file.");
     }
   }
 
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
     if (isReviewer || busy) return;
     const files = Array.from(e.clipboardData?.items || [])
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .filter(
+        (item) =>
+          item.kind === "file" &&
+          (item.type.startsWith("image/") || item.type === "application/pdf"),
+      )
       .map((item) => item.getAsFile())
       .filter((f): f is File => f !== null);
     if (files.length) {
@@ -642,10 +671,16 @@ export function WorkbenchPage({
 
   async function submitTask() {
     const cleanPrompt =
-      prompt.trim() || (images.length > 0 ? "Analyze the attached image carefully." : "");
+      prompt.trim() ||
+      (images.length > 0
+        ? images.some((i) => i.isPdf)
+          ? "Analyze the attached PDF document carefully."
+          : "Analyze the attached image carefully."
+        : "");
     if (!cleanPrompt || isReviewer || busy) return;
     const attached = [...images];
-    const runAgentMode = agentMode && attached.length === 0;
+    const hasRawImages = attached.some((i) => !i.isPdf);
+    const runAgentMode = agentMode && !hasRawImages;
     const assistantId = `a-${Date.now() + 1}`;
     const promptPreview =
       cleanPrompt.length > 140 ? `${cleanPrompt.slice(0, 140)}…` : cleanPrompt;
@@ -1101,10 +1136,55 @@ export function WorkbenchPage({
     };
 
     try {
+      let finalPrompt = cleanPrompt;
+      const pdfAttachments = attached.filter((a) => a.isPdf);
+      if (pdfAttachments.length > 0) {
+        setLivePhase("Reading PDF…");
+        const pdfSections: string[] = [];
+        for (const pdf of pdfAttachments) {
+          const ocrRes = await runWorker(session.token, {
+            worker: "ocr",
+            action: "inspect_pdf",
+            args: {
+              pdf_b64: pdf.base64,
+              filename: pdf.name,
+              task: "Extract all text accurately",
+              max_pages: 10,
+              dpi: 150,
+            },
+          });
+          const payload = (ocrRes.result ?? {}) as {
+            text?: string;
+            pages?: Array<{ page?: number; page_num?: number; text?: string }>;
+          };
+          const extracted =
+            typeof payload.text === "string" && payload.text.trim()
+              ? payload.text.trim()
+              : Array.isArray(payload.pages)
+                ? payload.pages
+                    .map((p, idx) => {
+                      const pNo = p.page ?? p.page_num ?? idx + 1;
+                      const body = String(p.text || "").trim();
+                      return body ? `## Page ${pNo}\n${body}` : "";
+                    })
+                    .filter(Boolean)
+                    .join("\n\n")
+                : "";
+          pdfSections.push(
+            extracted
+              ? `[Attached PDF: ${pdf.name}]\n${extracted}`
+              : `[Attached PDF: ${pdf.name} — no text could be extracted]`,
+          );
+        }
+        finalPrompt = `${cleanPrompt}\n\n${pdfSections.join("\n\n")}`;
+        setLivePhase("Routing…");
+      }
+
+      const imagePayloads = attached.filter((i) => !i.isPdf).map((i) => i.base64);
       if (runAgentMode) {
         await streamAgentRun(
           session.token,
-          { prompt: cleanPrompt, mode, conversation_id: conversationId },
+          { prompt: finalPrompt, mode, conversation_id: conversationId },
           onEvent,
           controller.signal,
         );
@@ -1112,9 +1192,9 @@ export function WorkbenchPage({
         await streamChat(
           session.token,
           {
-            prompt: cleanPrompt,
+            prompt: finalPrompt,
             conversation_id: conversationId,
-            images: attached.map((i) => i.base64),
+            images: imagePayloads,
             has_image_or_pdf: attached.length > 0,
           },
           onEvent,
@@ -1187,7 +1267,7 @@ export function WorkbenchPage({
   }
 
   useEffect(() => {
-    if (!workspaceOpen) return;
+    if (!isActive || !workspaceOpen) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         setWorkspaceOpen(false);
@@ -1195,7 +1275,7 @@ export function WorkbenchPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [workspaceOpen]);
+  }, [isActive, workspaceOpen]);
 
   const workspaceHasRoot = Boolean(workspaceInfo?.root);
   const workspaceDisplayName =
@@ -1204,25 +1284,10 @@ export function WorkbenchPage({
       ? workspaceInfo.root.split(/[/\\]/).filter(Boolean).pop() || workspaceInfo.root
       : null);
 
-  async function handleOpenFolderClick() {
-    if (workspaceHasRoot) {
-      setWorkspaceOpen((v) => !v);
-      return;
-    }
-    if (pickingFolder) return;
-    setPickingFolder(true);
-    try {
-      const res = await pickWorkspaceFolder(session.token);
-      if (!res.cancelled && res.root) {
-        onWorkspaceChange?.(res);
-        setWorkspaceOpen(true);
-      }
-    } catch {
-      // Fallback for headless/non-GUI environments: open drawer so user can enter a path manually.
-      setWorkspaceOpen(true);
-    } finally {
-      setPickingFolder(false);
-    }
+  function handleOpenFolderClick() {
+    setWorkspaceInitialShowPathInput(false);
+    setWorkspaceFallbackReason(null);
+    setWorkspaceOpen((v) => !v);
   }
 
   async function handleDownload(item: ArtifactItem) {
@@ -1524,13 +1589,13 @@ export function WorkbenchPage({
 
       {/* Conversation Thread */}
       {turns.length > 0 && (
-        <section className="space-y-4" aria-label="Conversation">
+        <section className="space-y-2.5" aria-label="Conversation">
           {turns.map((turn) => {
             if (turn.role === "user") {
               return (
                 <div
                   key={turn.id}
-                  className="ml-auto max-w-[82%] rounded-xl border border-[#e4e4e7]/80 bg-[#ededf0] px-4 py-2.5 text-[13.5px] leading-relaxed text-[#09090b]"
+                  className="ml-auto max-w-[82%] rounded-xl border border-[#e4e4e7]/80 bg-[#ededf0] px-3 py-1.5 text-[13px] leading-snug text-[#09090b]"
                 >
                   {turn.images && turn.images.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap gap-1.5">
@@ -1802,7 +1867,7 @@ export function WorkbenchPage({
               </article>
             );
           })}
-          <div ref={threadEndRef} className="h-1" />
+          <div ref={threadEndRef} className="h-3 scroll-mb-32" />
         </section>
       )}
 
@@ -1832,9 +1897,9 @@ export function WorkbenchPage({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*,.heic,.heif"
+          accept="image/*,.heic,.heif,.pdf,application/pdf"
           multiple
-          aria-label="Upload image"
+          aria-label="Attach image or PDF"
           className="hidden"
           onChange={(e) => {
             if (e.target.files?.length) {
@@ -1851,7 +1916,11 @@ export function WorkbenchPage({
                 key={img.id}
                 className="flex items-center gap-2 rounded-lg border border-[#e4e4e7] bg-white p-1 pr-2 shadow-[0_1px_2px_rgba(9,9,11,0.04)]"
               >
-                {img.isHeic ? (
+                {img.isPdf ? (
+                  <div className="font-mono-data flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[#fef2f2] text-[9.5px] font-semibold text-[#991b1b]">
+                    PDF
+                  </div>
+                ) : img.isHeic ? (
                   <div className="font-mono-data flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[#0f1115] text-[9.5px] font-semibold text-[#38bdf8]">
                     HEIC
                   </div>
@@ -1868,6 +1937,11 @@ export function WorkbenchPage({
                   </div>
                   <div className="font-mono-data flex items-center gap-1 text-[10px] text-[#71717a]">
                     <span>{formatBytes(img.sizeBytes)}</span>
+                    {img.isPdf && (
+                      <span className="rounded bg-[#fef2f2] px-1 text-[9px] font-medium text-[#991b1b]">
+                        PDF
+                      </span>
+                    )}
                     {img.isHeic && (
                       <span className="rounded bg-[#eff6ff] px-1 text-[9px] font-medium text-[#1d4ed8]">
                         HEIC→PNG
@@ -1904,11 +1978,12 @@ export function WorkbenchPage({
           placeholder={
             isReviewer ? "Read-only reviewer session" : "Ask a task, paste or drop an image…"
           }
-          className="w-full resize-none overflow-y-auto bg-white px-4 pt-2.5 pb-2 text-[13.5px] leading-relaxed text-[#09090b] placeholder-[#71717a] outline-none disabled:cursor-not-allowed disabled:bg-[#fafafa] disabled:text-[#71717a]"
+          className="block w-full resize-none bg-white px-3 py-1 text-[13px] leading-[22px] text-[#09090b] placeholder-[#71717a] outline-none disabled:cursor-not-allowed disabled:bg-[#fafafa] disabled:text-[#71717a]"
           style={{
-            height: prompt ? undefined : "40px",
-            minHeight: "40px",
-            maxHeight: "220px",
+            height: prompt ? undefined : "30px",
+            minHeight: "30px",
+            maxHeight: "200px",
+            overflowY: prompt ? "auto" : "hidden",
           }}
         />
 
@@ -1918,7 +1993,7 @@ export function WorkbenchPage({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e4e4e7] bg-[#fafafa] px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-1 border-t border-[#e4e4e7] bg-[#fafafa] px-2 py-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <div
               role="group"
@@ -1967,8 +2042,8 @@ export function WorkbenchPage({
               type="button"
               disabled={isReviewer || busy}
               onClick={() => fileInputRef.current?.click()}
-              aria-label="Attach image"
-              title="Attach image or HEIC"
+              aria-label="Attach image or PDF"
+              title="Attach image, HEIC, or PDF"
               className={`btn-press inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11.5px] ${
                 images.length > 0
                   ? "border-[#bfdbfe] bg-[#eff6ff] font-medium text-[#1d4ed8]"
@@ -1986,15 +2061,14 @@ export function WorkbenchPage({
 
             <button
               type="button"
-              disabled={pickingFolder}
-              aria-pressed={workspaceHasRoot ? workspaceOpen : undefined}
-              onClick={() => void handleOpenFolderClick()}
+              aria-pressed={workspaceOpen}
+              onClick={handleOpenFolderClick}
               title={
                 workspaceHasRoot
                   ? `Active workspace: ${workspaceInfo?.root ?? workspaceDisplayName} (toggle Files & Editor)`
                   : "Open a local project folder"
               }
-              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors disabled:opacity-60 ${
+              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors ${
                 workspaceHasRoot
                   ? workspaceOpen
                     ? "border-[#09090b] bg-[#09090b] font-medium text-white"
@@ -2021,11 +2095,9 @@ export function WorkbenchPage({
                 <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
               </svg>
               <span className="max-w-[140px] truncate">
-                {pickingFolder
-                  ? "Opening…"
-                  : workspaceHasRoot
-                    ? `Folder: ${workspaceDisplayName}`
-                    : "Open Folder"}
+                {workspaceHasRoot
+                  ? `Folder: ${workspaceDisplayName}`
+                  : "Open Folder"}
               </span>
             </button>
           </div>
@@ -2182,6 +2254,8 @@ export function WorkbenchPage({
             <WorkspacePage
               session={session}
               compact
+              initialShowPathInput={workspaceInitialShowPathInput}
+              initialError={workspaceFallbackReason}
               onClose={() => setWorkspaceOpen(false)}
               onWorkspaceChange={onWorkspaceChange}
               onAskWorkbench={(nextPrompt) => {
