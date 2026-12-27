@@ -36,7 +36,7 @@ import {
 } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import { MemoryDrawer } from "../components/MemoryDrawer";
-import { RunTracePanel } from "../components/RunTracePanel";
+import { formatRunError, RunTracePanel } from "../components/RunTracePanel";
 import {
   cancelTask,
   compactConversation,
@@ -96,6 +96,16 @@ interface AttachedImage {
   base64: string;
   isHeic: boolean;
   isPdf: boolean;
+}
+
+interface LastRunSnapshot {
+  prompt: string;
+  images: AttachedImage[];
+  mode: TaskMode;
+  agentMode: boolean;
+  useKb: boolean;
+  kbDepartment: string;
+  attachedFolder: string | null;
 }
 
 const MODES: Array<{ value: TaskMode; label: string }> = [
@@ -244,6 +254,84 @@ function makeTraceEvent(
   };
 }
 
+const GENERIC_CITATION_WORDS = new Set([
+  "policy",
+  "document",
+  "documents",
+  "pdf",
+  "insurance",
+  "endt",
+  "endorsement",
+  "copy",
+  "final",
+  "draft",
+  "file",
+  "report",
+  "data",
+  "info",
+  "note",
+  "notes",
+  "page",
+  "pages",
+  "scan",
+  "scanned",
+  "signed",
+  "latest",
+  "updated",
+  "version",
+  "rev",
+  "with",
+  "from",
+  "that",
+  "this",
+  "for",
+  "and",
+  "the",
+]);
+
+function partitionKbCitations(
+  citations: KbCitation[],
+  answerContent: string,
+): { cited: KbCitation[]; retrieved: KbCitation[] } {
+  const cited: KbCitation[] = [];
+  const retrieved: KbCitation[] = [];
+  const lowerAnswer = (answerContent || "").toLowerCase();
+
+  if (!lowerAnswer.trim()) {
+    return { cited, retrieved: citations };
+  }
+
+  citations.forEach((cite, idx) => {
+    const rawName = (cite.filename || cite.document_id || "").trim();
+    const lowerName = rawName.toLowerCase();
+    const stem = lowerName
+      .replace(/\.[a-z0-9]{1,8}$/i, "")
+      .replace(/[_\-.]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const isIndexCited = lowerAnswer.includes(`[${idx + 1}]`);
+    const isFilenameCited =
+      lowerName.length > 0 &&
+      (lowerAnswer.includes(lowerName) || lowerAnswer.includes(`[${lowerName}]`));
+    const isStemCited = stem.length >= 4 && lowerAnswer.includes(stem);
+    const isWordCited = stem.split(/\s+/).some((word) => {
+      if (word.length < 4) return false;
+      if (/^\d+$/.test(word)) return false;
+      if (GENERIC_CITATION_WORDS.has(word)) return false;
+      return lowerAnswer.includes(word);
+    });
+
+    if (isIndexCited || isFilenameCited || isStemCited || isWordCited) {
+      cited.push(cite);
+    } else {
+      retrieved.push(cite);
+    }
+  });
+
+  return { cited, retrieved };
+}
+
 function getArtifactIcon(name: string) {
   const lower = name.toLowerCase();
   if (lower.endsWith(".xlsx") || lower.endsWith(".csv")) return TableIcon;
@@ -348,10 +436,12 @@ export function WorkbenchPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rawTurns, setRawTurns] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [expandedRetrieved, setExpandedRetrieved] = useState<Record<string, boolean>>({});
   const [confirmUndoTaskId, setConfirmUndoTaskId] = useState<string | null>(null);
   const [undoBusyTaskId, setUndoBusyTaskId] = useState<string | null>(null);
   const [undoneTaskIds, setUndoneTaskIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
+  const [lastRunSnapshot, setLastRunSnapshot] = useState<LastRunSnapshot | null>(null);
 
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [artifactsRefreshing, setArtifactsRefreshing] = useState(false);
@@ -792,18 +882,39 @@ export function WorkbenchPage({
     }
   }
 
-  async function submitTask() {
+  function handleRetryLastRun() {
+    if (!lastRunSnapshot || isReviewer || busy) return;
+    void submitTask(lastRunSnapshot);
+  }
+
+  async function submitTask(override?: LastRunSnapshot) {
+    const sourcePrompt = override ? override.prompt : prompt;
+    const sourceImages = override ? override.images : images;
+    const sourceMode = override ? override.mode : mode;
+    const sourceAgentMode = override ? override.agentMode : agentMode;
+    const sourceUseKb = override ? override.useKb : useKb;
+    const sourceKbDepartment = override ? override.kbDepartment : kbDepartment;
     const cleanPrompt =
-      prompt.trim() ||
-      (images.length > 0
-        ? images.some((i) => i.isPdf)
+      sourcePrompt.trim() ||
+      (sourceImages.length > 0
+        ? sourceImages.some((i) => i.isPdf)
           ? "Analyze the attached PDF document carefully."
           : "Analyze the attached image carefully."
         : "");
     if (!cleanPrompt || isReviewer || busy) return;
-    const attached = [...images];
+    const attached = [...sourceImages];
+    const snapshot: LastRunSnapshot = {
+      prompt: cleanPrompt,
+      images: attached,
+      mode: sourceMode,
+      agentMode: sourceAgentMode,
+      useKb: sourceUseKb,
+      kbDepartment: sourceKbDepartment,
+      attachedFolder: override ? override.attachedFolder : (workspaceInfo?.root ?? null),
+    };
+    setLastRunSnapshot(snapshot);
     const hasRawImages = attached.some((i) => !i.isPdf);
-    const runAgentMode = agentMode && !hasRawImages;
+    const runAgentMode = sourceAgentMode && !hasRawImages;
     const assistantId = `a-${Date.now() + 1}`;
     const promptPreview =
       cleanPrompt.length > 140 ? `${cleanPrompt.slice(0, 140)}…` : cleanPrompt;
@@ -811,7 +922,7 @@ export function WorkbenchPage({
       turnId: assistantId,
       promptPreview,
       agentMode: runAgentMode,
-      mode,
+      mode: sourceMode,
       stage: "routing",
       currentStep: runAgentMode ? 0 : 1,
       maxSteps: runAgentMode ? 6 : 1,
@@ -833,8 +944,10 @@ export function WorkbenchPage({
     stickRef.current = true;
     writeSavedConversationId(conversationId);
     setError("");
-    setPrompt("");
-    setImages([]);
+    if (!override) {
+      setPrompt("");
+      setImages([]);
+    }
     setConfirmUndoTaskId(null);
     setActiveModel("");
     setActiveTurnId(assistantId);
@@ -1150,6 +1263,7 @@ export function WorkbenchPage({
         }));
       } else if (name === "model_error") {
         const msg = String(payload.error || "Local model error");
+        const formattedErr = formatRunError(msg);
         traceError = msg;
         setError(msg);
         patchTrace(assistantId, (prev) => ({
@@ -1157,13 +1271,29 @@ export function WorkbenchPage({
           stage: "error",
           error: msg,
           isThinkingOpen: false,
-          events: [...prev.events, makeTraceEvent(atSec, "model_error", msg, "red")],
+          events: [
+            ...prev.events,
+            makeTraceEvent(atSec, "model_error", formattedErr.title, "red"),
+          ],
         }));
       } else if (name === "task_completed") {
         traceFinalized = true;
         const now = Date.now();
         const dur = atSec;
         const cancelled = Boolean(payload.cancelled);
+        const completedError =
+          typeof payload.error === "string" && payload.error.trim()
+            ? payload.error.trim()
+            : "";
+        const completedFailed = Boolean(payload.failed) || Boolean(completedError);
+        const effectiveError =
+          !cancelled && (traceError || completedError || completedFailed)
+            ? traceError || completedError || "The task ended with an error."
+            : "";
+        if (effectiveError) {
+          traceError = effectiveError;
+          setError(effectiveError);
+        }
         const tokensOut =
           typeof payload.tokens_out === "number" && Number.isFinite(payload.tokens_out)
             ? payload.tokens_out
@@ -1189,7 +1319,7 @@ export function WorkbenchPage({
           promptEvalNs !== undefined ? Math.round(promptEvalNs / 1e6) : undefined;
         const evalDurationMs =
           evalDurationNs !== undefined ? Math.round(evalDurationNs / 1e6) : undefined;
-        const finalStage: RunStage = cancelled ? "stopped" : traceError ? "error" : "done";
+        const finalStage: RunStage = cancelled ? "stopped" : effectiveError ? "error" : "done";
         setTurns((prev) =>
           prev.map((t) =>
             t.id === assistantId
@@ -1233,15 +1363,16 @@ export function WorkbenchPage({
                   "task_completed",
                   cancelled
                     ? "cancelled"
-                    : traceError
+                    : effectiveError
                       ? "completed with error"
                       : summaryParts.join(" · "),
-                  cancelled ? "yellow" : traceError ? "red" : "green",
+                  cancelled ? "yellow" : effectiveError ? "red" : "green",
                 ),
               ];
           return {
             ...prev,
             stage: finalStage,
+            error: effectiveError || prev.error,
             durationSec: dur,
             loadDurationMs: loadDurationMs ?? prev.loadDurationMs,
             promptEvalMs: promptEvalMs ?? prev.promptEvalMs,
@@ -1337,10 +1468,10 @@ export function WorkbenchPage({
           session.token,
           {
             prompt: finalPrompt,
-            mode,
+            mode: sourceMode,
             conversation_id: conversationId,
-            use_kb: useKb,
-            kb_department: kbDepartment || undefined,
+            use_kb: sourceUseKb,
+            kb_department: sourceUseKb && sourceKbDepartment ? sourceKbDepartment : undefined,
           },
           onEvent,
           controller.signal,
@@ -1353,8 +1484,8 @@ export function WorkbenchPage({
             conversation_id: conversationId,
             images: imagePayloads,
             has_image_or_pdf: attached.length > 0,
-            use_kb: useKb,
-            kb_department: kbDepartment || undefined,
+            use_kb: sourceUseKb,
+            kb_department: sourceUseKb && sourceKbDepartment ? sourceKbDepartment : undefined,
           },
           onEvent,
           controller.signal,
@@ -1365,6 +1496,7 @@ export function WorkbenchPage({
       const isAbort = (err as { name?: string }).name === "AbortError";
       if (!isAbort) {
         const msg = err instanceof Error ? err.message : "Streaming request failed.";
+        const formattedErr = formatRunError(msg);
         setError(msg);
         if (!traceFinalized) {
           traceFinalized = true;
@@ -1374,7 +1506,7 @@ export function WorkbenchPage({
             error: msg,
             durationSec: dur,
             isThinkingOpen: false,
-            events: [...prev.events, makeTraceEvent(dur, "error", msg, "red")],
+            events: [...prev.events, makeTraceEvent(dur, "error", formattedErr.title, "red")],
           }));
         }
       } else if (!traceFinalized) {
@@ -1672,22 +1804,76 @@ export function WorkbenchPage({
         </div>
       )}
 
-      {error && (
-        <div
-          role="alert"
-          className="flex items-start justify-between gap-3 rounded-md border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2 text-[12.5px] text-[#991b1b]"
-        >
-          <span className="min-w-0">{error}</span>
-          <button
-            type="button"
-            onClick={() => setError("")}
-            aria-label="Dismiss error"
-            className="btn-press shrink-0 rounded p-0.5 text-[#991b1b] hover:bg-[#fecaca]/60"
-          >
-            <CloseIcon className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+      {error &&
+        (() => {
+          const formattedErr = formatRunError(error);
+          return (
+            <div
+              role="alert"
+              className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-[12.5px] text-[#991b1b] space-y-2"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-semibold leading-snug">{formattedErr.title}</div>
+                  <p className="mt-0.5 text-[12px] leading-snug text-[#991b1b]/90">
+                    {formattedErr.summary}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {lastRunSnapshot && !busy && !isReviewer && (
+                    <button
+                      type="button"
+                      onClick={handleRetryLastRun}
+                      className="btn-press inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#991b1b] hover:bg-[#fee2e2]"
+                    >
+                      <RefreshIcon className="h-3 w-3" />
+                      <span>Retry</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setError("")}
+                    aria-label="Dismiss error"
+                    className="btn-press shrink-0 rounded p-0.5 text-[#991b1b] hover:bg-[#fecaca]/60"
+                  >
+                    <CloseIcon className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              {formattedErr.details && (
+                <details className="rounded border border-[#fecaca]/80 bg-white/75">
+                  <summary className="cursor-pointer select-none px-2.5 py-1 text-[11px] font-medium text-[#991b1b]/90 hover:text-[#991b1b]">
+                    Technical details
+                  </summary>
+                  <div className="border-t border-[#fecaca]/60 px-2.5 py-2 space-y-1.5">
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => copyText("top-error-details", formattedErr.details!)}
+                        className="btn-press inline-flex items-center gap-1 rounded border border-[#fecaca] bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#991b1b] hover:bg-[#fef2f2]"
+                      >
+                        {copiedKey === "top-error-details" ? (
+                          <>
+                            <CheckIcon className="h-3 w-3 text-[#166534]" />
+                            <span className="text-[#166534]">Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <CopyIcon className="h-3 w-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <pre className="font-mono-data max-h-[160px] overflow-y-auto whitespace-pre-wrap break-all text-[10.5px] leading-relaxed text-[#7f1d1d]">
+                      {formattedErr.details}
+                    </pre>
+                  </div>
+                </details>
+              )}
+            </div>
+          );
+        })()}
 
       {/* Sleek Empty State (ZERO filler prose) */}
       {turns.length === 0 && (
@@ -2023,7 +2209,144 @@ export function WorkbenchPage({
                 )}
 
                 {/* Response Body */}
-                <div className="px-4 py-4">
+                <div className="px-4 py-4 space-y-3">
+                  {!turn.streaming &&
+                    turnTrace?.stage === "error" &&
+                    (() => {
+                      const formattedErr = formatRunError(
+                        turnTrace.error || error || "Run failed.",
+                      );
+                      const completedTools = (turn.toolCalls ?? []).filter(
+                        (tc) => tc.ok === true,
+                      ).length;
+                      const savedFiles = turnTrace.filesWritten ?? [];
+                      const hasPartialProgress =
+                        completedTools > 0 || savedFiles.length > 0 || Boolean(turn.hasArtifacts);
+                      const canRetryTurn = Boolean(lastRunSnapshot && !busy && !isReviewer);
+                      const detailCopyKey = `err-${turn.id}`;
+
+                      return (
+                        <div className="space-y-2.5">
+                          {hasPartialProgress && (
+                            <div className="rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3.5 py-2.5 text-[12px] text-[#92400e] space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold">
+                                  Partial progress saved before error
+                                </span>
+                                {canRetryTurn && (
+                                  <button
+                                    type="button"
+                                    onClick={handleRetryLastRun}
+                                    className="btn-press inline-flex items-center gap-1 rounded-md border border-[#f59e0b]/40 bg-white px-2 py-0.5 text-[11px] font-medium text-[#92400e] hover:bg-[#fef3c7]"
+                                  >
+                                    <RefreshIcon className="h-3 w-3" />
+                                    <span>Retry</span>
+                                  </button>
+                                )}
+                              </div>
+                              <p className="text-[11.5px] leading-snug text-[#92400e]/90">
+                                {completedTools > 0 && (
+                                  <span>
+                                    {completedTools}{" "}
+                                    {completedTools === 1 ? "tool call" : "tool calls"} completed
+                                  </span>
+                                )}
+                                {completedTools > 0 && savedFiles.length > 0 && " · "}
+                                {savedFiles.length > 0 && (
+                                  <span>
+                                    {savedFiles.length}{" "}
+                                    {savedFiles.length === 1 ? "file" : "files"} saved
+                                  </span>
+                                )}
+                                {completedTools === 0 &&
+                                  savedFiles.length === 0 &&
+                                  turn.hasArtifacts && <span>Generated artifacts were saved.</span>}
+                              </p>
+                              {savedFiles.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                  {savedFiles.map((filePath) => {
+                                    const baseName =
+                                      filePath.split(/[/\\]/).pop() || filePath;
+                                    return (
+                                      <span
+                                        key={filePath}
+                                        title={filePath}
+                                        className="font-mono-data inline-flex items-center gap-1 rounded border border-[#fde68a] bg-white px-2 py-[1px] text-[10.5px] text-[#78350f]"
+                                      >
+                                        <FileTextIcon className="h-3 w-3 shrink-0 text-[#b45309]" />
+                                        <span className="max-w-[200px] truncate">
+                                          {baseName}
+                                        </span>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div
+                            role="alert"
+                            className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-[12px] text-[#991b1b] space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="font-semibold leading-snug">
+                                  {formattedErr.title}
+                                </div>
+                                <p className="mt-0.5 text-[11.5px] leading-snug text-[#991b1b]/90">
+                                  {formattedErr.summary}
+                                </p>
+                              </div>
+                              {canRetryTurn && !hasPartialProgress && (
+                                <button
+                                  type="button"
+                                  onClick={handleRetryLastRun}
+                                  className="btn-press shrink-0 inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-white px-2.5 py-1 text-[11px] font-medium text-[#991b1b] hover:bg-[#fee2e2]"
+                                >
+                                  <RefreshIcon className="h-3 w-3" />
+                                  <span>Retry</span>
+                                </button>
+                              )}
+                            </div>
+                            {formattedErr.details && (
+                              <details className="rounded border border-[#fecaca]/80 bg-white/75">
+                                <summary className="cursor-pointer select-none px-2.5 py-1 text-[10.5px] font-medium text-[#991b1b]/90 hover:text-[#991b1b]">
+                                  Technical details
+                                </summary>
+                                <div className="border-t border-[#fecaca]/60 px-2.5 py-2 space-y-1.5">
+                                  <div className="flex justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        copyText(detailCopyKey, formattedErr.details!)
+                                      }
+                                      className="btn-press inline-flex items-center gap-1 rounded border border-[#fecaca] bg-white px-2 py-0.5 text-[10px] font-medium text-[#991b1b] hover:bg-[#fef2f2]"
+                                    >
+                                      {copiedKey === detailCopyKey ? (
+                                        <>
+                                          <CheckIcon className="h-2.5 w-2.5 text-[#166534]" />
+                                          <span className="text-[#166534]">Copied</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <CopyIcon className="h-2.5 w-2.5" />
+                                          <span>Copy</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <pre className="font-mono-data max-h-[160px] overflow-y-auto whitespace-pre-wrap break-all text-[10.5px] leading-relaxed text-[#7f1d1d]">
+                                    {formattedErr.details}
+                                  </pre>
+                                </div>
+                              </details>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                   {!turn.content && turn.streaming ? (
                     <div className="flex items-center gap-2 text-[12.5px] text-[#71717a]">
                       <span>
@@ -2031,7 +2354,7 @@ export function WorkbenchPage({
                       </span>
                       <span className="streaming-cursor" aria-hidden="true" />
                     </div>
-                  ) : showRaw ? (
+                  ) : !turn.content && turnTrace?.stage === "error" ? null : showRaw ? (
                     <pre className="font-mono-data overflow-x-auto whitespace-pre-wrap rounded-lg border border-[#e4e4e7] bg-[#fafafa] p-3 text-[12px] leading-relaxed text-[#27272a]">
                       {turn.content}
                       {turn.streaming && (
@@ -2047,12 +2370,20 @@ export function WorkbenchPage({
                           aria-hidden="true"
                         />
                       )}
-                      {turn.kbCitations && turn.kbCitations.length > 0 && (
-                        <div
-                          aria-label="Knowledge Base citations"
-                          className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[#f4f4f5] pt-2.5"
-                        >
-                          {turn.kbCitations.map((cite, citeIdx) => {
+                      {turn.kbCitations &&
+                        turn.kbCitations.length > 0 &&
+                        (() => {
+                          const { cited, retrieved } = partitionKbCitations(
+                            turn.kbCitations,
+                            turn.content,
+                          );
+                          const isRetrievedOpen = Boolean(expandedRetrieved[turn.id]);
+                          const renderChip = (
+                            cite: KbCitation,
+                            citeIdx: number,
+                            dotClass: string,
+                            keyPrefix: string,
+                          ) => {
                             const name = cite.filename || cite.document_id || "source";
                             const label =
                               typeof cite.page_no === "number"
@@ -2065,7 +2396,7 @@ export function WorkbenchPage({
                             const tooltip = scoreText ? `${label} (${scoreText})` : label;
                             return (
                               <button
-                                key={`${cite.document_id}-${cite.chunk_id}-${citeIdx}`}
+                                key={`${keyPrefix}-${cite.document_id}-${cite.chunk_id}-${citeIdx}`}
                                 type="button"
                                 onClick={() => openCitation(cite, precedingUserPrompt)}
                                 title={tooltip}
@@ -2073,14 +2404,57 @@ export function WorkbenchPage({
                               >
                                 <span
                                   aria-hidden="true"
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#22c55e]"
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}
                                 />
                                 <span className="truncate font-mono-data">{label}</span>
                               </button>
                             );
-                          })}
-                        </div>
-                      )}
+                          };
+
+                          return (
+                            <div
+                              aria-label="Knowledge Base citations"
+                              className="mt-3 space-y-2 border-t border-[#f4f4f5] pt-2.5"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {cited.map((cite, citeIdx) =>
+                                  renderChip(cite, citeIdx, "bg-[#22c55e]", "cited"),
+                                )}
+                                {retrieved.length > 0 && (
+                                  <button
+                                    type="button"
+                                    aria-expanded={isRetrievedOpen}
+                                    onClick={() =>
+                                      setExpandedRetrieved((prev) => ({
+                                        ...prev,
+                                        [turn.id]: !prev[turn.id],
+                                      }))
+                                    }
+                                    className="btn-press inline-flex items-center gap-1.5 rounded-full border border-[#e4e4e7] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#71717a] transition-colors hover:border-[#d4d4d8] hover:bg-[#fafafa] hover:text-[#27272a]"
+                                  >
+                                    <span
+                                      aria-hidden="true"
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#a1a1aa]"
+                                    />
+                                    <span>Retrieved ({retrieved.length}) for context</span>
+                                    {isRetrievedOpen ? (
+                                      <ChevronDownIcon className="h-3 w-3 shrink-0" />
+                                    ) : (
+                                      <ChevronRightIcon className="h-3 w-3 shrink-0" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                              {retrieved.length > 0 && isRetrievedOpen && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {retrieved.map((cite, citeIdx) =>
+                                    renderChip(cite, citeIdx, "bg-[#a1a1aa]", "retrieved"),
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                     </div>
                   )}
                 </div>
@@ -2278,7 +2652,12 @@ export function WorkbenchPage({
               disabled={isReviewer || busy}
               aria-pressed={useKb}
               title="Ground replies in local Knowledge Base"
-              onClick={() => setUseKb((v) => !v)}
+              onClick={() =>
+                setUseKb((v) => {
+                  if (v) setKbDepartment("");
+                  return !v;
+                })
+              }
               className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-2.5 py-0.5 text-[11.5px] font-medium ${
                 useKb
                   ? "border-[#09090b] bg-[#09090b] text-white"
@@ -2487,6 +2866,7 @@ export function WorkbenchPage({
               isRunning={isSelectedRunning}
               onClose={() => setTraceOpen(false)}
               onSelectCitation={(cite) => openCitation(cite)}
+              onRetry={lastRunSnapshot && !busy && !isReviewer ? handleRetryLastRun : undefined}
             />
           </aside>
         )}
@@ -2509,6 +2889,7 @@ export function WorkbenchPage({
               isRunning={isSelectedRunning}
               onClose={() => setTraceOpen(false)}
               onSelectCitation={(cite) => openCitation(cite)}
+              onRetry={lastRunSnapshot && !busy && !isReviewer ? handleRetryLastRun : undefined}
             />
           </aside>
         </div>

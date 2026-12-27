@@ -20,6 +20,7 @@ models:
     tool_grammar: gbnf
     supports_vision: true
     supports_tools: true
+    think: true
     vram_gb: 7.6
     is_heavy: true
   coder:

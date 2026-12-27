@@ -32,3 +32,5 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `997cc6a` | 2026-12-25 | `feature/ui-minimal-e2e` | `2.2.0` | feat(ui): layered light shell, carbon python ide & pro consoles (v2.2.0) |
 | `9f9804c` | 2026-12-25 | `feature/ui-update` | `2.3.0` | feat(ui): add RunTracePanel and update WorkbenchPage |
 | `4f83881` | 2026-12-25 | `feature/memory-management` | `2.4.0` | feat(memory): full-stack persistent memory, 3-tier compactor & drawer (v2.4.0) |
+| `a6f7479` | 2026-12-27 | `main` | `4.0.0` | feat(kb): add native folder picker and agent-mode upgrades |
+| `pending` | 2026-12-27 | `main` | `4.1.0` | feat(kb): PDF recovery, KB intelligence, analytics, retry engine & docs |

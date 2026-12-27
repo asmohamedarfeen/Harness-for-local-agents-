@@ -61,7 +61,7 @@ SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 
-MAX_FILE_BYTES = 25 * 1024 * 1024
+MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_INDEXED_TEXT_CHARS = 200_000
 MAX_ERRORS = 100
 MIN_PDF_TEXT_CHARS = 50
@@ -174,9 +174,86 @@ def _extract_via_ocr(file_path: Path, raw_bytes: bytes, ext: str) -> list[tuple[
     return [(1, text)] if text else []
 
 
+def classify_ingest_error(message: str) -> tuple[str, str, str]:
+    """Classify an ingest error message into ``(reason, reason_label, hint)``."""
+    lower = str(message or "").lower()
+    if "exceeds limit of" in lower or "too large" in lower:
+        return (
+            "file_too_large",
+            "File Too Large",
+            "Exceeds the 50 MB per-file limit. Split or compress the file before re-ingesting.",
+        )
+    if (
+        "password-protected" in lower
+        or "requires a password" in lower
+        or "without a password" in lower
+    ):
+        return (
+            "encrypted_pdf",
+            "Password-Protected PDF",
+            "Remove the PDF open password and re-ingest.",
+        )
+    if "not a valid pdf" in lower or "missing %pdf" in lower:
+        return (
+            "invalid_pdf",
+            "Invalid PDF Header",
+            "File does not contain a valid %PDF header in its first 1024 bytes or is corrupted.",
+        )
+    if "ocr fallback disabled" in lower:
+        return (
+            "ocr_disabled",
+            "OCR Disabled",
+            "Enable the OCR fallback checkbox and re-ingest to extract text from images.",
+        )
+    if (
+        "ocr extraction unavailable" in lower
+        or "ocr failed" in lower
+        or "ocr returned no text" in lower
+    ):
+        return (
+            "ocr_failed",
+            "OCR Failed",
+            "Check that local Ollama (glm-ocr:q8_0) is running, "
+            "or process this file in OCR Studio.",
+        )
+    if "no selectable text" in lower or "no readable text" in lower:
+        return (
+            "scanned_or_no_text",
+            "Scanned / No Text Layer",
+            "Enable OCR fallback and re-ingest, or extract pages in OCR Studio.",
+        )
+    if "not supported offline" in lower or "unsupported" in lower:
+        return (
+            "unsupported_format",
+            "Unsupported Format",
+            "Convert the file to .pdf, .docx, .xlsx, .md, or .txt and re-ingest.",
+        )
+    if "symlink target escapes" in lower:
+        return (
+            "symlink_escape",
+            "Outside Root Folder",
+            "Copy the file directly inside the selected folder and re-ingest.",
+        )
+    return (
+        "extraction_error",
+        "Extraction Error",
+        "Inspect the file locally to confirm it opens cleanly, then retry.",
+    )
+
+
 def _record_error(errors: list[dict[str, str]], rel_path: str, message: str) -> None:
     if len(errors) < MAX_ERRORS:
-        errors.append({"file": rel_path, "error": str(message)[:500]})
+        msg = str(message)
+        reason, label, hint = classify_ingest_error(msg)
+        errors.append(
+            {
+                "file": rel_path,
+                "error": msg[:500],
+                "reason": reason,
+                "reason_label": label,
+                "hint": hint,
+            }
+        )
 
 
 def _serialize_errors(errors: list[dict[str, str]]) -> list[str]:
@@ -188,21 +265,50 @@ def _decode_job_errors(job: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     out = dict(job)
     decoded: list[Any] = []
+    counts: dict[str, dict[str, Any]] = {}
     for item in out.get("errors", []):
-        if isinstance(item, dict):
-            decoded.append(item)
-        elif isinstance(item, str):
+        entry: Any = item
+        if isinstance(item, str):
             try:
                 parsed = json.loads(item)
                 if isinstance(parsed, dict) and "file" in parsed and "error" in parsed:
-                    decoded.append(parsed)
-                else:
-                    decoded.append(item)
+                    entry = parsed
             except ValueError:
-                decoded.append(item)
+                entry = item
+        elif not isinstance(item, dict):
+            entry = str(item)
+
+        if isinstance(entry, dict):
+            enriched = dict(entry)
+            if (
+                not enriched.get("reason")
+                or not enriched.get("reason_label")
+                or not enriched.get("hint")
+            ):
+                reason, label, hint = classify_ingest_error(str(enriched.get("error", "")))
+                enriched.setdefault("reason", reason)
+                enriched.setdefault("reason_label", label)
+                enriched.setdefault("hint", hint)
+            reason_key = str(enriched["reason"])
+            bucket = counts.get(reason_key)
+            if bucket is None:
+                counts[reason_key] = {
+                    "reason": reason_key,
+                    "label": str(enriched["reason_label"]),
+                    "count": 1,
+                    "hint": str(enriched["hint"]),
+                }
+            else:
+                bucket["count"] += 1
+            decoded.append(enriched)
         else:
-            decoded.append(str(item))
+            decoded.append(entry)
+
     out["errors"] = decoded
+    out["error_breakdown"] = sorted(
+        counts.values(),
+        key=lambda item: (-item["count"], item["reason"]),
+    )
     return out
 
 
@@ -288,6 +394,13 @@ def ingest_folder(
                     extracted_text, _ = extract_text_from_bytes(file_path.name, raw_bytes)
                 except Exception as exc:
                     extract_error = exc
+
+                if (
+                    ext == ".pdf"
+                    and extract_error is not None
+                    and "password-protected" in str(extract_error).lower()
+                ):
+                    raise extract_error
 
                 if ext == ".pdf" and (extract_error is not None or len(extracted_text.strip()) < MIN_PDF_TEXT_CHARS):
                     if ocr_fallback:

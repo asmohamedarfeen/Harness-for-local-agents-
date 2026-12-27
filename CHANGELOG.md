@@ -4,6 +4,40 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench �
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0] - 2026-12-27
+
+### Added
+- **KB Native Folder Picker (`POST /api/kb/pick-folder`):** Replaced typed path input in Knowledge → Bulk Folder Ingest with a native OS folder chooser (**Choose Folder** / **Change** + clear button) reusing `pick_folder_native_with_prompt()` without overwriting the active workspace.
+- **Admin-Only Clear Knowledge Base (`DELETE /api/kb`):** Added transactional `clear_knowledge_base(include_jobs=True)` in `backend/rag/store.py`, `clear_kb` action in `backend/rag/service.py` (admin-only), `DELETE /api/kb` route with `kb_cleared` audit event in `routes.rs`, and **Clear KB** button + inline two-step confirmation bar in `KnowledgePage.tsx`.
+- **Deterministic Full-Corpus KB Analytics Engine (`backend/rag/analytics.py`):** Added `analyze_knowledge_base()` (`action == "kb_analytics"`) scanning all RBAC-accessible documents in ~159 ms, assigning mutually exclusive categories summing strictly to `total_documents`, extracting real metadata (`insurer`, `policy_number`, `vehicle_reg`, `period`, `financial_year`, `sum_insured`), and surfacing unindexed `.zip` archive warnings.
+- **Corpus-Aware KB Reasoning & Real `<think>` Traces:**
+  - Added `kb_overview` action in `backend/rag/store.py` / `service.py` computing live RBAC-filtered folder taxonomy and compact `summary_text`.
+  - Enabled `think: true` on `planner` (`qwen3.5:9b`) in `config/profiles/metal-24gb.yaml`; streamed Ollama `"thinking"` deltas wrapped as `<think>...</think>` in `routes.rs` and `agent.rs`.
+  - Added `KB_GROUNDING_SYSTEM_PROMPT`, `is_kb_meta_query()`, `[KB_OVERVIEW]` injection, `top_k` bumped to `12` (meta) / `10` (standard), and `[KB_CONTEXT]` cap raised from `6,000` to `18,000` chars.
+  - Added `kb.overview`, `kb.list_docs`, and `kb.analytics` tools to Agent Mode (`agent.rs`), pre-injected `[KB_OVERVIEW]` when `use_kb=true`, and added hard research/accuracy/zero-CDN guardrails in `AGENT_SYSTEM_PROMPT`.
+- **Structured Failure Reasons & Remediation UI:** Added `classify_ingest_error()` (9 reason codes with labels/hints), automatic legacy DB error enrichment, `error_breakdown` counts, clickable reason filter pills, non-truncated wrapped rows, and remediation hint banner in `KnowledgePage.tsx`.
+- **Self-Healing Agent/Stream Retry & Friendly Error UX:**
+  - Added `parse_http_response()` (status checks + chunked transfer decoding), 30 s write / 180 s read timeouts, UTF-8 lossy reads, concise JSON `"error"` parsing, and `done_reason` tracking across `agent.rs` and `routes.rs`.
+  - Added `call_ollama_chat_with_retry()` (up to 2 retries with `500 ms` / `1500 ms` backoff), automatic `think: false` recovery for thinking-only / empty-content replies, partial-success preservation with saved-file summaries, and `"failed"`/`"error"` flags on `task_completed`.
+  - Added `formatRunError()`, collapsible **Technical details** with **Copy**, one-click **Retry** buttons, and amber **Partial progress saved before error** banners in `WorkbenchPage.tsx` and `RunTracePanel.tsx`.
+- **Documentation & Audits:**
+  - `docs/KB_CHAT_INTELLIGENCE_AUDIT.md`
+  - `docs/DEPLOYMENT_SIZING_10_USERS_24x7.md`
+  - `docs/plans/2026-12-27-kb-folder-ingest-fix.md`
+  - `docs/plans/2026-12-27-kb-chat-intelligence-upgrade.md`
+  - `docs/plans/2026-12-27-agent-stream-retry-recovery-plan.md`
+  - `docs/plans/2026-12-27-deep-kb-research-and-dashboard-plan.md`
+  - `docs/session/session-4.md`
+
+### Fixed
+- **PDF Ingestion Failures (30/125 → 125/125 indexed, 0 failed):**
+  - Added multi-engine offline PDF extraction chain in `backend/rag/extractors.py` (`pymupdf` with empty-password auth → `pypdf` → `pdftotext` → stdlib fallback) recovering 18 owner-encrypted/modern PDFs.
+  - Scanned first 1,024 bytes for `%PDF-` (PDF spec §7.5.2) in `backend/rag/extractors.py` and `backend/ocr/service.py`, recovering 4 portal-preamble PDFs.
+  - Raised `MAX_FILE_BYTES` from `25 MB` to `50 MB` in `backend/rag/ingest_queue.py`, recovering the 36.35 MB SLP Petition.
+  - Defaulted `ocrFallback` to `true` in `KnowledgePage.tsx` so scanned/image-only PDFs route through local `glm-ocr:q8_0`.
+- **RAG Retrieval Quality:** Added English + meta-query `STOPWORDS` filtering to FTS5 & BM25 (stopped 72% DB flooding), whitespace/hash chunk deduplication, per-document diversity cap (`max_per_doc=2`), `source_path`/`folder`/`doc_type` hit metadata, and oversize block splitting in `chunk_document()`.
+- **Frontend Grounding Hygiene:** Separated cited sources (green dot) vs collapsible `Retrieved (N) for context` (gray dot), fixed misleading Direct Chat trace labels in `RunTracePanel.tsx`, and stopped sending stale `kb_department` when `useKb` is disabled.
+
 ## [4.0.0] - 2026-12-26
 
 ### Added

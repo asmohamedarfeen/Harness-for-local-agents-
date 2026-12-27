@@ -6,12 +6,19 @@ Zero third-party packages, zero network calls — safe for air-gapped deployment
 from __future__ import annotations
 
 import io
+import logging
 import re
+import shutil
+import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
+_ENCRYPTED_PDF_ERROR = "PDF is password-protected and cannot be opened without a password."
 
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
 _BT_ET_RE = re.compile(rb"BT\b(.*?)ET\b", re.DOTALL)
@@ -268,13 +275,115 @@ def _extract_text_from_pdf_stream(stream_bytes: bytes) -> str:
 
 
 def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
-    """Pure-stdlib PDF selectable-text extractor supporting FlateDecode streams."""
-    if not data.lstrip().startswith(b"%PDF"):
-        raise ValueError("File is not a valid PDF document.")
+    """Extract selectable text from a PDF offline.
 
+    Per PDF spec §7.5.2, accepts a ``%PDF`` header anywhere in the first 1024
+    bytes. Tries ``pymupdf``, ``pypdf``, ``pdftotext``, and finally a
+    pure-stdlib FlateDecode stream extractor, preserving ``\\f`` page breaks
+    where supported.
+    """
+    offset = data.find(b"%PDF", 0, 1024)
+    if offset < 0:
+        raise ValueError(
+            "File is not a valid PDF document (missing %PDF header in first 1024 bytes)."
+        )
+    pdf_bytes = data[offset:]
+
+    # 1. PyMuPDF (fitz)
+    try:
+        import fitz  # type: ignore[import-not-found]
+    except ImportError:
+        fitz = None
+
+    if fitz is not None:
+        if hasattr(fitz, "TOOLS") and hasattr(fitz.TOOLS, "mupdf_display_errors"):
+            fitz.TOOLS.mupdf_display_errors(False)
+        try:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        except ValueError:
+            raise
+        except Exception:
+            doc = None
+        if doc is not None:
+            try:
+                if doc.is_encrypted and not doc.authenticate(""):
+                    raise ValueError(_ENCRYPTED_PDF_ERROR)
+                if doc.needs_pass:
+                    raise ValueError(_ENCRYPTED_PDF_ERROR)
+                page_texts = [page.get_text("text").strip() for page in doc]
+                text = "\f".join(page_texts)
+                if text.replace("\f", "").strip():
+                    return text, {
+                        "format": "pdf",
+                        "engine": "pymupdf",
+                        "pages": len(doc),
+                    }
+            finally:
+                doc.close()
+
+    # 2. pypdf
+    try:
+        from pypdf import PdfReader  # type: ignore[import-not-found]
+    except ImportError:
+        PdfReader = None
+
+    if PdfReader is not None:
+        try:
+            reader = PdfReader(io.BytesIO(pdf_bytes))
+        except Exception:
+            reader = None
+        if reader is not None:
+            if reader.is_encrypted:
+                try:
+                    decrypted = reader.decrypt("")
+                except Exception as exc:
+                    raise ValueError(_ENCRYPTED_PDF_ERROR) from exc
+                if not decrypted:
+                    raise ValueError(_ENCRYPTED_PDF_ERROR)
+            try:
+                page_texts = [(page.extract_text() or "").strip() for page in reader.pages]
+                text = "\f".join(page_texts)
+                if text.replace("\f", "").strip():
+                    return text, {
+                        "format": "pdf",
+                        "engine": "pypdf",
+                        "pages": len(reader.pages),
+                    }
+            except Exception as exc:
+                _LOGGER.debug("pypdf text extraction failed: %s", exc)
+
+    # 3. pdftotext CLI
+    pdftotext_path = shutil.which("pdftotext")
+    if pdftotext_path:
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                tmp.write(pdf_bytes)
+                tmp_path = tmp.name
+            proc = subprocess.run(  # noqa: S603
+                [pdftotext_path, "-layout", tmp_path, "-"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.replace("\f", "").strip():
+                text = proc.stdout.strip()
+                return text, {
+                    "format": "pdf",
+                    "engine": "pdftotext",
+                    "pages": text.count("\f") + 1,
+                }
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            if tmp_path:
+                Path(tmp_path).unlink(missing_ok=True)
+
+    # 4. Pure-stdlib FlateDecode stream fallback
     parts: list[str] = []
     streams_read = 0
-    for m in _PDF_STREAM_RE.finditer(data):
+    for m in _PDF_STREAM_RE.finditer(pdf_bytes):
         raw_stream = m.group(1)
         candidate = raw_stream
         try:
@@ -291,10 +400,10 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
     text = "\n\n".join(parts).strip()
     if not text:
         raise ValueError(
-            "No selectable text layer found in PDF (it may be scanned or encrypted). "
-            "Use OCR Studio to extract scanned pages."
+            "No selectable text layer found in PDF (it may be scanned or image-only). "
+            "Enable OCR fallback or use OCR Studio to extract scanned pages."
         )
-    return text, {"format": "pdf", "streams": streams_read}
+    return text, {"format": "pdf", "engine": "stdlib", "streams": streams_read}
 
 
 def extract_text_from_bytes(filename: str, data: bytes) -> tuple[str, dict[str, Any]]:

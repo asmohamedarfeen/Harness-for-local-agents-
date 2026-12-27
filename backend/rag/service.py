@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
+import os
 import re
 from collections import Counter
 from typing import Any
 
 from backend.rag.repository import RagRepository
 from backend.rag.schemas import KbIngestRequest, KbSearchHit, KbSearchQuery
+from backend.rag.store import STOPWORDS
 
 EQUIPMENT_TAG_PATTERN = re.compile(r"\b[A-Z]{2,4}-\d{2,4}[A-Z]?\b")
 _TOKEN_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -73,6 +76,69 @@ def _split_into_blocks(text: str) -> list[tuple[str, str]]:
     return blocks
 
 
+def _split_oversize_block(block: str, max_chars: int) -> list[str]:
+    """Split a single block exceeding ``max_chars`` on natural boundaries."""
+    if len(block) <= max_chars:
+        return [block]
+
+    parts: list[str] = []
+    remaining = block.strip()
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        split_at = -1
+
+        # Prefer newline boundary in the second half of the window.
+        nl_idx = window.rfind("\n")
+        if nl_idx >= max_chars // 3:
+            split_at = nl_idx
+
+        # Next prefer sentence boundary ('. ', '? ', '! ').
+        if split_at == -1:
+            for sep in (". ", "? ", "! "):
+                idx = window.rfind(sep)
+                if idx >= max_chars // 3:
+                    split_at = max(split_at, idx + 1)
+
+        # Next prefer whitespace boundary.
+        if split_at == -1:
+            sp_idx = window.rfind(" ")
+            if sp_idx > 0:
+                split_at = sp_idx
+
+        # Last resort: hard cut at max_chars.
+        if split_at <= 0:
+            split_at = max_chars
+
+        piece = remaining[:split_at].rstrip()
+        if piece:
+            parts.append(piece)
+        remaining = remaining[split_at:].lstrip()
+
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
+def _normalize_dedup_key(text: str) -> str:
+    """Compute a whitespace-normalized content fingerprint for chunk deduplication."""
+    collapsed = re.sub(r"\s+", " ", (text or "").strip().lower())[:400]
+    return hashlib.sha256(collapsed.encode("utf-8")).hexdigest()[:16]
+
+
+def _folder_from_source_path(source_path: str) -> str:
+    """Extract a concise relative-style folder label from a document ``source_path``."""
+    raw = (source_path or "").strip()
+    if not raw:
+        return ""
+    parent = os.path.normpath(os.path.dirname(raw))
+    if parent in {"", ".", os.sep}:
+        return ""
+    parts = [p for p in parent.replace("\\", "/").split("/") if p]
+    if os.path.isabs(raw) and len(parts) > 3:
+        return "/".join(parts[-3:])
+    return "/".join(parts)
+
+
 def chunk_document(
     text: str,
     document_id: str,
@@ -81,6 +147,8 @@ def chunk_document(
 ) -> list[dict[str, Any]]:
     """Chunk markdown text while keeping headings and table blocks intact.
 
+    Single blocks larger than ``max_chars`` are split on newline, sentence, or
+    whitespace boundaries so embeddings do not suffer silent truncation.
     Extracts equipment tags and SOP IDs matching
     ``\\b[A-Z]{2,4}-\\d{2,4}[A-Z]?\\b`` for each emitted chunk.
     """
@@ -100,10 +168,10 @@ def chunk_document(
         kind, content = blocks[i]
         if kind == "heading" and i + 1 < len(blocks):
             _, next_content = blocks[i + 1]
-            grouped.append(f"{content}\n\n{next_content}")
+            grouped.extend(_split_oversize_block(f"{content}\n\n{next_content}", max_chars))
             i += 2
         else:
-            grouped.append(content)
+            grouped.extend(_split_oversize_block(content, max_chars))
             i += 1
 
     merged_texts: list[str] = []
@@ -150,7 +218,9 @@ def bm25_scores(
     if not chunks:
         return {}
 
-    query_tokens = _tokenize(query)
+    query_tokens = [
+        tok for tok in _tokenize(query) if len(tok) > 1 and tok not in STOPWORDS
+    ]
     query_tags = set(EQUIPMENT_TAG_PATTERN.findall(query))
     if not query_tokens and not query_tags:
         return {str(c["chunk_id"]): 0.0 for c in chunks}
@@ -263,6 +333,7 @@ def _build_hit(
     lex_scores: dict[str, float],
     vec_scores: dict[str, float],
 ) -> dict[str, Any]:
+    source_path = str(chunk.get("source_path") or "")
     return {
         "chunk_id": cid,
         "document_id": chunk.get("document_id"),
@@ -276,12 +347,16 @@ def _build_hit(
         "department": chunk.get("department", "general"),
         "classification": chunk.get("classification", "internal"),
         "sha256": chunk.get("sha256", ""),
+        "source_path": source_path,
+        "doc_type": str(chunk.get("doc_type") or "sop"),
+        "folder": _folder_from_source_path(source_path),
     }
 
 
 def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
     """Dispatch RAG actions backed by durable SQLite FTS5 + float32 vectors + RBAC."""
     from backend.rag.store import (
+        clear_knowledge_base,
         count_documents,
         delete_document,
         fetch_local_embedding,
@@ -289,6 +364,7 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
         fts_search,
         get_chunk,
         get_document,
+        kb_overview,
         kb_stats,
         list_documents,
         load_candidate_chunks,
@@ -428,6 +504,25 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if action == "stats":
         return kb_stats(role=raw_role, db_path=db_path)
 
+    if action == "kb_overview":
+        return kb_overview(
+            role=raw_role,
+            department=args.get("department"),
+            max_groups=int(args.get("max_groups", 20)),
+            max_samples_per_group=int(args.get("max_samples_per_group", 5)),
+            db_path=db_path,
+        )
+
+    if action == "kb_analytics":
+        from backend.rag.analytics import analyze_knowledge_base
+
+        return analyze_knowledge_base(
+            role=raw_role,
+            department=args.get("department"),
+            include_documents=bool(args.get("include_documents", True)),
+            db_path=db_path,
+        )
+
     if action == "ingest_folder":
         from backend.rag.ingest_queue import ingest_folder
 
@@ -461,6 +556,14 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
             raise PermissionError("reviewer role cannot delete documents")
         deleted = delete_document(str(args["document_id"]), db_path=db_path)
         return {"document_id": str(args["document_id"]), "deleted": deleted}
+
+    if action == "clear_kb":
+        explicit_role = str(args.get("user_role") or args.get("role") or "").strip().lower()
+        if explicit_role != "admin":
+            raise PermissionError("admin role required to clear the entire knowledge base")
+        include_jobs = bool(args.get("include_jobs", True))
+        counts = clear_knowledge_base(include_jobs=include_jobs, db_path=db_path)
+        return {"cleared": True, **counts}
 
     if action == "hybrid_search":
         query = str(args.get("query", ""))
@@ -502,9 +605,10 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
 
         lexical_ids = [
             cid
-            for cid, _ in sorted(
+            for cid, score in sorted(
                 lex_scores.items(), key=lambda pair: (-pair[1], pair[0])
             )
+            if score > 0.0
         ]
 
         query_embedding = args.get("query_embedding")
@@ -539,14 +643,46 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
         else:
             search_mode = "bm25_lexical"
 
-        fused = [
+        max_per_doc = 2 if top_k >= 4 else max(1, top_k)
+        fused_candidates = [
             (cid, score)
             for cid, score in reciprocal_rank_fusion(lexical_ids, vector_ids, k=rrf_k)
             if score >= min_score and cid in by_id
-        ][:top_k]
+        ]
+        selected: list[tuple[str, float]] = []
+        deferred: list[tuple[str, float]] = []
+        seen_content: set[str] = set()
+        doc_counts: dict[str, int] = {}
+
+        for cid, score in fused_candidates:
+            chunk = by_id[cid]
+            dedup_key = _normalize_dedup_key(str(chunk.get("content", "")))
+            if dedup_key in seen_content:
+                continue
+            doc_id = str(chunk.get("document_id") or "")
+            if doc_counts.get(doc_id, 0) >= max_per_doc:
+                deferred.append((cid, score))
+                continue
+            seen_content.add(dedup_key)
+            doc_counts[doc_id] = doc_counts.get(doc_id, 0) + 1
+            selected.append((cid, score))
+            if len(selected) >= top_k:
+                break
+
+        if len(selected) < top_k:
+            for cid, score in deferred:
+                chunk = by_id[cid]
+                dedup_key = _normalize_dedup_key(str(chunk.get("content", "")))
+                if dedup_key in seen_content:
+                    continue
+                seen_content.add(dedup_key)
+                selected.append((cid, score))
+                if len(selected) >= top_k:
+                    break
+
         hits = [
             _build_hit(cid, score, by_id[cid], lex_scores, vec_scores)
-            for cid, score in fused
+            for cid, score in selected
         ]
         return {
             "hits": hits,

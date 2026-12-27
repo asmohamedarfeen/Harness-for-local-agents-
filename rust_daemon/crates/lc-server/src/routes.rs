@@ -388,6 +388,7 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         }
         ("GET", "/api/kb/jobs") => handle_kb_list_jobs(&mut guard, req, now_s),
         ("GET", "/api/kb/stats") => handle_kb_stats(&mut guard, req, now_s),
+        ("DELETE", "/api/kb") => handle_kb_clear(&mut guard, req, now_s, now_ms),
         ("POST", path) if path.starts_with("/api/conversations/") && path.ends_with("/rename") => {
             let conv_id = &path["/api/conversations/".len()..path.len() - "/rename".len()];
             handle_rename_conversation(&mut guard, req, conv_id, now_s, now_ms)
@@ -799,17 +800,92 @@ fn call_local_ollama(
         .flush()
         .map_err(|e| format!("failed flushing Ollama request: {e}"))?;
 
-    let mut raw = String::new();
+    let mut raw_bytes = Vec::new();
     stream
-        .read_to_string(&mut raw)
+        .read_to_end(&mut raw_bytes)
         .map_err(|e| format!("failed reading Ollama response: {e}"))?;
-    let (_head, resp_body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response from Ollama".to_string())?;
-    let text = extract_json_string(resp_body, "response")
-        .ok_or_else(|| format!("missing 'response' field in Ollama reply: {}", &resp_body[..resp_body.len().min(200)]))?;
-    let tokens_out = extract_json_u64(resp_body, "eval_count").unwrap_or(0);
+    let raw = String::from_utf8_lossy(&raw_bytes);
+    if !raw.contains("\r\n\r\n") {
+        return Err("malformed HTTP response from Ollama".to_string());
+    }
+    let (status, resp_body) = crate::agent::parse_http_response(&raw);
+    let json_error = extract_json_string(&resp_body, "error").filter(|e| !e.trim().is_empty());
+    if status >= 400 || json_error.is_some() {
+        let detail = json_error.unwrap_or_else(|| resp_body.clone());
+        return Err(format!(
+            "Ollama HTTP {status}: {}",
+            crate::agent::truncate_error_summary(&detail, 240)
+        ));
+    }
+    let text = extract_json_string(&resp_body, "response").ok_or_else(|| {
+        format!(
+            "missing 'response' field in Ollama reply: {}",
+            crate::agent::truncate_error_summary(&resp_body, 200)
+        )
+    })?;
+    let tokens_out = extract_json_u64(&resp_body, "eval_count").unwrap_or(0);
     Ok((text, tokens_out))
+}
+
+/// Performs a single non-thinking recovery `/api/chat` call when a stream ended with
+/// zero visible content tokens (for example, thinking-only truncation on `done_reason: "length"`).
+fn recover_stream_reply(
+    host_port: &str,
+    model_id: &str,
+    msg_items: &[String],
+    keep_alive: &str,
+    num_ctx: u32,
+) -> Result<String, String> {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut recovery_items = msg_items.to_vec();
+    recovery_items.push(format!(
+        "{{\"role\":\"user\",\"content\":\"{}\"}}",
+        escape_json("Your previous turn ended without producing a final user-facing answer. Now reply directly and concisely to the user with the final answer.")
+    ));
+    let payload = format!(
+        "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":false,\"think\":false,\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":4096,\"num_ctx\":{num_ctx},\"temperature\":0.25}}}}",
+        escape_json(model_id),
+        recovery_items.join(","),
+        escape_json(keep_alive)
+    );
+    let http_req = format!(
+        "POST /api/chat HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| format!("failed connecting to Ollama for recovery: {e}"))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    stream
+        .write_all(http_req.as_bytes())
+        .map_err(|e| format!("failed writing recovery request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("failed flushing recovery request: {e}"))?;
+    let mut raw_bytes = Vec::new();
+    stream
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("failed reading recovery response: {e}"))?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
+    if !raw.contains("\r\n\r\n") {
+        return Err("malformed HTTP response during recovery".to_string());
+    }
+    let (status, body) = crate::agent::parse_http_response(&raw);
+    let json_error = extract_json_string(&body, "error").filter(|e| !e.trim().is_empty());
+    if status >= 400 || json_error.is_some() {
+        let detail = json_error.unwrap_or(body);
+        return Err(format!(
+            "Ollama HTTP {status}: {}",
+            crate::agent::truncate_error_summary(&detail, 240)
+        ));
+    }
+    let content = extract_json_string(&body, "content").unwrap_or_default();
+    if content.trim().is_empty() {
+        return Err("empty recovery reply from Ollama".to_string());
+    }
+    Ok(content)
 }
 
 fn extract_html_document(text: &str) -> Option<String> {
@@ -917,7 +993,8 @@ fn handle_create_task(
 
     if is_live_llm_enabled() {
         let num_ctx = effective_num_ctx(plan.context_limit, &state.router.profile().profile_id);
-        let think = plan.think.unwrap_or(false);
+        let think =
+            extract_json_bool(&req.body, "think").unwrap_or_else(|| plan.think.unwrap_or(false));
         state.egress.record_local_allowed();
         match call_local_ollama(&plan.model_id, &prompt, &images, num_ctx, think) {
             Ok((text, tokens_out)) => {
@@ -1455,6 +1532,46 @@ pub(crate) fn prepend_user_role(args_json: &str, role: Role) -> String {
     format!("{{{}}}", kept.join(","))
 }
 
+const KB_GROUNDING_SYSTEM_PROMPT: &str = "\
+You are LocalCodex, a sharp enterprise analyst grounded in the user's local Knowledge Base.\n\
+ALWAYS read `[KB_OVERVIEW]` first to understand the entire corpus (total documents, chunks, folder categories, and sample filenames) before answering.\n\
+Never generalize the entire Knowledge Base from only 1–2 excerpt snippets. Synthesize across all relevant folder categories and excerpts.\n\
+If the user asks to describe, categorize, or acknowledge what the KB contains (even in one word), give the actual domain label (for example, 'Insurance.' or 'Insurance & Legal.') instead of replying 'Acknowledged.'\n\
+Cite specific filenames and page numbers when stating facts from `[KB_CONTEXT]`. Clearly distinguish corpus-level overview facts from excerpt-level facts. Never invent facts that are not supported by `[KB_OVERVIEW]` or `[KB_CONTEXT]`.";
+
+/// Returns true when the prompt asks about the KB corpus as a whole rather than a narrow fact.
+fn is_kb_meta_query(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "your kb",
+        "knowledge base",
+        "what documents",
+        "what are the documents",
+        "what is in",
+        "what is it about",
+        "what are the details",
+        "summarize",
+        "overview",
+        "how many",
+        "list all",
+        "categories",
+        "what kind of",
+        "type of document",
+        "sop document",
+        "acknowledge",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Builds a strict allowlisted JSON args object for `rag.kb_overview` with `"user_role"` first.
+fn build_kb_overview_args(role: Role, department: Option<&str>) -> String {
+    let mut parts = vec![format!("\"user_role\":\"{}\"", role_to_str(role))];
+    if let Some(dept) = department.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("\"department\":\"{}\"", escape_json(dept)));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
 /// Builds a strict allowlisted JSON args object for `rag.hybrid_search` with `"user_role"` first.
 fn build_kb_search_args(
     role: Role,
@@ -1509,6 +1626,13 @@ fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
         let dept = extract_json_string(obj, "department").unwrap_or_else(|| "general".to_string());
         let class =
             extract_json_string(obj, "classification").unwrap_or_else(|| "internal".to_string());
+        let source_path = extract_json_string(obj, "source_path")
+            .or_else(|| extract_json_string(obj, "folder"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let doc_type = extract_json_string(obj, "doc_type")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let chunk_id =
             extract_json_string(obj, "chunk_id").unwrap_or_else(|| "chunk".to_string());
         let content = extract_json_string(obj, "content")
@@ -1516,7 +1640,15 @@ fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
             .or_else(|| extract_json_string(obj, "snippet"))
             .unwrap_or_default();
         let content_trimmed = content.trim();
-        let header_line = format!("[{filename} · p.{page} | {dept} | {class} | {chunk_id}]");
+        let mut meta_parts = vec![dept, class];
+        if let Some(sp) = source_path {
+            meta_parts.push(sp);
+        }
+        if let Some(dt) = doc_type {
+            meta_parts.push(dt);
+        }
+        meta_parts.push(chunk_id);
+        let header_line = format!("[{filename} · p.{page} | {}]", meta_parts.join(" | "));
         let entry = if content_trimmed.is_empty() {
             format!("\n{header_line}")
         } else {
@@ -2306,6 +2438,54 @@ fn handle_kb_get_chunk(
     }
 }
 
+fn handle_kb_clear(
+    state: &mut AppState,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let claims = match require_auth(state, req, now_s) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.role != Role::Admin {
+        return HttpResponse::error_json(
+            403,
+            "admin role required to clear the entire knowledge base",
+        );
+    }
+
+    let include_jobs = query_param(&req.query, "include_jobs")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    let args = format!(
+        "{{\"user_role\":\"{}\",\"include_jobs\":{include_jobs}}}",
+        role_to_str(claims.role)
+    );
+    let (trace_id, task_id) = next_kb_trace(state);
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "clear_kb", &args);
+
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = if ok { "OK" } else { "ERROR" };
+    state.append_audit(
+        &ctx,
+        now_ms,
+        "kb_cleared",
+        format!(
+            "{{\"actor\":\"{}\",\"role\":\"{}\",\"include_jobs\":{include_jobs},\"status\":\"{audit_status}\"}}",
+            escape_json(&claims.sub),
+            role_to_str(claims.role)
+        ),
+    );
+
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
 fn handle_kb_delete_document(
     state: &mut AppState,
     req: &HttpRequest,
@@ -2784,7 +2964,8 @@ pub fn handle_stream_chat(
             .and_then(|s| s.vram_gb)
             .unwrap_or(0.0);
         let num_ctx = effective_num_ctx(plan.context_limit, &guard.router.profile().profile_id);
-        let think = plan.think.unwrap_or(false);
+        let think =
+            extract_json_bool(&req.body, "think").unwrap_or_else(|| plan.think.unwrap_or(false));
         let keep_alive = ollama_keep_alive();
         let cancel_flag = guard.register_cancel_flag(&task_id);
 
@@ -2881,11 +3062,23 @@ pub fn handle_stream_chat(
         return;
     }
 
-    let kb_context = if use_kb {
+    let (kb_overview, kb_context) = if use_kb {
+        let overview_args = build_kb_overview_args(claims.role, kb_department.as_deref());
+        let (ov_ok, ov_result_json, _ov_artifact) =
+            run_python_worker(&trace_id, &task_id, "rag", "kb_overview", &overview_args);
+        let overview_text = if ov_ok {
+            extract_json_string(&ov_result_json, "summary_text")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let top_k = if is_kb_meta_query(&prompt) { 12 } else { 10 };
         let kb_args = build_kb_search_args(
             claims.role,
             &prompt,
-            6,
+            top_k,
             kb_department.as_deref(),
             &kb_document_ids,
         );
@@ -2918,11 +3111,12 @@ pub fn handle_stream_chat(
         ) {
             return;
         }
-        if hit_count > 0 {
-            format_kb_context_block(&hits_array, 6000)
+        let ctx_block = if hit_count > 0 {
+            format_kb_context_block(&hits_array, 18000)
         } else {
             String::new()
-        }
+        };
+        (overview_text, ctx_block)
     } else {
         if !write_sse_chunk(
             out,
@@ -2934,11 +3128,14 @@ pub fn handle_stream_chat(
         ) {
             return;
         }
-        String::new()
+        (String::new(), String::new())
     };
 
     let mut full_reply = String::new();
+    let mut content_reply = String::new();
     let mut cancelled = false;
+    let mut stream_error: Option<String> = None;
+    let mut last_done_reason: Option<String> = None;
     let mut tokens_out: u64 = 0;
     let mut load_duration_ns: Option<u64> = None;
     let mut prompt_eval_count: Option<u64> = None;
@@ -2981,14 +3178,29 @@ pub fn handle_stream_chat(
             );
         } else {
             let mut msg_items: Vec<String> = Vec::with_capacity(history.len() + 2);
-            let combined_system = match (
-                format_memory_system_prefix(pinned_system.as_deref(), &updated_summary),
-                kb_context.is_empty(),
-            ) {
-                (Some(sys_prefix), false) => Some(format!("{sys_prefix}\n\n{kb_context}")),
-                (Some(sys_prefix), true) => Some(sys_prefix),
-                (None, false) => Some(kb_context.clone()),
-                (None, true) => None,
+            let mut sys_sections: Vec<String> = Vec::new();
+            if use_kb {
+                sys_sections.push(KB_GROUNDING_SYSTEM_PROMPT.to_string());
+            }
+            if let Some(sys_prefix) =
+                format_memory_system_prefix(pinned_system.as_deref(), &updated_summary)
+            {
+                sys_sections.push(sys_prefix);
+            }
+            if !kb_overview.is_empty() {
+                if kb_overview.starts_with("[KB_OVERVIEW]") {
+                    sys_sections.push(kb_overview.clone());
+                } else {
+                    sys_sections.push(format!("[KB_OVERVIEW]\n{kb_overview}"));
+                }
+            }
+            if !kb_context.is_empty() {
+                sys_sections.push(kb_context.clone());
+            }
+            let combined_system = if sys_sections.is_empty() {
+                None
+            } else {
+                Some(sys_sections.join("\n\n"))
             };
             if let Some(sys_content) = combined_system {
                 msg_items.push(format!(
@@ -3029,13 +3241,15 @@ pub fn handle_stream_chat(
             let host = host_port.split(':').next().unwrap_or("");
 
             if !matches!(host, "127.0.0.1" | "localhost") {
+                let err = "Blocked non-loopback Ollama host".to_string();
+                stream_error = Some(err.clone());
                 let _ = write_sse_chunk(
                     out,
                     &trace_id,
                     &task_id,
                     &ts,
                     "model_error",
-                    "{\"error\":\"Blocked non-loopback Ollama host\"}",
+                    &format!("{{\"error\":\"{}\"}}", escape_json(&err)),
                 );
             } else {
                 let payload = format!(
@@ -3049,92 +3263,340 @@ pub fn handle_stream_chat(
                     payload.len()
                 );
 
-                match std::net::TcpStream::connect(host_port) {
-                    Ok(mut ollama_stream) => {
-                        let _ = ollama_stream
-                            .set_read_timeout(Some(std::time::Duration::from_secs(300)));
-                        let _ = ollama_stream.write_all(http_req.as_bytes());
-                        let _ = ollama_stream.flush();
+                let mut attempt = 0usize;
+                loop {
+                    let mut attempt_error: Option<String> = None;
+                    let mut saw_done = false;
+                    let mut in_thinking = false;
 
-                        let mut reader = BufReader::new(ollama_stream);
-                        let mut line = String::new();
-                        // Skip HTTP response headers
-                        loop {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) if line == "\r\n" || line == "\n" => break,
-                                Ok(_) => {}
-                            }
-                        }
+                    match std::net::TcpStream::connect(host_port) {
+                        Ok(mut ollama_stream) => {
+                            let _ = ollama_stream
+                                .set_write_timeout(Some(std::time::Duration::from_secs(30)));
+                            let _ = ollama_stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(300)));
+                            if let Err(e) = ollama_stream.write_all(http_req.as_bytes()) {
+                                attempt_error =
+                                    Some(format!("failed writing Ollama request: {e}"));
+                            } else if let Err(e) = ollama_stream.flush() {
+                                attempt_error =
+                                    Some(format!("failed flushing Ollama request: {e}"));
+                            } else {
+                                let mut reader = BufReader::new(ollama_stream);
+                                let mut line = String::new();
+                                let mut http_status: u16 = 200;
+                                let mut status_line_read = false;
+                                let mut headers_ok = false;
 
-                        // Read NDJSON lines (handles optional HTTP chunked encoding lines too)
-                        loop {
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                cancelled = true;
-                                break;
-                            }
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    let trimmed = line.trim();
-                                    if !trimmed.starts_with('{') {
-                                        continue;
-                                    }
-                                    if let Some(delta) = extract_json_string(trimmed, "content") {
-                                        if !delta.is_empty() {
-                                            full_reply.push_str(&delta);
-                                            if !write_sse_chunk(
-                                                out,
-                                                &trace_id,
-                                                &task_id,
-                                                &ts,
-                                                "token_delta",
-                                                &format!(
-                                                    "{{\"delta\":\"{}\"}}",
-                                                    escape_json(&delta)
-                                                ),
-                                            ) {
-                                                cancelled = true;
-                                                break;
+                                // Read and parse HTTP response headers
+                                loop {
+                                    line.clear();
+                                    match reader.read_line(&mut line) {
+                                        Ok(0) => {
+                                            attempt_error = Some(
+                                                "unexpected EOF reading Ollama headers".to_string(),
+                                            );
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            attempt_error = Some(format!(
+                                                "failed reading Ollama headers: {e}"
+                                            ));
+                                            break;
+                                        }
+                                        Ok(_) if line == "\r\n" || line == "\n" => {
+                                            headers_ok = true;
+                                            break;
+                                        }
+                                        Ok(_) => {
+                                            if !status_line_read {
+                                                status_line_read = true;
+                                                http_status = line
+                                                    .split_whitespace()
+                                                    .nth(1)
+                                                    .and_then(|c| c.parse::<u16>().ok())
+                                                    .unwrap_or(200);
                                             }
                                         }
                                     }
-                                    if let Some(ev) = extract_json_u64(trimmed, "eval_count") {
-                                        tokens_out = ev;
+                                }
+
+                                if headers_ok && http_status >= 400 {
+                                    let mut err_bytes = Vec::new();
+                                    let _ = reader.read_to_end(&mut err_bytes);
+                                    let err_body = String::from_utf8_lossy(&err_bytes);
+                                    let detail = extract_json_string(&err_body, "error")
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| err_body.to_string());
+                                    attempt_error = Some(format!(
+                                        "Ollama HTTP {http_status}: {}",
+                                        crate::agent::truncate_error_summary(&detail, 240)
+                                    ));
+                                } else if headers_ok {
+                                    // Read NDJSON lines (handles optional HTTP chunked encoding lines too)
+                                    loop {
+                                        if cancel_flag.load(Ordering::Relaxed) {
+                                            cancelled = true;
+                                            break;
+                                        }
+                                        line.clear();
+                                        match reader.read_line(&mut line) {
+                                            Ok(0) => break,
+                                            Err(e) => {
+                                                attempt_error = Some(format!(
+                                                    "failed reading Ollama stream: {e}"
+                                                ));
+                                                break;
+                                            }
+                                            Ok(_) => {
+                                                let trimmed = line.trim();
+                                                if !trimmed.starts_with('{') {
+                                                    continue;
+                                                }
+                                                if let Some(err_msg) =
+                                                    extract_json_string(trimmed, "error")
+                                                        .filter(|s| !s.trim().is_empty())
+                                                {
+                                                    attempt_error = Some(format!(
+                                                        "Ollama error: {}",
+                                                        crate::agent::truncate_error_summary(
+                                                            &err_msg, 240
+                                                        )
+                                                    ));
+                                                    break;
+                                                }
+                                                if let Some(thinking_delta) =
+                                                    extract_json_string(trimmed, "thinking")
+                                                {
+                                                    if !thinking_delta.is_empty() {
+                                                        if !in_thinking {
+                                                            full_reply.push_str("<think>");
+                                                            if !write_sse_chunk(
+                                                                out,
+                                                                &trace_id,
+                                                                &task_id,
+                                                                &ts,
+                                                                "token_delta",
+                                                                "{\"delta\":\"<think>\"}",
+                                                            ) {
+                                                                cancelled = true;
+                                                                break;
+                                                            }
+                                                            in_thinking = true;
+                                                        }
+                                                        full_reply.push_str(&thinking_delta);
+                                                        if !write_sse_chunk(
+                                                            out,
+                                                            &trace_id,
+                                                            &task_id,
+                                                            &ts,
+                                                            "token_delta",
+                                                            &format!(
+                                                                "{{\"delta\":\"{}\"}}",
+                                                                escape_json(&thinking_delta)
+                                                            ),
+                                                        ) {
+                                                            cancelled = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(delta) =
+                                                    extract_json_string(trimmed, "content")
+                                                {
+                                                    if !delta.is_empty() {
+                                                        if in_thinking {
+                                                            full_reply.push_str("</think>\n\n");
+                                                            if !write_sse_chunk(
+                                                                out,
+                                                                &trace_id,
+                                                                &task_id,
+                                                                &ts,
+                                                                "token_delta",
+                                                                "{\"delta\":\"</think>\\n\\n\"}",
+                                                            ) {
+                                                                cancelled = true;
+                                                                break;
+                                                            }
+                                                            in_thinking = false;
+                                                        }
+                                                        full_reply.push_str(&delta);
+                                                        content_reply.push_str(&delta);
+                                                        if !write_sse_chunk(
+                                                            out,
+                                                            &trace_id,
+                                                            &task_id,
+                                                            &ts,
+                                                            "token_delta",
+                                                            &format!(
+                                                                "{{\"delta\":\"{}\"}}",
+                                                                escape_json(&delta)
+                                                            ),
+                                                        ) {
+                                                            cancelled = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(ev) =
+                                                    extract_json_u64(trimmed, "eval_count")
+                                                {
+                                                    tokens_out = ev;
+                                                }
+                                                if let Some(ld) =
+                                                    extract_json_u64(trimmed, "load_duration")
+                                                {
+                                                    load_duration_ns = Some(ld);
+                                                }
+                                                if let Some(pec) =
+                                                    extract_json_u64(trimmed, "prompt_eval_count")
+                                                {
+                                                    prompt_eval_count = Some(pec);
+                                                }
+                                                if let Some(ped) = extract_json_u64(
+                                                    trimmed,
+                                                    "prompt_eval_duration",
+                                                ) {
+                                                    prompt_eval_duration_ns = Some(ped);
+                                                }
+                                                if let Some(ed) =
+                                                    extract_json_u64(trimmed, "eval_duration")
+                                                {
+                                                    eval_duration_ns = Some(ed);
+                                                }
+                                                if let Some(dr) =
+                                                    extract_json_string(trimmed, "done_reason")
+                                                {
+                                                    last_done_reason = Some(dr);
+                                                }
+                                                if extract_json_bool(trimmed, "done") == Some(true)
+                                                {
+                                                    saw_done = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
-                                    if let Some(ld) = extract_json_u64(trimmed, "load_duration") {
-                                        load_duration_ns = Some(ld);
-                                    }
-                                    if let Some(pec) = extract_json_u64(trimmed, "prompt_eval_count") {
-                                        prompt_eval_count = Some(pec);
-                                    }
-                                    if let Some(ped) = extract_json_u64(trimmed, "prompt_eval_duration") {
-                                        prompt_eval_duration_ns = Some(ped);
-                                    }
-                                    if let Some(ed) = extract_json_u64(trimmed, "eval_duration") {
-                                        eval_duration_ns = Some(ed);
-                                    }
-                                    if extract_json_bool(trimmed, "done") == Some(true) {
-                                        break;
+                                    if in_thinking && !cancelled {
+                                        full_reply.push_str("</think>\n\n");
+                                        let _ = write_sse_chunk(
+                                            out,
+                                            &trace_id,
+                                            &task_id,
+                                            &ts,
+                                            "token_delta",
+                                            "{\"delta\":\"</think>\\n\\n\"}",
+                                        );
                                     }
                                 }
                             }
                         }
+                        Err(e) => {
+                            attempt_error = Some(format!("failed connecting to Ollama: {e}"));
+                        }
                     }
-                    Err(e) => {
+
+                    if cancelled {
+                        break;
+                    }
+
+                    // Treat premature empty EOF (no `done`, no content) as a transient error.
+                    if attempt_error.is_none() && !saw_done && content_reply.is_empty() {
+                        attempt_error = Some("empty EOF from Ollama stream".to_string());
+                    }
+
+                    if let Some(err) = attempt_error {
+                        let summary = crate::agent::truncate_error_summary(&err, 280);
+                        if attempt == 0
+                            && content_reply.is_empty()
+                            && crate::agent::is_transient_ollama_error(&summary)
+                        {
+                            let _ = write_sse_chunk(
+                                out,
+                                &trace_id,
+                                &task_id,
+                                &ts,
+                                "model_loading",
+                                &format!(
+                                    "{{\"model\":\"{}\",\"retrying\":true,\"attempt\":2,\"reason\":\"{}\"}}",
+                                    escape_json(&model_id),
+                                    escape_json(&crate::agent::truncate_error_summary(&summary, 120))
+                                ),
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            attempt += 1;
+                            continue;
+                        }
+                        stream_error = Some(summary.clone());
                         let _ = write_sse_chunk(
                             out,
                             &trace_id,
                             &task_id,
                             &ts,
                             "model_error",
-                            &format!(
-                                "{{\"error\":\"failed connecting to Ollama: {}\"}}",
-                                escape_json(&e.to_string())
-                            ),
+                            &format!("{{\"error\":\"{}\"}}", escape_json(&summary)),
                         );
+                        break;
+                    }
+                    break;
+                }
+
+                // If stream completed cleanly with zero visible content tokens (e.g. thinking-only
+                // truncation on `done_reason: "length"`), do ONE automatic non-thinking recovery call.
+                if !cancelled && stream_error.is_none() && content_reply.trim().is_empty() {
+                    let reason_note = match &last_done_reason {
+                        Some(dr) => format!("empty content (done_reason={dr}); requesting final answer"),
+                        None => "empty content; requesting final answer".to_string(),
+                    };
+                    let _ = write_sse_chunk(
+                        out,
+                        &trace_id,
+                        &task_id,
+                        &ts,
+                        "model_loading",
+                        &format!(
+                            "{{\"model\":\"{}\",\"retrying\":true,\"reason\":\"{}\"}}",
+                            escape_json(&model_id),
+                            escape_json(&reason_note)
+                        ),
+                    );
+                    match recover_stream_reply(
+                        host_port,
+                        &model_id,
+                        &msg_items,
+                        &keep_alive,
+                        num_ctx,
+                    ) {
+                        Ok(recovered) => {
+                            full_reply.push_str(&recovered);
+                            content_reply.push_str(&recovered);
+                            let _ = write_sse_chunk(
+                                out,
+                                &trace_id,
+                                &task_id,
+                                &ts,
+                                "token_delta",
+                                &format!("{{\"delta\":\"{}\"}}", escape_json(&recovered)),
+                            );
+                        }
+                        Err(e) => {
+                            let summary = crate::agent::truncate_error_summary(
+                                &format!(
+                                    "model returned no final content (done_reason={}): {e}",
+                                    last_done_reason.as_deref().unwrap_or("unknown")
+                                ),
+                                280,
+                            );
+                            stream_error = Some(summary.clone());
+                            let _ = write_sse_chunk(
+                                out,
+                                &trace_id,
+                                &task_id,
+                                &ts,
+                                "model_error",
+                                &format!("{{\"error\":\"{}\"}}", escape_json(&summary)),
+                            );
+                        }
                     }
                 }
             }
@@ -3206,6 +3668,10 @@ pub fn handle_stream_chat(
         timing_fields.push_str(&format!(",\"eval_duration_ns\":{v}"));
     }
 
+    let error_fields = match &stream_error {
+        Some(err) => format!(",\"failed\":true,\"error\":\"{}\"", escape_json(err)),
+        None => String::new(),
+    };
     let _ = write_sse_chunk(
         out,
         &trace_id,
@@ -3213,7 +3679,7 @@ pub fn handle_stream_chat(
         &ts,
         "task_completed",
         &format!(
-            "{{\"model\":\"{}\",\"tokens_out\":{tokens_out},\"cancelled\":{cancelled},\"conversation_id\":\"{}\"{timing_fields}}}",
+            "{{\"model\":\"{}\",\"tokens_out\":{tokens_out},\"cancelled\":{cancelled},\"conversation_id\":\"{}\"{timing_fields}{error_fields}}}",
             escape_json(&model_id),
             escape_json(&conversation_id)
         ),

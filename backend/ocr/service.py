@@ -226,7 +226,12 @@ def validate_upload_header(
     detected_mime: str | None = None
     allowed_exts: frozenset[str] = frozenset()
     for magic, mime, exts in _MAGIC_SIGNATURES:
-        if data.startswith(magic):
+        matched = (
+            data.find(magic, 0, 1024) >= 0
+            if magic == b"%PDF-"
+            else data.startswith(magic)
+        )
+        if matched:
             detected_mime = mime
             allowed_exts = exts
             break

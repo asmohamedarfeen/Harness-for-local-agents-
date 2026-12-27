@@ -830,6 +830,22 @@ export function deleteKbDocument(
   );
 }
 
+export function clearKnowledgeBase(
+  token: string,
+  includeJobs = true,
+): Promise<{
+  cleared: boolean;
+  deleted_documents: number;
+  deleted_chunks: number;
+  deleted_jobs: number;
+}> {
+  const qs = includeJobs ? "" : "?include_jobs=false";
+  return request(`/api/kb${qs}`, {
+    method: "DELETE",
+    token,
+  });
+}
+
 export function getKbChunk(
   token: string,
   documentId: string,

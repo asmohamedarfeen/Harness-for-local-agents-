@@ -23,6 +23,7 @@ import {
   UploadIcon,
 } from "../components/Icons";
 import {
+  clearKnowledgeBase,
   deleteKbDocument,
   getKbStats,
   ingestKbFolder,
@@ -35,6 +36,8 @@ import type {
   ClassificationLevel,
   KbCitation,
   KbDocument,
+  KbIngestErrorBreakdown,
+  KbIngestErrorEntry,
   KbIngestJob,
   KbStats,
   RagChunk,
@@ -131,6 +134,193 @@ function isJobActive(status: KbIngestJob["status"]): boolean {
   return status === "pending" || status === "queued" || status === "running";
 }
 
+interface ClassifiedIngestError {
+  file: string;
+  error: string;
+  reason: string;
+  label: string;
+  hint: string;
+}
+
+const REASON_TONES: Record<string, BadgeTone> = {
+  scanned_no_text: "yellow",
+  ocr_disabled: "yellow",
+  invalid_pdf_header: "red",
+  password_protected: "red",
+  file_too_large: "yellow",
+  ocr_failed: "red",
+  unsupported_format: "neutral",
+  extraction_error: "red",
+};
+
+function reasonBadgeTone(reason: string): BadgeTone {
+  return REASON_TONES[reason] ?? "neutral";
+}
+
+function defaultHintForReason(reason: string): string {
+  switch (reason) {
+    case "scanned_no_text":
+    case "ocr_disabled":
+      return "Enable OCR fallback and re-ingest, or extract pages in OCR Studio.";
+    case "invalid_pdf_header":
+      return "Verify the file is a valid PDF (not HTML, corrupted, or misnamed) and re-export it.";
+    case "password_protected":
+      return "Remove password protection locally before re-ingesting.";
+    case "file_too_large":
+      return "Split the document into smaller files or compress it below the local size limit.";
+    case "ocr_failed":
+      return "Inspect the document in OCR Studio or verify the local OCR runtime is available.";
+    case "unsupported_format":
+      return "Convert the file to PDF, DOCX, XLSX, MD, TXT, CSV, LOG, or JSON before ingesting.";
+    default:
+      return "Check file integrity and readability, then try re-ingesting or opening it in OCR Studio.";
+  }
+}
+
+function classifyIngestErrorClient(entry: KbIngestErrorEntry): ClassifiedIngestError {
+  const file = entry.file || "unknown";
+  const error = entry.error || "Unknown error";
+
+  if (entry.reason && entry.reason_label) {
+    return {
+      file,
+      error,
+      reason: entry.reason,
+      label: entry.reason_label,
+      hint: entry.hint || defaultHintForReason(entry.reason),
+    };
+  }
+
+  const msg = error.toLowerCase();
+  if (msg.includes("password") || msg.includes("encrypted") || msg.includes("decrypt")) {
+    return {
+      file,
+      error,
+      reason: "password_protected",
+      label: "Password-Protected PDF",
+      hint: defaultHintForReason("password_protected"),
+    };
+  }
+  if (msg.includes("ocr fallback is disabled") || msg.includes("ocr disabled")) {
+    return {
+      file,
+      error,
+      reason: "ocr_disabled",
+      label: "OCR Disabled",
+      hint: defaultHintForReason("ocr_disabled"),
+    };
+  }
+  if (
+    msg.includes("ocr failed") ||
+    msg.includes("ocr error") ||
+    msg.includes("tesseract") ||
+    msg.includes("glm-ocr")
+  ) {
+    return {
+      file,
+      error,
+      reason: "ocr_failed",
+      label: "OCR Failed",
+      hint: defaultHintForReason("ocr_failed"),
+    };
+  }
+  if (
+    msg.includes("scanned") ||
+    msg.includes("no extractable text") ||
+    msg.includes("no text layer") ||
+    msg.includes("no text found") ||
+    msg.includes("empty text")
+  ) {
+    return {
+      file,
+      error,
+      reason: "scanned_no_text",
+      label: "Scanned / No Text Layer",
+      hint: defaultHintForReason("scanned_no_text"),
+    };
+  }
+  if (
+    msg.includes("invalid pdf") ||
+    msg.includes("pdf header") ||
+    msg.includes("not a pdf") ||
+    msg.includes("malformed pdf") ||
+    msg.includes("corrupt") ||
+    msg.includes("eof marker")
+  ) {
+    return {
+      file,
+      error,
+      reason: "invalid_pdf_header",
+      label: "Invalid PDF Header",
+      hint: defaultHintForReason("invalid_pdf_header"),
+    };
+  }
+  if (
+    msg.includes("too large") ||
+    msg.includes("exceeds") ||
+    msg.includes("size limit") ||
+    msg.includes("max size")
+  ) {
+    return {
+      file,
+      error,
+      reason: "file_too_large",
+      label: "File Too Large",
+      hint: defaultHintForReason("file_too_large"),
+    };
+  }
+  if (
+    msg.includes("unsupported") ||
+    msg.includes("not supported") ||
+    msg.includes("unknown format") ||
+    msg.includes("extension")
+  ) {
+    return {
+      file,
+      error,
+      reason: "unsupported_format",
+      label: "Unsupported Format",
+      hint: defaultHintForReason("unsupported_format"),
+    };
+  }
+  return {
+    file,
+    error,
+    reason: entry.reason || "extraction_error",
+    label: entry.reason_label || "Extraction Error",
+    hint: entry.hint || defaultHintForReason("extraction_error"),
+  };
+}
+
+function buildErrorBreakdown(
+  job: KbIngestJob,
+  classified: ClassifiedIngestError[],
+): KbIngestErrorBreakdown[] {
+  if (Array.isArray(job.error_breakdown) && job.error_breakdown.length > 0) {
+    return [...job.error_breakdown]
+      .map((item) => ({
+        ...item,
+        hint: item.hint || defaultHintForReason(item.reason),
+      }))
+      .sort((a, b) => b.count - a.count);
+  }
+  const counts = new Map<string, KbIngestErrorBreakdown>();
+  for (const item of classified) {
+    const existing = counts.get(item.reason);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      counts.set(item.reason, {
+        reason: item.reason,
+        label: item.label,
+        count: 1,
+        hint: item.hint,
+      });
+    }
+  }
+  return Array.from(counts.values()).sort((a, b) => b.count - a.count);
+}
+
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -213,10 +403,11 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   const [ingestDept, setIngestDept] = useState<string>("operations");
   const [ingestClass, setIngestClass] = useState<ClassificationLevel>("internal");
   const [recursive, setRecursive] = useState(true);
-  const [ocrFallback, setOcrFallback] = useState(false);
+  const [ocrFallback, setOcrFallback] = useState(true);
   const [submittingIngest, setSubmittingIngest] = useState(false);
   const [jobs, setJobs] = useState<KbIngestJob[]>([]);
   const [expandedJobErrors, setExpandedJobErrors] = useState<Record<string, boolean>>({});
+  const [jobErrorFilter, setJobErrorFilter] = useState<Record<string, string | null>>({});
 
   // Single-file dropzone
   const [dragging, setDragging] = useState(false);
@@ -237,6 +428,8 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   // Table UI state
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmClearKb, setConfirmClearKb] = useState(false);
+  const [clearingKb, setClearingKb] = useState(false);
   const [error, setError] = useState("");
 
   // Debounce document table search input
@@ -515,6 +708,29 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     setExpandedJobErrors((prev) => ({ ...prev, [jobId]: !prev[jobId] }));
   }
 
+  async function handleClearKb() {
+    if (session.role !== "admin" || clearingKb) return;
+    setError("");
+    setIndexNote("");
+    setClearingKb(true);
+    try {
+      const res = await clearKnowledgeBase(session.token, true);
+      setConfirmClearKb(false);
+      setResults(null);
+      setExpandedJobErrors({});
+      setJobErrorFilter({});
+      setOffset(0);
+      setIndexNote(
+        `Cleared knowledge base (${res.deleted_documents} doc(s), ${res.deleted_chunks} chunk(s), ${res.deleted_jobs} job(s) removed).`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clear knowledge base.");
+    } finally {
+      setClearingKb(false);
+    }
+  }
+
   return (
     <div className="animate-enter space-y-4">
       {/* Compact header + inline telemetry pills */}
@@ -557,8 +773,51 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
             <RefreshIcon className="h-3.5 w-3.5" />
             Refresh
           </button>
+          {session.role === "admin" && (
+            <button
+              type="button"
+              onClick={() => setConfirmClearKb(true)}
+              disabled={clearingKb || ((kbStats?.documents ?? totalDocs) === 0 && jobs.length === 0)}
+              className="btn-press inline-flex items-center gap-1.5 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-[12px] font-medium text-[#991b1b] transition-colors hover:bg-[#fee2e2] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <TrashIcon className="h-3.5 w-3.5" />
+              Clear KB
+            </button>
+          )}
         </div>
       </header>
+
+      {confirmClearKb && (
+        <div
+          role="alertdialog"
+          aria-label="Confirm clearing knowledge base"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-[12px] text-[#991b1b]"
+        >
+          <span>
+            Delete <strong>all {kbStats?.documents ?? totalDocs} document(s)</strong>,{" "}
+            <strong>{kbStats?.chunks ?? 0} chunk(s)</strong>, and{" "}
+            <strong>{jobs.length} ingest job record(s)</strong> from the local knowledge base? This cannot be undone.
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmClearKb(false)}
+              disabled={clearingKb}
+              className="btn-press btn-secondary px-2.5 py-1 text-[11.5px] font-medium"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleClearKb()}
+              disabled={clearingKb}
+              className="btn-press rounded-md bg-[#b91c1c] px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-[#991b1b] disabled:opacity-50"
+            >
+              {clearingKb ? "Deleting..." : "Delete Everything"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {isReviewer && (
         <div className="rounded-md border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]">
@@ -732,7 +991,10 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
                   />
                   <span>Recursive</span>
                 </label>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-[#27272a]">
+                <label
+                  className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-[#27272a]"
+                  title="Automatically run local OCR on scanned PDFs that lack an embedded text layer"
+                >
                   <input
                     type="checkbox"
                     checked={ocrFallback}
@@ -741,6 +1003,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
                     className="h-3.5 w-3.5 rounded border-[#d4d4d8] accent-[#09090b]"
                   />
                   <span>OCR fallback</span>
+                  <span className="text-[11px] text-[#71717a]">(for scanned PDFs)</span>
                 </label>
                 <span className="text-[11px] text-[#71717a]">
                   Department & classification also tag single-file uploads below.
@@ -839,18 +1102,110 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
                           />
                         </div>
 
-                        {showErrors && errors.length > 0 && (
-                          <div className="rounded border border-[#fecaca] bg-[#0f1115] p-2 font-mono-data text-[10.5px] text-[#fca5a5]">
-                            {errors.map((entry, idx) => (
-                              <div key={idx} className="truncate py-0.5">
-                                <span className="text-[#e4e4e7]">
-                                  {entry.file || "unknown"}:
-                                </span>{" "}
-                                {entry.error || "Unknown error"}
+                        {showErrors && errors.length > 0 && (() => {
+                          const classified = errors.map(classifyIngestErrorClient);
+                          const breakdown = buildErrorBreakdown(job, classified);
+                          const activeReason = jobErrorFilter[job.job_id] ?? null;
+                          const activeBreakdown = activeReason
+                            ? breakdown.find((b) => b.reason === activeReason) ?? null
+                            : null;
+                          const visibleErrors = activeReason
+                            ? classified.filter((entry) => entry.reason === activeReason)
+                            : classified;
+                          return (
+                            <div className="space-y-2 rounded-md border border-[#fecaca]/90 bg-white p-2.5">
+                              {/* Grouped reason summary pills */}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setJobErrorFilter((prev) => ({
+                                      ...prev,
+                                      [job.job_id]: null,
+                                    }))
+                                  }
+                                  className={`btn-press inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-data text-[10.5px] font-medium tabular-nums transition-colors ${
+                                    activeReason === null
+                                      ? "border-[#09090b] bg-[#09090b] text-white"
+                                      : "border-[#e4e4e7] bg-[#fafafa] text-[#27272a] hover:bg-[#f4f4f5]"
+                                  }`}
+                                >
+                                  All ({classified.length})
+                                </button>
+                                {breakdown.map((item) => {
+                                  const isSelected = activeReason === item.reason;
+                                  return (
+                                    <button
+                                      key={item.reason}
+                                      type="button"
+                                      onClick={() =>
+                                        setJobErrorFilter((prev) => ({
+                                          ...prev,
+                                          [job.job_id]: isSelected ? null : item.reason,
+                                        }))
+                                      }
+                                      className={`btn-press inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                                        isSelected
+                                          ? "border-[#09090b] bg-[#09090b] text-white"
+                                          : "border-[#e4e4e7] bg-[#fafafa] text-[#27272a] hover:border-[#d4d4d8] hover:bg-[#f4f4f5]"
+                                      }`}
+                                    >
+                                      <span>{item.label}</span>
+                                      <span
+                                        className={`font-mono-data tabular-nums ${
+                                          isSelected ? "text-[#d4d4d8]" : "text-[#71717a]"
+                                        }`}
+                                      >
+                                        ({item.count})
+                                      </span>
+                                    </button>
+                                  );
+                                })}
                               </div>
-                            ))}
-                          </div>
-                        )}
+
+                              {/* Remediation hint banner when filtered to a specific reason */}
+                              {activeBreakdown?.hint && (
+                                <div className="rounded border border-[#e4e4e7] bg-[#fafafa] px-2.5 py-1.5 text-[11px] text-[#27272a]">
+                                  <span className="font-semibold text-[#09090b]">
+                                    Remediation:
+                                  </span>{" "}
+                                  {activeBreakdown.hint}
+                                </div>
+                              )}
+
+                              {/* Scrollable wrapped error list */}
+                              <div className="max-h-80 divide-y divide-[#e4e4e7] overflow-y-auto rounded border border-[#e4e4e7] bg-[#fafafa]">
+                                {visibleErrors.map((entry, idx) => (
+                                  <div
+                                    key={`${entry.file}-${idx}`}
+                                    className="space-y-1 px-2.5 py-2 text-[11px]"
+                                  >
+                                    <div className="flex flex-wrap items-start justify-between gap-2">
+                                      <span className="font-mono-data min-w-0 flex-1 break-all font-medium text-[#09090b]">
+                                        {entry.file}
+                                      </span>
+                                      <Badge
+                                        tone={reasonBadgeTone(entry.reason)}
+                                        size="sm"
+                                        className="shrink-0"
+                                      >
+                                        {entry.label}
+                                      </Badge>
+                                    </div>
+                                    <p className="whitespace-pre-wrap break-words text-[#991b1b]">
+                                      {entry.error}
+                                    </p>
+                                    {activeReason === null && entry.hint && (
+                                      <p className="whitespace-pre-wrap break-words text-[10.5px] text-[#71717a]">
+                                        Hint: {entry.hint}
+                                      </p>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     );
                   })}

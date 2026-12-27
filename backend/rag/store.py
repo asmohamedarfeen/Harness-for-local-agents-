@@ -28,6 +28,22 @@ _VALID_ROLES: frozenset[str] = frozenset({"admin", "engineer", "reviewer"})
 _DEFAULT_ALLOWED_ROLES: list[str] = ["admin", "engineer", "reviewer"]
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-/]+")
 
+STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "in", "on", "at", "to", "for", "of", "is", "are",
+        "was", "were", "be", "been", "being", "or", "and", "but", "if", "then",
+        "so", "it", "its", "this", "that", "these", "those", "what", "which",
+        "who", "whom", "how", "why", "when", "where", "your", "my", "our",
+        "their", "his", "her", "you", "me", "we", "they", "can", "could",
+        "should", "would", "will", "do", "does", "did", "have", "has", "had",
+        "about", "like", "just", "generally", "also", "very", "some", "any",
+        "all", "with", "from", "by", "as", "into", "details", "detail",
+        "document", "documents", "doc", "docs", "file", "files", "kb",
+        "knowledge", "base", "tell", "give", "show", "list", "explain",
+        "summarize", "overview", "acknowledge", "word", "one",
+    }
+)
+
 _DOCUMENT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("doc_type", "TEXT NOT NULL DEFAULT 'sop'"),
     ("department", "TEXT NOT NULL DEFAULT 'general'"),
@@ -615,11 +631,12 @@ def _sanitize_fts5_query(query: str) -> str:
     seen: set[str] = set()
     terms: list[str] = []
     for tok in tokens:
-        key = tok.lower()
-        if key in seen:
+        cleaned = tok.strip(".,;:!?\"'()[]{}_-/")
+        key = cleaned.lower()
+        if len(key) <= 1 or key in STOPWORDS or key in seen:
             continue
         seen.add(key)
-        escaped = tok.replace('"', '""')
+        escaped = cleaned.replace('"', '""')
         terms.append(f'"{escaped}"')
         if len(terms) >= 32:
             break
@@ -813,6 +830,154 @@ def kb_stats(*, role: str = "admin", db_path: str | Path | None = None) -> dict[
     }
 
 
+def _compute_common_parent(parents: list[str]) -> str | None:
+    unique = sorted(set(parents))
+    if len(unique) < 2:
+        return None
+    try:
+        common = os.path.commonpath(unique)
+    except ValueError:
+        return None
+    return common or None
+
+
+def kb_overview(
+    *,
+    role: str = "admin",
+    department: str | None = None,
+    max_groups: int = 20,
+    max_samples_per_group: int = 5,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return an RBAC-scoped corpus overview with folder taxonomy and compact LLM summary."""
+    norm_role = normalize_role(role)
+    where_sql, params = _build_doc_filter_sql(
+        alias="d",
+        role=role,
+        department=department,
+    )
+    sql = (
+        "SELECT d.id, d.filename, d.chunk_count, d.doc_type, d.department, "
+        "d.classification, d.allowed_roles_json, d.source_path "
+        f"FROM documents d WHERE {where_sql} "
+        "ORDER BY d.source_path ASC, d.filename ASC"
+    )
+    with _managed_conn(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    accessible: list[dict[str, Any]] = []
+    departments: dict[str, int] = {}
+    classifications: dict[str, int] = {}
+    doc_types: dict[str, int] = {}
+    total_chunks = 0
+    parents: list[str] = []
+
+    for r in rows:
+        allowed_roles = _parse_allowed_roles(r["allowed_roles_json"])
+        if not role_can_access(role, str(r["classification"]), allowed_roles):
+            continue
+        dept = str(r["department"] or "general")
+        cls = normalize_classification(r["classification"])
+        dtype = str(r["doc_type"] or "sop")
+        src = str(r["source_path"] or "").strip()
+        parent = os.path.normpath(os.path.dirname(src)) if src else ""
+        if parent == ".":
+            parent = ""
+        if parent:
+            parents.append(parent)
+        chunk_count = int(r["chunk_count"] or 0)
+        total_chunks += chunk_count
+        departments[dept] = departments.get(dept, 0) + 1
+        classifications[cls] = classifications.get(cls, 0) + 1
+        doc_types[dtype] = doc_types.get(dtype, 0) + 1
+        accessible.append(
+            {
+                "document_id": str(r["id"]),
+                "filename": str(r["filename"]),
+                "chunk_count": chunk_count,
+                "parent": parent,
+            }
+        )
+
+    common_root = _compute_common_parent(parents)
+    grouped: dict[str, dict[str, Any]] = {}
+    for item in accessible:
+        parent = item["parent"]
+        if not parent:
+            folder_label = "Root (top-level)"
+        elif common_root is not None:
+            try:
+                rel = os.path.relpath(parent, common_root)
+            except ValueError:
+                rel = parent
+            folder_label = (
+                "Root (top-level)"
+                if rel in {"", "."}
+                else rel.replace(os.sep, "/")
+            )
+        else:
+            folder_label = os.path.basename(parent) or "Root (top-level)"
+
+        entry = grouped.get(folder_label)
+        if entry is None:
+            entry = {
+                "folder": folder_label,
+                "doc_count": 0,
+                "chunk_count": 0,
+                "sample_files": [],
+            }
+            grouped[folder_label] = entry
+        entry["doc_count"] += 1
+        entry["chunk_count"] += item["chunk_count"]
+        fname = item["filename"]
+        if (
+            len(entry["sample_files"]) < max(1, int(max_samples_per_group))
+            and fname not in entry["sample_files"]
+        ):
+            entry["sample_files"].append(fname)
+
+    all_groups = sorted(
+        grouped.values(),
+        key=lambda g: (-int(g["doc_count"]), str(g["folder"]).lower()),
+    )
+    cap = max(1, int(max_groups))
+    folder_groups = all_groups[:cap]
+    remaining_groups = max(0, len(all_groups) - len(folder_groups))
+
+    total_docs = len(accessible)
+    if total_docs == 0:
+        summary_text = f"KB Overview: 0 documents, 0 chunks (role: {norm_role})."
+    else:
+        dept_str = ", ".join(f"{k}:{v}" for k, v in sorted(departments.items()))
+        cls_str = ", ".join(f"{k}:{v}" for k, v in sorted(classifications.items()))
+        type_str = ", ".join(f"{k}:{v}" for k, v in sorted(doc_types.items()))
+        lines = [
+            f"KB Overview: {total_docs} documents, {total_chunks} chunks",
+            f"Departments: {dept_str} | Classifications: {cls_str} | Types: {type_str}",
+            f"Folders ({len(all_groups)}):",
+        ]
+        for g in folder_groups:
+            samples = ", ".join(g["sample_files"])
+            lines.append(
+                f"- {g['folder']} ({g['doc_count']} docs, {g['chunk_count']} chunks): {samples}"
+            )
+        if remaining_groups > 0:
+            lines.append(f"- ... and {remaining_groups} more folder(s)")
+        summary_text = "\n".join(lines)
+
+    return {
+        "total_documents": total_docs,
+        "total_chunks": total_chunks,
+        "departments": departments,
+        "classifications": classifications,
+        "doc_types": doc_types,
+        "folder_groups": folder_groups,
+        "remaining_groups": remaining_groups,
+        "summary_text": summary_text,
+        "role": norm_role,
+    }
+
+
 def delete_document(document_id: str, *, db_path: str | Path | None = None) -> bool:
     """Delete a document, its FTS5 entries, and cascade-remove all its chunks."""
     with _managed_conn(db_path) as conn:
@@ -820,6 +985,33 @@ def delete_document(document_id: str, *, db_path: str | Path | None = None) -> b
             conn.execute("DELETE FROM document_chunks_fts WHERE document_id = ?", (document_id,))
         cur = conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
         return cur.rowcount > 0
+
+
+def clear_knowledge_base(
+    *,
+    include_jobs: bool = True,
+    db_path: str | Path | None = None,
+) -> dict[str, int]:
+    """Delete all documents, chunks, FTS5 entries, and optionally ingest job history."""
+    with _managed_conn(db_path) as conn:
+        doc_count = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
+        chunk_count = int(conn.execute("SELECT COUNT(*) FROM document_chunks").fetchone()[0])
+        job_count = (
+            int(conn.execute("SELECT COUNT(*) FROM ingest_jobs").fetchone()[0])
+            if include_jobs
+            else 0
+        )
+        if fts5_available(conn):
+            conn.execute("DELETE FROM document_chunks_fts")
+        conn.execute("DELETE FROM document_chunks")
+        conn.execute("DELETE FROM documents")
+        if include_jobs:
+            conn.execute("DELETE FROM ingest_jobs")
+    return {
+        "deleted_documents": doc_count,
+        "deleted_chunks": chunk_count,
+        "deleted_jobs": job_count,
+    }
 
 
 def load_candidate_chunks(
@@ -843,7 +1035,8 @@ def load_candidate_chunks(
     emb_cols = "c.embedding_blob, c.embedding_json, c.embedding_dim" if include_embeddings else "NULL AS embedding_blob, NULL AS embedding_json, c.embedding_dim"
     sql = (
         f"SELECT c.chunk_id, c.document_id, c.page_no, c.content, c.tags_json, {emb_cols}, "
-        "d.filename, d.sha256, d.doc_type, d.department, d.classification, d.allowed_roles_json "
+        "d.filename, d.sha256, d.doc_type, d.department, d.classification, d.allowed_roles_json, "
+        "d.source_path "
         "FROM document_chunks c "
         "JOIN documents d ON d.id = c.document_id "
         f"WHERE {where_sql}"
@@ -880,6 +1073,7 @@ def load_candidate_chunks(
                 "department": str(r["department"] or "general"),
                 "classification": normalize_classification(r["classification"]),
                 "allowed_roles": allowed_roles,
+                "source_path": str(r["source_path"] or ""),
             }
         )
     return out

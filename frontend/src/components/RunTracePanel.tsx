@@ -11,12 +11,105 @@ import {
   FileTextIcon,
 } from "./Icons";
 
+export interface FormattedRunError {
+  title: string;
+  summary: string;
+  details: string | null;
+}
+
+export function formatRunError(raw: string): FormattedRunError {
+  const text = (raw || "").trim();
+  if (!text) {
+    return {
+      title: "Run failed",
+      summary: "An unexpected error occurred. Try retrying the turn.",
+      details: null,
+    };
+  }
+
+  const lower = text.toLowerCase();
+
+  if (lower.includes("missing content or tool_calls")) {
+    return {
+      title: "Model ended without a final answer",
+      summary:
+        "The model finished reasoning (or hit a token limit) without emitting a final reply. Try retrying the turn.",
+      details: text,
+    };
+  }
+
+  if (lower.includes("ollama http")) {
+    const statusMatch = text.match(/ollama http\s+(\d{3})/i);
+    const statusCode = statusMatch ? statusMatch[1] : "";
+    return {
+      title: statusCode
+        ? `Model server error (HTTP ${statusCode})`
+        : "Model server error",
+      summary:
+        "The local Ollama server returned an error response. Try retrying the turn or check the technical details.",
+      details: text,
+    };
+  }
+
+  if (lower.includes("timeout") || lower.includes("timed out")) {
+    return {
+      title: "Model request timed out",
+      summary:
+        "The local model took too long to respond. Try retrying or narrowing your prompt.",
+      details: text,
+    };
+  }
+
+  if (lower.includes("connection refused")) {
+    return {
+      title: "Model server unreachable",
+      summary:
+        "Could not connect to the local model server. Make sure Ollama is running, then retry.",
+      details: text,
+    };
+  }
+
+  // Split trailing raw JSON payload (e.g. "Some error: {...}") so the main box stays readable
+  const jsonStart = text.indexOf("{");
+  if (jsonStart >= 0) {
+    const prefix = text
+      .slice(0, jsonStart)
+      .replace(/[:\s-]+$/, "")
+      .trim();
+    const trailing = text.slice(jsonStart).trim();
+    if (trailing.endsWith("}") || trailing.length > 80) {
+      return {
+        title: prefix ? "Run failed" : "Model error",
+        summary:
+          prefix ||
+          "The model returned an error payload. Open technical details for the full response.",
+        details: text,
+      };
+    }
+  }
+
+  if (text.length > 220) {
+    return {
+      title: "Run failed",
+      summary: `${text.slice(0, 180).trim()}…`,
+      details: text,
+    };
+  }
+
+  return {
+    title: "Run failed",
+    summary: text,
+    details: null,
+  };
+}
+
 export interface RunTracePanelProps {
   trace: RunTrace | null;
   liveElapsedSec: number;
   isRunning: boolean;
   onClose?: () => void;
   onSelectCitation?: (citation: KbCitation) => void;
+  onRetry?: () => void;
 }
 
 type NodeKey = "route" | "plan" | "think" | "tools" | "stream";
@@ -338,12 +431,14 @@ export function RunTracePanel({
   isRunning,
   onClose,
   onSelectCitation,
+  onRetry,
 }: RunTracePanelProps) {
   const [thinkingManual, setThinkingManual] = useState<{ turnId: string; open: boolean } | null>(
     null,
   );
   const [logOpen, setLogOpen] = useState(true);
   const [copiedThink, setCopiedThink] = useState(false);
+  const [copiedError, setCopiedError] = useState(false);
 
   const thinkingScrollRef = useRef<HTMLDivElement | null>(null);
   const logScrollRef = useRef<HTMLDivElement | null>(null);
@@ -399,6 +494,28 @@ export function RunTracePanel({
     }
     return { total: trace.toolCalls.length, running, ok, err, maxMs };
   }, [trace]);
+
+  const copyErrorTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyErrorTimerRef.current !== null) {
+        window.clearTimeout(copyErrorTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyError = async (raw: string) => {
+    try {
+      await navigator.clipboard.writeText(raw);
+      setCopiedError(true);
+      if (copyErrorTimerRef.current !== null) {
+        window.clearTimeout(copyErrorTimerRef.current);
+      }
+      copyErrorTimerRef.current = window.setTimeout(() => setCopiedError(false), 1500);
+    } catch {
+      // clipboard API unavailable
+    }
+  };
 
   const handleCopyThinking = async () => {
     if (!trace?.thinkingText) return;
@@ -742,7 +859,7 @@ export function RunTracePanel({
                   <span className="text-[#8b93a5]">Waiting for first token…</span>
                 ) : (
                   <span className="text-[#8b93a5]">
-                    No &lt;think&gt; trace emitted by model.
+                    Thinking disabled or not emitted for this turn.
                   </span>
                 )}
               </div>
@@ -753,7 +870,7 @@ export function RunTracePanel({
                 ? `${trace.thinkingText.length} chars captured (click to expand)`
                 : isWaitingFirstToken
                   ? "Waiting for first token…"
-                  : "No <think> trace emitted by model."}
+                  : "Thinking disabled or not emitted for this turn."}
             </p>
           )}
         </section>
@@ -765,11 +882,21 @@ export function RunTracePanel({
               Tools
             </span>
             <Badge
-              tone={toolStats.running > 0 ? "blue" : toolStats.err > 0 ? "red" : "neutral"}
+              tone={
+                toolStats.running > 0
+                  ? "blue"
+                  : toolStats.err > 0
+                    ? toolStats.ok > 0
+                      ? "yellow"
+                      : "red"
+                    : "neutral"
+              }
               size="sm"
               pulse={toolStats.running > 0}
             >
-              {toolStats.total} queried
+              {toolStats.err > 0 && toolStats.ok > 0
+                ? `${toolStats.ok} ok · ${toolStats.err} err`
+                : `${toolStats.total} queried`}
             </Badge>
           </div>
 
@@ -777,7 +904,9 @@ export function RunTracePanel({
             <p className="text-[11.5px] text-[#71717a]">
               {trace.agentMode
                 ? "No tools called yet."
-                : "Direct chat (tools run in Agent mode)."}
+                : trace.kbCitations && trace.kbCitations.length > 0
+                  ? "Pre-flight KB overview + hybrid retrieval (full tool loop in Agent mode)."
+                  : "Direct chat (tools run in Agent mode)."}
             </p>
           ) : (
             <div className="space-y-1.5">
@@ -923,7 +1052,10 @@ export function RunTracePanel({
                       className={`mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full ${EVENT_DOT_COLOR[ev.tone]}`}
                     />
                     <span className="text-[#e4e7ec] shrink-0 font-medium">{ev.event}</span>
-                    <span className="text-[#8b93a5] min-w-0 break-words flex-1">
+                    <span
+                      title={ev.summary}
+                      className="text-[#8b93a5] min-w-0 break-words flex-1 line-clamp-3"
+                    >
                       {ev.summary}
                     </span>
                   </div>
@@ -937,14 +1069,88 @@ export function RunTracePanel({
       {/* 7. Footer Strip (only real data) */}
       {hasFooter && (
         <div className="px-3.5 py-2.5 border-t border-[#e4e4e7] bg-[#fafafa] space-y-2 shrink-0">
-          {trace.error && (
-            <div
-              role="alert"
-              className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1.5 text-[11.5px] text-[#991b1b] break-words"
-            >
-              {trace.error}
-            </div>
-          )}
+          {trace.error &&
+            (() => {
+              const formatted = formatRunError(trace.error);
+              const hasPartialProgress =
+                trace.stage === "error" && (toolStats.ok > 0 || trace.filesWritten.length > 0);
+              return (
+                <div className="space-y-1.5">
+                  {hasPartialProgress && (
+                    <div className="rounded-md border border-[#fde68a] bg-[#fffbeb] px-2.5 py-1.5 text-[11px] text-[#92400e] space-y-1">
+                      <div className="font-semibold">Partial progress saved before error</div>
+                      <div className="text-[10.5px]">
+                        {toolStats.ok > 0 && (
+                          <span>
+                            {toolStats.ok} completed {toolStats.ok === 1 ? "tool call" : "tool calls"}
+                          </span>
+                        )}
+                        {toolStats.ok > 0 && trace.filesWritten.length > 0 && " · "}
+                        {trace.filesWritten.length > 0 && (
+                          <span>
+                            {trace.filesWritten.length}{" "}
+                            {trace.filesWritten.length === 1 ? "file" : "files"} saved
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <div
+                    role="alert"
+                    className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-2 text-[11.5px] text-[#991b1b] space-y-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold leading-snug">{formatted.title}</div>
+                        <p className="mt-0.5 text-[11px] leading-snug text-[#991b1b]/90">
+                          {formatted.summary}
+                        </p>
+                      </div>
+                      {onRetry && !isRunning && (
+                        <button
+                          type="button"
+                          onClick={onRetry}
+                          className="btn-press shrink-0 rounded border border-[#fecaca] bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#991b1b] hover:bg-[#fee2e2] cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                    {formatted.details && (
+                      <details className="rounded border border-[#fecaca]/80 bg-white/70">
+                        <summary className="cursor-pointer select-none px-2 py-1 text-[10.5px] font-medium text-[#991b1b]/90 hover:text-[#991b1b]">
+                          Technical details
+                        </summary>
+                        <div className="border-t border-[#fecaca]/60 px-2 py-1.5 space-y-1.5">
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyError(formatted.details!)}
+                              className="btn-press inline-flex items-center gap-1 rounded border border-[#fecaca] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#991b1b] hover:bg-[#fef2f2] cursor-pointer"
+                            >
+                              {copiedError ? (
+                                <>
+                                  <CheckIcon className="w-2.5 h-2.5 text-[#166534]" />
+                                  <span className="text-[#166534]">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <CopyIcon className="w-2.5 h-2.5" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <pre className="font-mono-data text-[10px] leading-[1.4] text-[#7f1d1d] whitespace-pre-wrap break-all max-h-[120px] overflow-y-auto">
+                            {formatted.details}
+                          </pre>
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
           {trace.filesWritten.length > 0 && (
             <div className="flex flex-wrap gap-1.5">

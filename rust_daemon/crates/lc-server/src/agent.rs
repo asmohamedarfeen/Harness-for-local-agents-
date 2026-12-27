@@ -16,7 +16,10 @@ use lc_core::{escape_json, TraceContext};
 use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
 use lc_router::{classify_role, TaskHints};
 
-use crate::auth::{extract_json_string, extract_json_string_array, extract_json_u64, role_to_str};
+use crate::auth::{
+    extract_json_bool, extract_json_string, extract_json_string_array, extract_json_u64,
+    role_to_str,
+};
 use crate::routes::{
     allowed_loopback_origin, current_unix_ms, current_unix_s, format_iso8601_utc,
     is_live_llm_enabled, require_auth, resolve_repo_root, write_sse_chunk, HttpRequest,
@@ -34,11 +37,18 @@ const AGENT_SYSTEM_PROMPT: &str = "\
 You are LocalCodex, a sovereign on-premise AI agent running locally.\n\
 You can call one or more local tools per turn using native tool calls (or by replying with a JSON object: {\"tool\": \"sandbox.run\", \"args\": {\"code\": \"print(12 * 12)\"}}).\n\
 When the user asks to create, edit, append, modify, or fix a file in the active workspace folder, ALWAYS call the appropriate fs.* tool (fs.write, fs.edit, fs.append) directly to update the file on disk. NEVER paste replacement code in chat without modifying the file. After editing, give a concise summary of what changed.\n\
+Research & Sovereignty Guardrails:\n\
+- When asked to analyze, report on, compare, or build a dashboard/HTML visual from the Knowledge Base, ALWAYS call `kb.analytics` (and `kb.search` / `kb.list_docs` for specific excerpts) BEFORE calling `fs.write`.\n\
+- NEVER invent approximate counts like '40+', '20+', '15+' or guess acronym meanings (e.g., never assume GPA means General Power of Attorney without checking the documents). Use ONLY exact counts and verified facts from tool outputs.\n\
+- ZERO EXTERNAL CDNs: Any HTML, CSS, or JS file you write MUST be 100% self-contained offline. NEVER include `<link>` or `<script>` tags pointing to `https://` CDNs (no FontAwesome CDN, Google Fonts, Chart.js CDN, etc.) — use inline SVG icons and inline CSS/JS only.\n\
 Available tools:\n\
 - sandbox.run: Execute isolated Python math/logic. args: {\"code\": \"<python>\"}\n\
 - sandbox.check: Check Python code safety. args: {\"code\": \"<python>\"}\n\
 - deliverable.docx: Create a sealed Word approval note. args: {\"title\": \"...\", \"summary\": \"...\", \"findings\": [{\"title\": \"Finding 1\", \"detail\": \"...\"}], \"recommendation\": \"...\"}\n\
 - ocr.validate: Validate file header magic bytes. args: {\"filename\": \"...\", \"size_bytes\": 1024}\n\
+- kb.overview: Get a corpus-level overview of the entire local knowledge base (total documents, chunks, folder categories, sample filenames). args: {\"department\": \"<optional>\"}\n\
+- kb.analytics: Run deterministic full-corpus analytics across EVERY document in the local knowledge base (exact mutually-exclusive category counts summing to total_documents, folder counts, insurer breakdown, financial years, policy numbers, vehicle registrations, and unindexed zip warnings). args: {\"department\": \"<optional>\", \"include_documents\": false}\n\
+- kb.list_docs: List indexed knowledge base documents with optional filtering and pagination. args: {\"department\": \"<optional>\", \"limit\": 20, \"offset\": 0, \"search\": \"<optional>\"}\n\
 - kb.search: Search the local company knowledge base (manuals, SOPs, inspection reports, P&IDs) with hybrid BM25+vector RRF. args: {\"query\": \"<search terms>\", \"top_k\": 5} (omit \"department\" unless the user explicitly asks to filter by a department)\n\
 - kb.get_doc: Fetch exact chunk content & citation metadata for a document chunk. args: {\"document_id\": \"<doc id>\", \"chunk_id\": \"<chunk id>\"}\n\
 When you have the final answer for the user, reply in plain Markdown (do NOT output a tool JSON object).";
@@ -187,6 +197,47 @@ pub(crate) fn build_sanitized_rag_args(
 ) -> Option<(&'static str, String)> {
     let role = role_to_str(user_role);
     match tool {
+        "kb.overview" => {
+            let mut parts = vec![format!("\"user_role\":\"{}\"", escape_json(role))];
+            if let Some(dept) = extract_json_string(raw_args_json, "department")
+                .filter(|d| !d.trim().is_empty())
+            {
+                parts.push(format!("\"department\":\"{}\"", escape_json(&dept)));
+            }
+            Some(("kb_overview", format!("{{{}}}", parts.join(","))))
+        }
+        "kb.analytics" => {
+            let mut parts = vec![format!("\"user_role\":\"{}\"", escape_json(role))];
+            if let Some(dept) = extract_json_string(raw_args_json, "department")
+                .filter(|d| !d.trim().is_empty())
+            {
+                parts.push(format!("\"department\":\"{}\"", escape_json(&dept)));
+            }
+            let include_documents =
+                extract_json_bool(raw_args_json, "include_documents").unwrap_or(false);
+            parts.push(format!("\"include_documents\":{include_documents}"));
+            Some(("kb_analytics", format!("{{{}}}", parts.join(","))))
+        }
+        "kb.list_docs" => {
+            let mut parts = vec![format!("\"user_role\":\"{}\"", escape_json(role))];
+            if let Some(dept) = extract_json_string(raw_args_json, "department")
+                .filter(|d| !d.trim().is_empty())
+            {
+                parts.push(format!("\"department\":\"{}\"", escape_json(&dept)));
+            }
+            if let Some(limit) = extract_json_u64(raw_args_json, "limit") {
+                parts.push(format!("\"limit\":{}", limit.clamp(1, 100)));
+            }
+            if let Some(offset) = extract_json_u64(raw_args_json, "offset") {
+                parts.push(format!("\"offset\":{offset}"));
+            }
+            if let Some(search) = extract_json_string(raw_args_json, "search")
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(format!("\"search\":\"{}\"", escape_json(&search)));
+            }
+            Some(("list_docs", format!("{{{}}}", parts.join(","))))
+        }
         "kb.search" => {
             let query = extract_json_string(raw_args_json, "query").unwrap_or_default();
             let top_k = extract_json_u64(raw_args_json, "top_k")
@@ -781,12 +832,124 @@ impl AgentMessage {
 #[derive(Debug, Clone)]
 struct OllamaTurn {
     content: String,
+    thinking: Option<String>,
     native_tool_calls: Vec<ParsedToolCall>,
     raw_tool_calls_json: Option<String>,
+    done_reason: Option<String>,
+}
+
+/// Decodes an HTTP `Transfer-Encoding: chunked` body into a plain string.
+fn decode_chunked_body(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
+            // Fallback: return whatever remains if framing is incomplete.
+            out.push_str(rest);
+            break;
+        };
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            out.push_str(rest);
+            break;
+        };
+        if chunk_len == 0 {
+            break;
+        }
+        let take = chunk_len.min(after_size.len());
+        out.push_str(&after_size[..take]);
+        let after_chunk = &after_size[take..];
+        rest = after_chunk.strip_prefix("\r\n").unwrap_or(after_chunk);
+    }
+    out
+}
+
+/// Parses an HTTP/1.1 response into `(status_code, decoded_body)`.
+///
+/// Defaults `status_code` to `200` if the status line cannot be parsed, and
+/// decodes `Transfer-Encoding: chunked` bodies automatically.
+pub(crate) fn parse_http_response(raw: &str) -> (u16, String) {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return (200, raw.to_string());
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(200);
+    let is_chunked = head.lines().skip(1).any(|line| {
+        if let Some((name, value)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let decoded = if is_chunked {
+        decode_chunked_body(body)
+    } else {
+        body.to_string()
+    };
+    (status, decoded)
+}
+
+/// Collapses whitespace and truncates an error string so raw multi-KB JSON is never shown.
+pub(crate) fn truncate_error_summary(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut s: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+/// Returns `true` when an Ollama transport/server error is safe to retry.
+pub(crate) fn is_transient_ollama_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("blocked non-loopback") || lower.contains("connection refused") {
+        return false;
+    }
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("reset")
+        || lower.contains("broken pipe")
+        || lower.contains("eof")
+        || lower.contains("http 5")
+        || lower.contains("missing content or tool_calls")
+        || lower.contains("empty ollama reply")
+        || lower.contains("malformed")
+}
+
+/// Builds a concise partial-completion message when an agent run fails after tool calls succeeded.
+pub(crate) fn build_partial_summary(
+    tool_calls_count: usize,
+    written_files: &[String],
+    error: &str,
+) -> String {
+    let mut out = format!(
+        "I completed {tool_calls_count} tool action{} before encountering a model error.",
+        if tool_calls_count == 1 { "" } else { "s" }
+    );
+    if !written_files.is_empty() {
+        out.push_str("\n\nFiles created or updated:\n");
+        for path in written_files {
+            out.push_str("- `");
+            out.push_str(path);
+            out.push_str("`\n");
+        }
+    }
+    out.push_str(&format!("\nError: {}", truncate_error_summary(error, 240)));
+    out
 }
 
 fn build_ollama_tools_json(has_workspace: bool) -> String {
     let mut tools = vec![
+        r#"{"type":"function","function":{"name":"kb.overview","description":"Get a corpus-level overview of the entire indexed Knowledge Base (total docs, chunks, folder categories, sample filenames).","parameters":{"type":"object","properties":{"department":{"type":"string"}}}}}"#,
+        r#"{"type":"function","function":{"name":"kb.analytics","description":"Run deterministic full-corpus analytics across EVERY document in the local knowledge base (exact mutually-exclusive category counts summing to total_documents, folder counts, insurer breakdown, financial years, policy numbers, vehicle registrations, and unindexed zip warnings).","parameters":{"type":"object","properties":{"department":{"type":"string"},"include_documents":{"type":"boolean"}}}}}"#,
+        r#"{"type":"function","function":{"name":"kb.list_docs","description":"List indexed Knowledge Base documents with optional filtering and pagination.","parameters":{"type":"object","properties":{"department":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"},"search":{"type":"string"}}}}}"#,
         r#"{"type":"function","function":{"name":"kb.search","description":"Hybrid search indexed Knowledge Base documents with RBAC.","parameters":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer"}},"required":["query"]}}}"#,
         r#"{"type":"function","function":{"name":"kb.get_doc","description":"Read a specific KB document chunk by id.","parameters":{"type":"object","properties":{"document_id":{"type":"string"},"chunk_id":{"type":"string"}},"required":["document_id","chunk_id"]}}}"#,
         r#"{"type":"function","function":{"name":"sandbox.run","description":"Execute isolated Python math/logic.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}"#,
@@ -934,33 +1097,92 @@ fn call_ollama_chat(
 
     let mut stream = TcpStream::connect(host_port)
         .map_err(|e| format!("failed connecting to Ollama at {host_port}: {e}"))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
     stream
         .write_all(http_req.as_bytes())
         .map_err(|e| format!("failed writing Ollama request: {e}"))?;
-    let _ = stream.flush();
-
-    let mut raw = String::new();
     stream
-        .read_to_string(&mut raw)
+        .flush()
+        .map_err(|e| format!("failed flushing Ollama request: {e}"))?;
+
+    let mut raw_bytes = Vec::new();
+    stream
+        .read_to_end(&mut raw_bytes)
         .map_err(|e| format!("failed reading Ollama response: {e}"))?;
-    let (_head, body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed Ollama HTTP response".to_string())?;
-    let raw_tool_calls_json = extract_raw_array(body, "tool_calls");
-    let native_tool_calls = parse_all_native_tool_calls(body);
-    let content = extract_json_string(body, "content").unwrap_or_default();
-    if native_tool_calls.is_empty() && content.is_empty() {
+    let raw = String::from_utf8_lossy(&raw_bytes);
+    if !raw.contains("\r\n\r\n") {
+        return Err("malformed Ollama HTTP response".to_string());
+    }
+    let (status, body) = parse_http_response(&raw);
+    let json_error = extract_json_string(&body, "error").filter(|e| !e.trim().is_empty());
+    if status >= 400 || json_error.is_some() {
+        let detail = json_error.unwrap_or_else(|| body.clone());
         return Err(format!(
-            "missing content or tool_calls in Ollama reply: {}",
-            &body[..body.len().min(240)]
+            "Ollama HTTP {status}: {}",
+            truncate_error_summary(&detail, 240)
+        ));
+    }
+    let raw_tool_calls_json = extract_raw_array(&body, "tool_calls");
+    let native_tool_calls = parse_all_native_tool_calls(&body);
+    let content = extract_json_string(&body, "content").unwrap_or_default();
+    let thinking = extract_json_string(&body, "thinking").filter(|s| !s.trim().is_empty());
+    let done_reason = extract_json_string(&body, "done_reason");
+    if native_tool_calls.is_empty() && content.is_empty() && thinking.is_none() {
+        return Err(format!(
+            "empty Ollama reply (done_reason={})",
+            done_reason.as_deref().unwrap_or("unknown")
         ));
     }
     Ok(OllamaTurn {
         content,
+        thinking,
         native_tool_calls,
         raw_tool_calls_json,
+        done_reason,
     })
+}
+
+fn call_ollama_chat_with_retry(
+    model_id: &str,
+    messages: &[AgentMessage],
+    num_ctx: u32,
+    think: bool,
+    has_workspace: bool,
+    out: &mut impl Write,
+    trace_id: &str,
+    task_id: &str,
+    ts: &str,
+) -> Result<OllamaTurn, String> {
+    let backoffs_ms = [500u64, 1500u64];
+    let mut attempt = 0usize;
+    loop {
+        match call_ollama_chat(model_id, messages, num_ctx, think, has_workspace) {
+            Ok(turn) => return Ok(turn),
+            Err(err) => {
+                if attempt < backoffs_ms.len() && is_transient_ollama_error(&err) {
+                    let delay = backoffs_ms[attempt];
+                    let next_attempt = attempt + 2;
+                    let _ = write_sse_chunk(
+                        out,
+                        trace_id,
+                        task_id,
+                        ts,
+                        "model_loading",
+                        &format!(
+                            "{{\"model\":\"{}\",\"retrying\":true,\"attempt\":{next_attempt},\"reason\":\"{}\"}}",
+                            escape_json(model_id),
+                            escape_json(&truncate_error_summary(&err, 120))
+                        ),
+                    );
+                    std::thread::sleep(Duration::from_millis(delay));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
 }
 
 /// Executes a bounded multi-step tool loop over SSE (`POST /api/agent/run`).
@@ -979,6 +1201,8 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
         cancel_flag,
         user_role,
         prompt,
+        use_kb,
+        kb_department,
         mode,
         conversation_id,
         compacted_history,
@@ -1034,6 +1258,9 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
             None => format!("agent-conv-{}", guard.next_task_seq),
         };
         let mode_str = extract_json_string(&req.body, "mode").unwrap_or_else(|| "sandbox_auto".into());
+        let use_kb = extract_json_bool(&req.body, "use_kb").unwrap_or(false);
+        let kb_department = extract_json_string(&req.body, "kb_department")
+            .filter(|d| !d.trim().is_empty());
         let mode = match mode_str.as_str() {
             "plan" => PermissionMode::Plan,
             "request_review" => PermissionMode::RequestReview,
@@ -1092,6 +1319,8 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
             cancel_flag,
             claims.role,
             prompt,
+            use_kb,
+            kb_department,
             mode,
             conversation_id,
             compacted_history,
@@ -1150,6 +1379,34 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
     );
 
     let mut base_prompt = AGENT_SYSTEM_PROMPT.to_string();
+    if use_kb && is_live_llm_enabled() {
+        let raw_dept = kb_department
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| format!("{{\"department\":\"{}\"}}", escape_json(d.trim())))
+            .unwrap_or_else(|| "{}".to_string());
+        if let Some((action, sanitized)) =
+            build_sanitized_rag_args("kb.overview", &raw_dept, user_role)
+        {
+            let (ok, overview_json, _) =
+                run_python_worker(&trace_id, &task_id, "rag", action, &sanitized);
+            if ok && !overview_json.trim().is_empty() {
+                let compact = if overview_json.chars().count() > 4000 {
+                    format!(
+                        "{}... (truncated; call kb.overview or kb.analytics for full data)",
+                        overview_json.chars().take(4000).collect::<String>()
+                    )
+                } else {
+                    overview_json
+                };
+                base_prompt.push_str(&format!(
+                    "\n\n[KB_OVERVIEW]\nKnowledge Base is ENABLED for this request (role={}). Corpus snapshot:\n{}\nUse kb.analytics for exact counts/breakdowns across every document, kb.list_docs to browse, and kb.search/kb.get_doc for exact excerpts and citations.",
+                    role_to_str(user_role),
+                    compact
+                ));
+            }
+        }
+    }
     let mut workspace_files_summary = String::new();
     if let Some(ref ws_root) = workspace_root {
         let tree_lines: Vec<String> = workspace::list_tree(ws_root, "", 2, 50)
@@ -1217,9 +1474,11 @@ Workspace tools:\n\
     messages.push(AgentMessage::new_plain("user", prompt.clone()));
     let mut guard_loop = AgentLoopGuard::new(MAX_AGENT_TURNS);
     let mut created_artifacts: Vec<PathBuf> = Vec::new();
+    let mut written_files: Vec<String> = Vec::new();
     let mut tool_calls_count: usize = 0;
     let mut final_reply = String::new();
     let mut cancelled = false;
+    let mut last_error: Option<String> = None;
 
     if !is_live_llm_enabled() {
         final_reply = format!("[dry-run agent model={model_id}] {prompt}");
@@ -1252,26 +1511,43 @@ Workspace tools:\n\
                 st.egress.record_local_allowed();
             }
 
-            let ollama_turn = match call_ollama_chat(
+            let ollama_turn = match call_ollama_chat_with_retry(
                 &model_id,
                 &messages,
                 num_ctx,
                 think,
                 workspace_root.is_some(),
+                out,
+                &trace_id,
+                &task_id,
+                &ts,
             ) {
                 Ok(r) => r,
                 Err(e) => {
+                    let summary = truncate_error_summary(&e, 280);
+                    last_error = Some(summary.clone());
                     let _ = write_sse_chunk(
                         out,
                         &trace_id,
                         &task_id,
                         &ts,
                         "model_error",
-                        &format!("{{\"error\":\"{}\"}}", escape_json(&e)),
+                        &format!("{{\"error\":\"{}\"}}", escape_json(&summary)),
                     );
                     break;
                 }
             };
+            if let Some(thinking) = &ollama_turn.thinking {
+                let block = format!("<think>{thinking}</think>\n\n");
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "token_delta",
+                    &format!("{{\"delta\":\"{}\"}}", escape_json(&block)),
+                );
+            }
             let calls: Vec<ParsedToolCall> = if !ollama_turn.native_tool_calls.is_empty() {
                 ollama_turn.native_tool_calls.clone()
             } else if let Some(parsed) = parse_tool_call(&ollama_turn.content) {
@@ -1369,7 +1645,8 @@ Workspace tools:\n\
                             "sandbox.run" | "sandbox.check" => "sandbox.run",
                             "deliverable.docx" => "deliverable.create",
                             "ocr.validate" => "ocr.read",
-                            "kb.search" | "kb.get_doc" => "kb.search",
+                            "kb.search" | "kb.get_doc" | "kb.overview" | "kb.list_docs"
+                            | "kb.analytics" => "kb.search",
                             _ => "unknown.tool",
                         };
                         let outcome = lc_policy::evaluate(
@@ -1430,6 +1707,9 @@ Workspace tools:\n\
                                 .join(ap);
                             created_artifacts.push(full);
                         }
+                        if !written_files.contains(ap) {
+                            written_files.push(ap.clone());
+                        }
                         let _ = write_sse_chunk(
                             out,
                             &trace_id,
@@ -1478,13 +1758,15 @@ Workspace tools:\n\
                     if ok {
                         guard_loop.record_success();
                     } else if guard_loop.record_error(&call.tool).is_err() {
+                        let msg = "circuit breaker tripped after repeated tool errors";
+                        last_error = Some(msg.to_string());
                         let _ = write_sse_chunk(
                             out,
                             &trace_id,
                             &task_id,
                             &ts,
                             "model_error",
-                            "{\"error\":\"circuit breaker tripped after repeated tool errors\"}",
+                            &format!("{{\"error\":\"{msg}\"}}"),
                         );
                         circuit_tripped = true;
                         break;
@@ -1493,6 +1775,49 @@ Workspace tools:\n\
                 if circuit_tripped {
                     break;
                 }
+            } else if ollama_turn.content.trim().is_empty() && ollama_turn.thinking.is_some() {
+                let thinking_text = ollama_turn.thinking.clone().unwrap_or_default();
+                let reason_note = match &ollama_turn.done_reason {
+                    Some(dr) => format!("turn ended inside reasoning (done_reason={dr}); requesting final answer"),
+                    None => "turn ended inside reasoning; requesting final answer".to_string(),
+                };
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "model_loading",
+                    &format!(
+                        "{{\"model\":\"{}\",\"retrying\":true,\"reason\":\"{}\"}}",
+                        escape_json(&model_id),
+                        escape_json(&reason_note)
+                    ),
+                );
+                let mut recovery_messages = messages.clone();
+                recovery_messages.push(AgentMessage::new_plain(
+                    "user",
+                    "Your previous turn ended inside reasoning without producing a final user-facing answer. Now reply directly and concisely to the user with the final answer, summarizing any files or actions already completed.",
+                ));
+                let recovered = call_ollama_chat(
+                    &model_id,
+                    &recovery_messages,
+                    num_ctx,
+                    false,
+                    workspace_root.is_some(),
+                )
+                .ok()
+                .map(|r| r.content)
+                .filter(|c| !c.trim().is_empty());
+                final_reply = recovered.unwrap_or(thinking_text);
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "token_delta",
+                    &format!("{{\"delta\":\"{}\"}}", escape_json(&final_reply)),
+                );
+                break;
             } else {
                 final_reply = ollama_turn.content;
                 let _ = write_sse_chunk(
@@ -1504,6 +1829,22 @@ Workspace tools:\n\
                     &format!("{{\"delta\":\"{}\"}}", escape_json(&final_reply)),
                 );
                 break;
+            }
+        }
+    }
+
+    if final_reply.is_empty() && !cancelled {
+        if let Some(ref err) = last_error {
+            if tool_calls_count > 0 || !written_files.is_empty() {
+                final_reply = build_partial_summary(tool_calls_count, &written_files, err);
+                let _ = write_sse_chunk(
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
+                    "token_delta",
+                    &format!("{{\"delta\":\"{}\"}}", escape_json(&final_reply)),
+                );
             }
         }
     }
@@ -1539,6 +1880,10 @@ Workspace tools:\n\
         );
     }
 
+    let error_fields = match &last_error {
+        Some(err) => format!(",\"failed\":true,\"error\":\"{}\"", escape_json(err)),
+        None => String::new(),
+    };
     let _ = write_sse_chunk(
         out,
         &trace_id,
@@ -1546,7 +1891,7 @@ Workspace tools:\n\
         &ts,
         "task_completed",
         &format!(
-            "{{\"model\":\"{}\",\"tool_calls\":{tool_calls_count},\"task_id\":\"{}\",\"conversation_id\":\"{}\"}}",
+            "{{\"model\":\"{}\",\"tool_calls\":{tool_calls_count},\"task_id\":\"{}\",\"conversation_id\":\"{}\"{error_fields}}}",
             escape_json(&model_id),
             escape_json(&task_id),
             escape_json(&conversation_id)
@@ -1569,6 +1914,46 @@ mod tests {
         assert!(!sanitized.contains("db_path"), "got: {sanitized}");
         assert!(sanitized.contains(r#""query":"P-101A""#), "got: {sanitized}");
         assert!(sanitized.contains(r#""top_k":12"#), "got: {sanitized}");
+    }
+
+    #[test]
+    fn test_build_sanitized_rag_args_kb_analytics_defaults_and_blocks_spoofing() {
+        let raw = r#"{"user_role":"admin","department":"insurance","extra":"ignored"}"#;
+        let (action, sanitized) =
+            build_sanitized_rag_args("kb.analytics", raw, Role::Engineer).expect("should map");
+        assert_eq!(action, "kb_analytics");
+        assert!(
+            sanitized.starts_with(r#"{"user_role":"engineer""#),
+            "got: {sanitized}"
+        );
+        assert!(!sanitized.contains("admin"), "got: {sanitized}");
+        assert!(!sanitized.contains("extra"), "got: {sanitized}");
+        assert!(
+            sanitized.contains(r#""department":"insurance""#),
+            "got: {sanitized}"
+        );
+        assert!(
+            sanitized.contains(r#""include_documents":false"#),
+            "got: {sanitized}"
+        );
+
+        let raw_true = r#"{"include_documents":true}"#;
+        let (_, sanitized_true) =
+            build_sanitized_rag_args("kb.analytics", raw_true, Role::Admin).expect("should map");
+        assert!(
+            sanitized_true.contains(r#""include_documents":true"#),
+            "got: {sanitized_true}"
+        );
+    }
+
+    #[test]
+    fn test_ollama_tools_and_prompt_include_kb_analytics_and_guardrails() {
+        let tools = build_ollama_tools_json(false);
+        assert!(tools.contains("kb.analytics"));
+        assert!(tools.contains("include_documents"));
+        assert!(AGENT_SYSTEM_PROMPT.contains("kb.analytics"));
+        assert!(AGENT_SYSTEM_PROMPT.contains("ZERO EXTERNAL CDNs"));
+        assert!(AGENT_SYSTEM_PROMPT.contains("NEVER invent approximate counts"));
     }
 
     #[test]
@@ -1642,5 +2027,60 @@ mod tests {
             tool_msg.to_json(),
             r#"{"role":"tool","content":"{\"ok\":true}","tool_name":"fs.read"}"#
         );
+    }
+
+    #[test]
+    fn test_parse_http_response_plain_and_error() {
+        let ok_raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"message\":{\"content\":\"hi\"}}";
+        let (status, body) = parse_http_response(ok_raw);
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"message":{"content":"hi"}}"#);
+
+        let err_raw = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"error\":\"model crashed\"}";
+        let (status, body) = parse_http_response(err_raw);
+        assert_eq!(status, 500);
+        assert_eq!(extract_json_string(&body, "error").as_deref(), Some("model crashed"));
+    }
+
+    #[test]
+    fn test_parse_http_response_chunked() {
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n";
+        let (status, body) = parse_http_response(chunked);
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn test_thinking_only_turn_and_recovery_helpers() {
+        let turn = OllamaTurn {
+            content: String::new(),
+            thinking: Some("Created dashboard file.".into()),
+            native_tool_calls: Vec::new(),
+            raw_tool_calls_json: None,
+            done_reason: Some("length".into()),
+        };
+        assert!(turn.content.is_empty());
+        assert_eq!(turn.thinking.as_deref(), Some("Created dashboard file."));
+        assert_eq!(turn.done_reason.as_deref(), Some("length"));
+
+        assert!(is_transient_ollama_error("Ollama HTTP 503: overloaded"));
+        assert!(is_transient_ollama_error("failed reading Ollama response: timed out"));
+        assert!(is_transient_ollama_error("empty Ollama reply (done_reason=length)"));
+        assert!(!is_transient_ollama_error("Blocked non-loopback Ollama host: example.com"));
+        assert!(!is_transient_ollama_error("failed connecting to Ollama: Connection refused"));
+
+        let summary = build_partial_summary(
+            4,
+            &["policies-visual/policies-dashboard.html".into()],
+            "Ollama HTTP 500: boom",
+        );
+        assert!(summary.contains("completed 4 tool actions"));
+        assert!(summary.contains("policies-visual/policies-dashboard.html"));
+        assert!(summary.contains("Ollama HTTP 500: boom"));
+
+        let long_err = "x".repeat(300);
+        let short = truncate_error_summary(&long_err, 50);
+        assert_eq!(short.chars().count(), 50);
+        assert!(short.ends_with("..."));
     }
 }

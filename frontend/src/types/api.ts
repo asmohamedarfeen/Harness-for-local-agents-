@@ -401,6 +401,21 @@ export interface KbPickFolderResponse {
   path: string | null;
 }
 
+export interface KbIngestErrorEntry {
+  file?: string;
+  error?: string;
+  reason?: string;
+  reason_label?: string;
+  hint?: string;
+}
+
+export interface KbIngestErrorBreakdown {
+  reason: string;
+  label: string;
+  count: number;
+  hint?: string;
+}
+
 export interface KbIngestJob {
   job_id: string;
   status:
@@ -417,7 +432,8 @@ export interface KbIngestJob {
   indexed_files: number;
   skipped_files: number;
   failed_files: number;
-  errors?: Array<{ file?: string; error?: string }>;
+  errors?: KbIngestErrorEntry[];
+  error_breakdown?: KbIngestErrorBreakdown[];
   department?: string;
   classification?: string;
   created_at?: number;

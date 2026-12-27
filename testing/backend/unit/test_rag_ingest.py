@@ -8,7 +8,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.rag.ingest_queue import _build_document_id, ingest_folder
+from backend.rag.ingest_queue import (
+    MAX_FILE_BYTES,
+    _build_document_id,
+    _decode_job_errors,
+    classify_ingest_error,
+    ingest_folder,
+)
 from backend.rag.service import dispatch_rag_action
 
 
@@ -193,6 +199,97 @@ class RagIngestQueueTests(unittest.TestCase):
         missing = dispatch_rag_action("get_job", {"job_id": "job-missing", "db_path": self.db_path})
         self.assertFalse(missing["found"])
         self.assertIsNone(missing["job"])
+
+    def test_max_file_bytes_is_50mb(self) -> None:
+        self.assertEqual(MAX_FILE_BYTES, 50 * 1024 * 1024)
+
+    def test_classify_ingest_error_covers_all_reason_codes(self) -> None:
+        cases = [
+            ("File size 60000000 bytes exceeds limit of 52428800 bytes", "file_too_large"),
+            ("Payload is too large for indexing", "file_too_large"),
+            ("PDF is password-protected", "encrypted_pdf"),
+            ("Document requires a password to open", "encrypted_pdf"),
+            ("Cannot decrypt without a password", "encrypted_pdf"),
+            ("File is not a valid PDF document", "invalid_pdf"),
+            ("Header error: missing %PDF signature", "invalid_pdf"),
+            ("OCR fallback disabled for image file 'scan.png'", "ocr_disabled"),
+            ("OCR extraction unavailable/failed: timeout", "ocr_failed"),
+            ("PDF text extraction insufficient and OCR failed: offline", "ocr_failed"),
+            ("OCR returned no text for image 'blank.png'", "ocr_failed"),
+            ("PDF has no selectable text", "scanned_or_no_text"),
+            ("No readable text extracted from 'empty.md'", "scanned_or_no_text"),
+            ("Format .dwg is not supported offline", "unsupported_format"),
+            ("Unsupported archive format", "unsupported_format"),
+            ("Symlink target escapes root folder", "symlink_escape"),
+            ("Unexpected parser crash", "extraction_error"),
+        ]
+        for msg, expected_reason in cases:
+            with self.subTest(msg=msg):
+                reason, label, hint = classify_ingest_error(msg)
+                self.assertEqual(reason, expected_reason)
+                self.assertTrue(label)
+                self.assertTrue(hint)
+
+    def test_decode_job_errors_enriches_legacy_entries_and_builds_breakdown(self) -> None:
+        import json
+
+        legacy_job = {
+            "job_id": "job-legacy",
+            "errors": [
+                json.dumps({"file": "a.pdf", "error": "PDF is password-protected"}),
+                json.dumps({"file": "b.pdf", "error": "Document requires a password"}),
+                {"file": "c.png", "error": "OCR fallback disabled for image file 'c.png'"},
+            ],
+        }
+        decoded = _decode_job_errors(legacy_job)
+        self.assertIsNotNone(decoded)
+        assert decoded is not None
+        self.assertEqual(len(decoded["errors"]), 3)
+        self.assertEqual(decoded["errors"][0]["reason"], "encrypted_pdf")
+        self.assertEqual(decoded["errors"][0]["reason_label"], "Password-Protected PDF")
+        self.assertEqual(decoded["errors"][2]["reason"], "ocr_disabled")
+        self.assertEqual(
+            decoded["error_breakdown"],
+            [
+                {
+                    "reason": "encrypted_pdf",
+                    "label": "Password-Protected PDF",
+                    "count": 2,
+                    "hint": "Remove the PDF open password and re-ingest.",
+                },
+                {
+                    "reason": "ocr_disabled",
+                    "label": "OCR Disabled",
+                    "count": 1,
+                    "hint": (
+                        "Enable the OCR fallback checkbox and re-ingest "
+                        "to extract text from images."
+                    ),
+                },
+            ],
+        )
+
+    def test_password_protected_pdf_skips_ocr_fallback(self) -> None:
+        (self.corpus / "locked.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        with (
+            patch(
+                "backend.rag.ingest_queue.extract_text_from_bytes",
+                side_effect=ValueError("PDF is password-protected"),
+            ),
+            patch("backend.ocr.service.dispatch_ocr_action") as mock_ocr,
+        ):
+            res = ingest_folder(
+                self.corpus,
+                embed=False,
+                ocr_fallback=True,
+                db_path=self.db_path,
+            )
+
+        mock_ocr.assert_not_called()
+        self.assertEqual(res["failed_files"], 1)
+        self.assertEqual(res["errors"][0]["reason"], "encrypted_pdf")
+        self.assertEqual(res["error_breakdown"][0]["reason"], "encrypted_pdf")
+        self.assertEqual(res["error_breakdown"][0]["count"], 1)
 
 
 if __name__ == "__main__":
