@@ -28,6 +28,7 @@ import {
   ingestKbFolder,
   listKbDocuments,
   listKbJobs,
+  pickKbFolder,
   runWorker,
 } from "../services/api";
 import type {
@@ -208,6 +209,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   // Bulk folder ingest & live jobs
   const [ingestOpen, setIngestOpen] = useState(true);
   const [folderPath, setFolderPath] = useState("");
+  const [pickingFolder, setPickingFolder] = useState(false);
   const [ingestDept, setIngestDept] = useState<string>("operations");
   const [ingestClass, setIngestClass] = useState<ClassificationLevel>("internal");
   const [recursive, setRecursive] = useState(true);
@@ -332,6 +334,22 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   const canPrev = offset > 0;
   const canNext = offset + PAGE_SIZE < totalDocs;
   const hasFilters = Boolean(filterSearch.trim() || filterDepartment || filterClassification);
+
+  async function handlePickFolder() {
+    if (isReviewer || submittingIngest || pickingFolder) return;
+    setError("");
+    setPickingFolder(true);
+    try {
+      const res = await pickKbFolder(session.token);
+      if (!res.cancelled && res.path) {
+        setFolderPath(res.path);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to open folder picker.");
+    } finally {
+      setPickingFolder(false);
+    }
+  }
 
   async function handleIngestFolder(e: FormEvent) {
     e.preventDefault();
@@ -622,18 +640,40 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
               onSubmit={(e) => void handleIngestFolder(e)}
               className="grid grid-cols-1 gap-2.5 lg:grid-cols-[1fr_140px_140px_auto] lg:items-end"
             >
-              <label className="space-y-1">
+              <div className="space-y-1">
                 <span className="block text-[10.5px] font-semibold uppercase tracking-wide text-[#71717a]">
-                  Local Folder Path
+                  Local Folder
                 </span>
-                <input
-                  value={folderPath}
-                  onChange={(e) => setFolderPath(e.target.value)}
-                  disabled={isReviewer || submittingIngest}
-                  placeholder="D:/MRPL/SOPs"
-                  className="font-mono-data h-8 w-full rounded-md border border-[#d4d4d8] bg-white px-2.5 text-[12px] text-[#09090b] placeholder-[#a1a1aa] outline-none transition-colors focus:border-[#09090b] disabled:cursor-not-allowed disabled:bg-[#f4f4f5] disabled:text-[#71717a]"
-                />
-              </label>
+                <div className="flex h-8 w-full items-center gap-1.5 rounded-md border border-[#d4d4d8] bg-white pl-2.5 pr-1 transition-colors">
+                  <span
+                    title={folderPath || undefined}
+                    className={`font-mono-data min-w-0 flex-1 truncate text-[12px] ${
+                      folderPath ? "text-[#09090b]" : "text-[#a1a1aa]"
+                    }`}
+                  >
+                    {folderPath || "No folder selected"}
+                  </span>
+                  {folderPath && (
+                    <button
+                      type="button"
+                      onClick={() => setFolderPath("")}
+                      disabled={isReviewer || submittingIngest || pickingFolder}
+                      aria-label="Clear selected folder"
+                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[#71717a] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <CloseIcon className="h-3 w-3" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handlePickFolder()}
+                    disabled={isReviewer || submittingIngest || pickingFolder}
+                    className="btn-press inline-flex h-6 shrink-0 items-center rounded border border-[#d4d4d8] bg-[#fafafa] px-2.5 text-[11px] font-medium text-[#27272a] transition-colors hover:bg-[#f4f4f5] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {pickingFolder ? "Opening..." : folderPath ? "Change" : "Choose Folder"}
+                  </button>
+                </div>
+              </div>
 
               <label className="space-y-1">
                 <span className="block text-[10.5px] font-semibold uppercase tracking-wide text-[#71717a]">

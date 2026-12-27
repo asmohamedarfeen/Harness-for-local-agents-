@@ -28,12 +28,12 @@ use crate::{
     ChatMessage,
 };
 
-const MAX_AGENT_TURNS: u32 = 6;
+const MAX_AGENT_TURNS: u32 = 25;
 
 const AGENT_SYSTEM_PROMPT: &str = "\
 You are LocalCodex, a sovereign on-premise AI agent running locally.\n\
-You may call ONE local tool per turn by replying ONLY with a JSON object:\n\
-{\"tool\": \"sandbox.run\", \"args\": {\"code\": \"print(12 * 12)\"}}\n\
+You can call one or more local tools per turn using native tool calls (or by replying with a JSON object: {\"tool\": \"sandbox.run\", \"args\": {\"code\": \"print(12 * 12)\"}}).\n\
+When the user asks to create, edit, append, modify, or fix a file in the active workspace folder, ALWAYS call the appropriate fs.* tool (fs.write, fs.edit, fs.append) directly to update the file on disk. NEVER paste replacement code in chat without modifying the file. After editing, give a concise summary of what changed.\n\
 Available tools:\n\
 - sandbox.run: Execute isolated Python math/logic. args: {\"code\": \"<python>\"}\n\
 - sandbox.check: Check Python code safety. args: {\"code\": \"<python>\"}\n\
@@ -230,7 +230,28 @@ pub(crate) fn build_sanitized_rag_args(
 }
 
 fn is_workspace_tool(tool: &str) -> bool {
-    matches!(tool, "fs.list" | "fs.read" | "fs.search" | "fs.write" | "fs.edit")
+    matches!(
+        tool,
+        "fs.list"
+            | "fs.read"
+            | "fs.search"
+            | "fs.write"
+            | "fs.edit"
+            | "fs.append"
+            | "fs.delete"
+            | "fs.rename"
+            | "fs.mkdir"
+            | "shell.exec"
+            | "git.status"
+            | "git.diff"
+    )
+}
+
+fn is_workspace_write_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "fs.write" | "fs.edit" | "fs.append" | "fs.delete" | "fs.rename" | "fs.mkdir" | "shell.exec"
+    )
 }
 
 fn execute_workspace_tool(
@@ -272,16 +293,173 @@ fn execute_workspace_tool(
         }
         "fs.read" => {
             let path = extract_json_string(args_json, "path").unwrap_or_default();
-            match workspace::read_file_text(root, &path) {
-                Ok(res) => (
+            let start_line = extract_json_u64(args_json, "start_line").map(|n| n as usize);
+            let end_line = extract_json_u64(args_json, "end_line").map(|n| n as usize);
+            if start_line.is_some() || end_line.is_some() {
+                let s = start_line.unwrap_or(1);
+                let e = end_line.unwrap_or(0);
+                match workspace::read_file_lines(root, &path, s, e) {
+                    Ok((res, actual_start, actual_end, total_lines)) => (
+                        true,
+                        format!(
+                            "{{\"path\":\"{}\",\"language\":\"{}\",\"size_bytes\":{},\"start_line\":{actual_start},\"end_line\":{actual_end},\"total_lines\":{total_lines},\"truncated\":{},\"content\":\"{}\"}}",
+                            escape_json(&res.path),
+                            res.language,
+                            res.size_bytes,
+                            res.truncated,
+                            escape_json(&res.content)
+                        ),
+                        None,
+                    ),
+                    Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+                }
+            } else {
+                match workspace::read_file_text(root, &path) {
+                    Ok(res) => (
+                        true,
+                        format!(
+                            "{{\"path\":\"{}\",\"language\":\"{}\",\"size_bytes\":{},\"truncated\":{},\"content\":\"{}\"}}",
+                            escape_json(&res.path),
+                            res.language,
+                            res.size_bytes,
+                            res.truncated,
+                            escape_json(&res.content)
+                        ),
+                        None,
+                    ),
+                    Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+                }
+            }
+        }
+        "fs.delete" => {
+            let path = extract_json_string(args_json, "path").unwrap_or_default();
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(_) => return (false, "{\"error\":\"state lock error\"}".into(), None),
+            };
+            match workspace::delete_path_with_backup(root, &mut guard.workspace_backups, &path, now_ms) {
+                Ok(rel) => {
+                    let ctx = TraceContext::new(trace_id, task_id);
+                    guard.append_audit(
+                        &ctx,
+                        now_ms,
+                        "agent_workspace_delete",
+                        format!("{{\"tool\":\"fs.delete\",\"path\":\"{}\"}}", escape_json(&rel)),
+                    );
+                    (
+                        true,
+                        format!("{{\"path\":\"{}\",\"deleted\":true}}", escape_json(&rel)),
+                        None,
+                    )
+                }
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "fs.rename" => {
+            let from = extract_json_string(args_json, "from")
+                .or_else(|| extract_json_string(args_json, "old_path"))
+                .unwrap_or_default();
+            let to = extract_json_string(args_json, "to")
+                .or_else(|| extract_json_string(args_json, "new_path"))
+                .unwrap_or_default();
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(_) => return (false, "{\"error\":\"state lock error\"}".into(), None),
+            };
+            match workspace::rename_path_jailed(root, &mut guard.workspace_backups, &from, &to, now_ms) {
+                Ok(dest) => {
+                    let ctx = TraceContext::new(trace_id, task_id);
+                    guard.append_audit(
+                        &ctx,
+                        now_ms,
+                        "agent_workspace_rename",
+                        format!(
+                            "{{\"tool\":\"fs.rename\",\"from\":\"{}\",\"to\":\"{}\"}}",
+                            escape_json(&from),
+                            escape_json(&dest)
+                        ),
+                    );
+                    let d = dest.clone();
+                    (
+                        true,
+                        format!(
+                            "{{\"from\":\"{}\",\"to\":\"{}\",\"renamed\":true}}",
+                            escape_json(&from),
+                            escape_json(&dest)
+                        ),
+                        Some(d),
+                    )
+                }
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "fs.mkdir" => {
+            let path = extract_json_string(args_json, "path").unwrap_or_default();
+            match workspace::create_dir_jailed(root, &path) {
+                Ok(rel) => (
                     true,
+                    format!("{{\"path\":\"{}\",\"created\":true}}", escape_json(&rel)),
+                    None,
+                ),
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "shell.exec" => {
+            let command = match extract_json_string(args_json, "command")
+                .or_else(|| extract_json_string(args_json, "cmd"))
+            {
+                Some(c) if !c.trim().is_empty() => c,
+                _ => return (false, "{\"error\":\"missing 'command'\"}".into(), None),
+            };
+            let timeout_secs = extract_json_u64(args_json, "timeout_secs").unwrap_or(30);
+            if let Ok(mut guard) = state.lock() {
+                let ctx = TraceContext::new(trace_id, task_id);
+                guard.append_audit(
+                    &ctx,
+                    now_ms,
+                    "agent_shell_exec",
+                    format!("{{\"tool\":\"shell.exec\",\"command\":\"{}\"}}", escape_json(&command)),
+                );
+            }
+            match workspace::run_workspace_command(root, &command, timeout_secs) {
+                Ok(res) => (
+                    res.exit_code == 0 && !res.timed_out,
                     format!(
-                        "{{\"path\":\"{}\",\"language\":\"{}\",\"size_bytes\":{},\"truncated\":{},\"content\":\"{}\"}}",
-                        escape_json(&res.path),
-                        res.language,
-                        res.size_bytes,
-                        res.truncated,
-                        escape_json(&res.content)
+                        "{{\"exit_code\":{},\"timed_out\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                        res.exit_code,
+                        res.timed_out,
+                        escape_json(&res.stdout),
+                        escape_json(&res.stderr)
+                    ),
+                    None,
+                ),
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "git.status" => {
+            match workspace::run_workspace_command(root, "git status --short", 15) {
+                Ok(res) => (
+                    res.exit_code == 0 && !res.timed_out,
+                    format!(
+                        "{{\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                        res.exit_code,
+                        escape_json(&res.stdout),
+                        escape_json(&res.stderr)
+                    ),
+                    None,
+                ),
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "git.diff" => {
+            match workspace::run_workspace_command(root, "git diff --stat && git diff", 20) {
+                Ok(res) => (
+                    res.exit_code == 0 && !res.timed_out,
+                    format!(
+                        "{{\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                        res.exit_code,
+                        escape_json(&res.stdout),
+                        escape_json(&res.stderr)
                     ),
                     None,
                 ),
@@ -331,6 +509,44 @@ fn execute_workspace_tool(
                         "agent_workspace_write",
                         format!(
                             "{{\"tool\":\"fs.write\",\"path\":\"{}\",\"size_bytes\":{}}}",
+                            escape_json(&res.path),
+                            res.size_bytes
+                        ),
+                    );
+                    let p = res.path.clone();
+                    (
+                        true,
+                        format!(
+                            "{{\"path\":\"{}\",\"size_bytes\":{},\"backed_up\":{}}}",
+                            escape_json(&res.path),
+                            res.size_bytes,
+                            res.backed_up
+                        ),
+                        Some(p),
+                    )
+                }
+                Err(e) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())), None),
+            }
+        }
+        "fs.append" => {
+            let path = extract_json_string(args_json, "path").unwrap_or_default();
+            let content = match extract_json_string(args_json, "content") {
+                Some(c) => c,
+                None => return (false, "{\"error\":\"missing 'content'\"}".into(), None),
+            };
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(_) => return (false, "{\"error\":\"state lock error\"}".into(), None),
+            };
+            match workspace::append_file_with_backup(root, &mut guard.workspace_backups, &path, &content, now_ms) {
+                Ok(res) => {
+                    let ctx = TraceContext::new(trace_id, task_id);
+                    guard.append_audit(
+                        &ctx,
+                        now_ms,
+                        "agent_workspace_append",
+                        format!(
+                            "{{\"tool\":\"fs.append\",\"path\":\"{}\",\"size_bytes\":{}}}",
                             escape_json(&res.path),
                             res.size_bytes
                         ),
@@ -507,12 +723,188 @@ fn run_python_worker(
     (ok, body, artifact_path)
 }
 
+#[derive(Debug, Clone)]
+struct AgentMessage {
+    role: String,                    // "system" | "user" | "assistant" | "tool"
+    content: String,
+    tool_calls_json: Option<String>, // raw JSON array string for role=="assistant"
+    tool_name: Option<String>,       // tool name for role=="tool"
+}
+
+impl AgentMessage {
+    fn from_chat(msg: ChatMessage) -> Self {
+        Self {
+            role: msg.role,
+            content: msg.content,
+            tool_calls_json: None,
+            tool_name: None,
+        }
+    }
+
+    fn new_plain(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_calls_json: None,
+            tool_name: None,
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let mut out = format!(
+            "{{\"role\":\"{}\",\"content\":\"{}\"",
+            escape_json(&self.role),
+            escape_json(&self.content)
+        );
+        if self.role == "assistant" {
+            if let Some(ref tc) = self.tool_calls_json {
+                if !tc.trim().is_empty() {
+                    out.push_str(",\"tool_calls\":");
+                    out.push_str(tc);
+                }
+            }
+        }
+        if self.role == "tool" {
+            if let Some(ref tn) = self.tool_name {
+                if !tn.trim().is_empty() {
+                    out.push_str(",\"tool_name\":\"");
+                    out.push_str(&escape_json(tn));
+                    out.push('"');
+                }
+            }
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OllamaTurn {
+    content: String,
+    native_tool_calls: Vec<ParsedToolCall>,
+    raw_tool_calls_json: Option<String>,
+}
+
+fn build_ollama_tools_json(has_workspace: bool) -> String {
+    let mut tools = vec![
+        r#"{"type":"function","function":{"name":"kb.search","description":"Hybrid search indexed Knowledge Base documents with RBAC.","parameters":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer"}},"required":["query"]}}}"#,
+        r#"{"type":"function","function":{"name":"kb.get_doc","description":"Read a specific KB document chunk by id.","parameters":{"type":"object","properties":{"document_id":{"type":"string"},"chunk_id":{"type":"string"}},"required":["document_id","chunk_id"]}}}"#,
+        r#"{"type":"function","function":{"name":"sandbox.run","description":"Execute isolated Python math/logic.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}"#,
+        r#"{"type":"function","function":{"name":"sandbox.check","description":"Check Python code safety.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}"#,
+        r#"{"type":"function","function":{"name":"deliverable.docx","description":"Create a sealed Word approval note.","parameters":{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"},"recommendation":{"type":"string"}},"required":["title","summary"]}}}"#,
+        r#"{"type":"function","function":{"name":"ocr.validate","description":"Validate file header magic bytes.","parameters":{"type":"object","properties":{"filename":{"type":"string"},"size_bytes":{"type":"integer"}},"required":["filename"]}}}"#,
+    ];
+    if has_workspace {
+        tools.extend([
+            r#"{"type":"function","function":{"name":"fs.list","description":"List files and subdirectories inside the active workspace folder.","parameters":{"type":"object","properties":{"dir":{"type":"string"},"depth":{"type":"integer"}}}}}"#,
+            r#"{"type":"function","function":{"name":"fs.read","description":"Read a UTF-8 text file inside the active workspace folder (supports optional 1-indexed start_line/end_line).","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}}}"#,
+            r#"{"type":"function","function":{"name":"fs.search","description":"Case-insensitive substring search across files in the active workspace folder.","parameters":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]}}}"#,
+            r#"{"type":"function","function":{"name":"fs.write","description":"Create or overwrite a file inside the active workspace folder (auto-backed up).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}"#,
+            r#"{"type":"function","function":{"name":"fs.append","description":"Append text to an existing or new file inside the active workspace folder (auto-backed up).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}"#,
+            r#"{"type":"function","function":{"name":"fs.edit","description":"Replace exact target text in an existing file inside the active workspace folder (auto-backed up).","parameters":{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"}},"required":["path","target","replacement"]}}}"#,
+            r#"{"type":"function","function":{"name":"fs.delete","description":"Delete a file (with backup) or empty directory inside the active workspace folder.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}"#,
+            r#"{"type":"function","function":{"name":"fs.rename","description":"Move or rename a file/directory strictly inside the active workspace folder.","parameters":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"]}}}"#,
+            r#"{"type":"function","function":{"name":"fs.mkdir","description":"Create a directory (and parents) strictly inside the active workspace folder.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}"#,
+            r#"{"type":"function","function":{"name":"shell.exec","description":"Run a timeout-bounded shell command inside the active workspace folder (for tests, builds, linters, inspection).","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["command"]}}}"#,
+            r#"{"type":"function","function":{"name":"git.status","description":"Show git status --short in the active workspace folder.","parameters":{"type":"object","properties":{}}}}"#,
+            r#"{"type":"function","function":{"name":"git.diff","description":"Show git diff --stat and diff in the active workspace folder.","parameters":{"type":"object","properties":{}}}}"#,
+        ]);
+    }
+    format!("[{}]", tools.join(","))
+}
+
+fn split_json_array_objects(array_json: &str) -> Vec<String> {
+    let trimmed = array_json.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    let mut objects = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(start) = obj_start.take() {
+                            objects.push(inner[start..=idx].to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    objects
+}
+
+fn parse_all_native_tool_calls(body: &str) -> Vec<ParsedToolCall> {
+    let Some(arr) = extract_raw_array(body, "tool_calls") else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    for obj in split_json_array_objects(&arr) {
+        let Some(fn_obj) = extract_raw_object(&obj, "function") else {
+            continue;
+        };
+        let Some(name) = extract_json_string(&fn_obj, "name") else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let args_json = extract_raw_object(&fn_obj, "arguments")
+            .or_else(|| {
+                // Some OpenAI/Ollama bridges serialize arguments as a JSON string.
+                let s = extract_json_string(&fn_obj, "arguments")?;
+                if s.trim_start().starts_with('{') {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "{}".to_string());
+        calls.push(ParsedToolCall {
+            tool: name,
+            args_json,
+        });
+    }
+    calls
+}
+
+#[allow(dead_code)]
+fn parse_native_tool_call(body: &str) -> Option<ParsedToolCall> {
+    parse_all_native_tool_calls(body).into_iter().next()
+}
+
 fn call_ollama_chat(
     model_id: &str,
-    messages: &[ChatMessage],
+    messages: &[AgentMessage],
     num_ctx: u32,
     think: bool,
-) -> Result<String, String> {
+    has_workspace: bool,
+) -> Result<OllamaTurn, String> {
     let base_url = std::env::var("LC_OLLAMA_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
     let host_port = base_url
@@ -526,19 +918,11 @@ fn call_ollama_chat(
         return Err(format!("Blocked non-loopback Ollama host: {host}"));
     }
 
-    let msg_json: Vec<String> = messages
-        .iter()
-        .map(|m| {
-            format!(
-                "{{\"role\":\"{}\",\"content\":\"{}\"}}",
-                escape_json(&m.role),
-                escape_json(&m.content)
-            )
-        })
-        .collect();
+    let msg_json: Vec<String> = messages.iter().map(|m| m.to_json()).collect();
     let keep_alive = ollama_keep_alive();
+    let tools_json = build_ollama_tools_json(has_workspace);
     let payload = format!(
-        "{{\"model\":\"{}\",\"messages\":[{}],\"stream\":false,\"think\":{think},\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":2048,\"num_ctx\":{num_ctx},\"temperature\":0.2}}}}",
+        "{{\"model\":\"{}\",\"messages\":[{}],\"tools\":{tools_json},\"stream\":false,\"think\":{think},\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":8192,\"num_ctx\":{num_ctx},\"temperature\":0.2}}}}",
         escape_json(model_id),
         msg_json.join(","),
         escape_json(&keep_alive)
@@ -563,8 +947,20 @@ fn call_ollama_chat(
     let (_head, body) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| "malformed Ollama HTTP response".to_string())?;
-    extract_json_string(body, "content")
-        .ok_or_else(|| format!("missing content in Ollama reply: {}", &body[..body.len().min(200)]))
+    let raw_tool_calls_json = extract_raw_array(body, "tool_calls");
+    let native_tool_calls = parse_all_native_tool_calls(body);
+    let content = extract_json_string(body, "content").unwrap_or_default();
+    if native_tool_calls.is_empty() && content.is_empty() {
+        return Err(format!(
+            "missing content or tool_calls in Ollama reply: {}",
+            &body[..body.len().min(240)]
+        ));
+    }
+    Ok(OllamaTurn {
+        content,
+        native_tool_calls,
+        raw_tool_calls_json,
+    })
 }
 
 /// Executes a bounded multi-step tool loop over SSE (`POST /api/agent/run`).
@@ -754,31 +1150,71 @@ pub fn handle_agent_run(state: &Arc<Mutex<AppState>>, req: &HttpRequest, out: &m
     );
 
     let mut base_prompt = AGENT_SYSTEM_PROMPT.to_string();
+    let mut workspace_files_summary = String::new();
     if let Some(ref ws_root) = workspace_root {
+        let tree_lines: Vec<String> = workspace::list_tree(ws_root, "", 2, 50)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| {
+                if e.kind == "dir" {
+                    format!("- {}/", e.path)
+                } else {
+                    format!("- {} ({} bytes)", e.path, e.size_bytes)
+                }
+            })
+            .collect();
+        workspace_files_summary = if tree_lines.is_empty() {
+            "(empty folder)".to_string()
+        } else {
+            tree_lines.join("\n")
+        };
         base_prompt.push_str(&format!(
             "\n\nActive workspace folder: {}\n\
-Workspace tools (strictly jailed to this folder; writes/edits auto-apply with backup):\n\
+Current files in workspace:\n{}\n\n\
+You HAVE direct read/write access to this folder through the workspace tools below. NEVER claim you cannot access local files, even if earlier messages in the conversation did.\n\
+When the user asks to create, edit, append, modify, or fix a file in the active workspace folder, ALWAYS call the appropriate fs.* tool (fs.write, fs.edit, fs.append) directly to update the file on disk. NEVER paste replacement code in chat without modifying the file. After editing, give a concise summary of what changed.\n\
+Always call fs.list/fs.read/fs.search to inspect files, and call fs.write/fs.append/fs.edit to create, append, or modify files directly inside this folder (strictly jailed; writes/edits are auto-backed up and undoable).\n\
+Workspace tools:\n\
 - fs.list: List files/dirs. args: {{\"dir\": \"\", \"depth\": 2}}\n\
 - fs.read: Read UTF-8 text file. args: {{\"path\": \"src/main.rs\"}}\n\
 - fs.search: Case-insensitive text search. args: {{\"query\": \"...\", \"path\": \"\"}}\n\
 - fs.write: Create or overwrite file (auto-backed up). args: {{\"path\": \"...\", \"content\": \"...\"}}\n\
+- fs.append: Append text to existing or new file (auto-backed up). args: {{\"path\": \"...\", \"content\": \"...\"}}\n\
 - fs.edit: Replace exact text in existing file (auto-backed up). args: {{\"path\": \"...\", \"target\": \"...\", \"replacement\": \"...\"}}",
-            workspace::display_path(ws_root)
+            workspace::display_path(ws_root),
+            workspace_files_summary
         ));
     }
     let system_prompt = match format_memory_system_prefix(pinned_system.as_deref(), &updated_summary) {
         Some(prefix) => format!("{base_prompt}\n\n{prefix}"),
         None => base_prompt,
     };
-    let mut messages = vec![ChatMessage {
-        role: "system".into(),
-        content: system_prompt,
-    }];
-    messages.extend(compacted_history);
-    messages.push(ChatMessage {
-        role: "user".into(),
-        content: prompt.clone(),
-    });
+    let mut messages = vec![AgentMessage::new_plain("system", system_prompt)];
+    // Filter out prior assistant refusal boilerplate when a live workspace is mounted
+    // so small local models do not mimic past "I cannot access your files" messages.
+    if workspace_root.is_some() {
+        for msg in compacted_history {
+            let lower = msg.content.to_ascii_lowercase();
+            let is_refusal = msg.role == "assistant"
+                && (lower.contains("cannot directly access")
+                    || lower.contains("cannot see the files")
+                    || lower.contains("do not have a \"file explorer\"")
+                    || lower.contains("can't access your local"));
+            if !is_refusal {
+                messages.push(AgentMessage::from_chat(msg));
+            }
+        }
+        messages.push(AgentMessage::new_plain(
+            "system",
+            format!(
+                "[LIVE_WORKSPACE_READY]\nMounted files:\n{}\nUse fs.read / fs.list / fs.search / fs.write / fs.append / fs.edit tool calls directly. Never paste replacement code in chat without updating the file on disk.",
+                workspace_files_summary
+            ),
+        ));
+    } else {
+        messages.extend(compacted_history.into_iter().map(AgentMessage::from_chat));
+    }
+    messages.push(AgentMessage::new_plain("user", prompt.clone()));
     let mut guard_loop = AgentLoopGuard::new(MAX_AGENT_TURNS);
     let mut created_artifacts: Vec<PathBuf> = Vec::new();
     let mut tool_calls_count: usize = 0;
@@ -816,7 +1252,13 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
                 st.egress.record_local_allowed();
             }
 
-            let reply = match call_ollama_chat(&model_id, &messages, num_ctx, think) {
+            let ollama_turn = match call_ollama_chat(
+                &model_id,
+                &messages,
+                num_ctx,
+                think,
+                workspace_root.is_some(),
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = write_sse_chunk(
@@ -830,162 +1272,229 @@ Workspace tools (strictly jailed to this folder; writes/edits auto-apply with ba
                     break;
                 }
             };
+            let calls: Vec<ParsedToolCall> = if !ollama_turn.native_tool_calls.is_empty() {
+                ollama_turn.native_tool_calls.clone()
+            } else if let Some(parsed) = parse_tool_call(&ollama_turn.content) {
+                vec![parsed]
+            } else {
+                Vec::new()
+            };
 
-            if let Some(call) = parse_tool_call(&reply) {
-                let sanitized_rag = build_sanitized_rag_args(&call.tool, &call.args_json, user_role);
-                let emitted_args_json = sanitized_rag
-                    .as_ref()
-                    .map(|(_, json)| json.as_str())
-                    .unwrap_or(&call.args_json);
-                tool_calls_count += 1;
-                let _ = write_sse_chunk(
-                    out,
-                    &trace_id,
-                    &task_id,
-                    &ts,
-                    "tool_call",
-                    &format!(
-                        "{{\"turn\":{turn},\"tool\":\"{}\",\"args\":{emitted_args_json}}}",
-                        escape_json(&call.tool)
-                    ),
-                );
+            if !calls.is_empty() {
+                let raw_tc = ollama_turn.raw_tool_calls_json.clone();
+                messages.push(AgentMessage {
+                    role: "assistant".into(),
+                    content: ollama_turn.content.clone(),
+                    tool_calls_json: raw_tc,
+                    tool_name: None,
+                });
 
-                let start = Instant::now();
-                let (ok, result_json, artifact_path, is_ws_file) = if is_workspace_tool(&call.tool) {
-                    let Some(ref ws_root) = workspace_root else {
-                        let err = "{\"error\":\"no workspace folder selected\"}".to_string();
-                        let _ = write_sse_chunk(
-                            out,
-                            &trace_id,
-                            &task_id,
-                            &ts,
-                            "tool_result",
-                            &format!(
-                                "{{\"tool\":\"{}\",\"ok\":false,\"duration_ms\":0,\"result\":{err}}}",
-                                escape_json(&call.tool)
-                            ),
-                        );
-                        messages.push(ChatMessage { role: "assistant".into(), content: reply });
-                        messages.push(ChatMessage { role: "user".into(), content: format!("Tool error: {err}") });
-                        continue;
-                    };
-                    let (ok, res, written_rel) = execute_workspace_tool(
-                        state,
-                        ws_root,
+                let mut circuit_tripped = false;
+                for call in calls {
+                    let sanitized_rag =
+                        build_sanitized_rag_args(&call.tool, &call.args_json, user_role);
+                    let emitted_args_json = sanitized_rag
+                        .as_ref()
+                        .map(|(_, json)| json.as_str())
+                        .unwrap_or(&call.args_json);
+                    tool_calls_count += 1;
+                    let _ = write_sse_chunk(
+                        out,
                         &trace_id,
                         &task_id,
-                        &call.tool,
-                        &call.args_json,
-                        current_unix_ms(),
+                        &ts,
+                        "tool_call",
+                        &format!(
+                            "{{\"turn\":{turn},\"tool\":\"{}\",\"args\":{emitted_args_json}}}",
+                            escape_json(&call.tool)
+                        ),
                     );
-                    (ok, res, written_rel, true)
-                } else {
-                    let policy_tool = match call.tool.as_str() {
-                        "sandbox.run" | "sandbox.check" => "sandbox.run",
-                        "deliverable.docx" => "deliverable.create",
-                        "ocr.validate" => "ocr.read",
-                        "kb.search" | "kb.get_doc" => "kb.search",
-                        _ => "unknown.tool",
-                    };
-                    let outcome = lc_policy::evaluate(user_role, mode, &ToolRequest::new(policy_tool, &call.tool));
-                    if outcome.decision == Decision::Deny {
-                        let err = format!("{{\"error\":\"policy denied: {}\"}}", escape_json(outcome.reason));
-                        let _ = write_sse_chunk(
-                            out,
+
+                    let start = Instant::now();
+                    let (ok, result_json, artifact_path, is_ws_file) = if is_workspace_tool(&call.tool) {
+                        let Some(ref ws_root) = workspace_root else {
+                            let err = "{\"error\":\"no workspace folder selected\"}".to_string();
+                            let _ = write_sse_chunk(
+                                out,
+                                &trace_id,
+                                &task_id,
+                                &ts,
+                                "tool_result",
+                                &format!(
+                                    "{{\"tool\":\"{}\",\"ok\":false,\"duration_ms\":0,\"result\":{err}}}",
+                                    escape_json(&call.tool)
+                                ),
+                            );
+                            messages.push(AgentMessage {
+                                role: "tool".into(),
+                                content: err,
+                                tool_calls_json: None,
+                                tool_name: Some(call.tool.clone()),
+                            });
+                            continue;
+                        };
+                        if mode == PermissionMode::Plan && is_workspace_write_tool(&call.tool) {
+                            let err = "{\"error\":\"workspace writes are blocked in Plan Only mode\"}".to_string();
+                            let _ = write_sse_chunk(
+                                out,
+                                &trace_id,
+                                &task_id,
+                                &ts,
+                                "tool_result",
+                                &format!(
+                                    "{{\"tool\":\"{}\",\"ok\":false,\"duration_ms\":0,\"result\":{err}}}",
+                                    escape_json(&call.tool)
+                                ),
+                            );
+                            messages.push(AgentMessage {
+                                role: "tool".into(),
+                                content: err,
+                                tool_calls_json: None,
+                                tool_name: Some(call.tool.clone()),
+                            });
+                            continue;
+                        }
+                        let (ok, res, written_rel) = execute_workspace_tool(
+                            state,
+                            ws_root,
                             &trace_id,
                             &task_id,
-                            &ts,
-                            "tool_result",
-                            &format!(
-                                "{{\"tool\":\"{}\",\"ok\":false,\"result\":{err}}}",
-                                escape_json(&call.tool)
-                            ),
+                            &call.tool,
+                            &call.args_json,
+                            current_unix_ms(),
                         );
-                        messages.push(ChatMessage { role: "assistant".into(), content: reply });
-                        messages.push(ChatMessage { role: "user".into(), content: format!("Tool error: {err}") });
-                        continue;
-                    }
-                    let (ok, res, ap) =
-                        match map_tool_to_worker(&call.tool, &call.args_json, &task_id, user_role) {
+                        (ok, res, written_rel, true)
+                    } else {
+                        let policy_tool = match call.tool.as_str() {
+                            "sandbox.run" | "sandbox.check" => "sandbox.run",
+                            "deliverable.docx" => "deliverable.create",
+                            "ocr.validate" => "ocr.read",
+                            "kb.search" | "kb.get_doc" => "kb.search",
+                            _ => "unknown.tool",
+                        };
+                        let outcome = lc_policy::evaluate(
+                            user_role,
+                            mode,
+                            &ToolRequest::new(policy_tool, &call.tool),
+                        );
+                        if outcome.decision == Decision::Deny {
+                            let err = format!(
+                                "{{\"error\":\"policy denied: {}\"}}",
+                                escape_json(outcome.reason)
+                            );
+                            let _ = write_sse_chunk(
+                                out,
+                                &trace_id,
+                                &task_id,
+                                &ts,
+                                "tool_result",
+                                &format!(
+                                    "{{\"tool\":\"{}\",\"ok\":false,\"result\":{err}}}",
+                                    escape_json(&call.tool)
+                                ),
+                            );
+                            messages.push(AgentMessage {
+                                role: "tool".into(),
+                                content: err,
+                                tool_calls_json: None,
+                                tool_name: Some(call.tool.clone()),
+                            });
+                            continue;
+                        }
+                        let (ok, res, ap) = match map_tool_to_worker(
+                            &call.tool,
+                            &call.args_json,
+                            &task_id,
+                            user_role,
+                        ) {
                             Some((worker, action, args_json)) => {
                                 run_python_worker(&trace_id, &task_id, worker, action, &args_json)
                             }
                             None => (
                                 false,
-                                format!("{{\"error\":\"unsupported tool '{}'\"}}", escape_json(&call.tool)),
+                                format!(
+                                    "{{\"error\":\"unsupported tool '{}'\"}}",
+                                    escape_json(&call.tool)
+                                ),
                                 None,
                             ),
                         };
-                    (ok, res, ap, false)
-                };
-                let duration_ms = start.elapsed().as_millis();
+                        (ok, res, ap, false)
+                    };
+                    let duration_ms = start.elapsed().as_millis();
 
-                if let Some(ap) = &artifact_path {
-                    if !is_ws_file {
-                        let full = resolve_repo_root()
-                            .unwrap_or_else(|| PathBuf::from("."))
-                            .join(ap);
-                        created_artifacts.push(full);
-                    }
-                    let _ = write_sse_chunk(
-                        out,
-                        &trace_id,
-                        &task_id,
-                        &ts,
-                        "file_written",
-                        &format!("{{\"path\":\"{}\"}}", escape_json(ap)),
-                    );
-                }
-
-                let _ = write_sse_chunk(
-                    out,
-                    &trace_id,
-                    &task_id,
-                    &ts,
-                    "tool_result",
-                    &format!(
-                        "{{\"tool\":\"{}\",\"ok\":{ok},\"duration_ms\":{duration_ms},\"result\":{result_json}}}",
-                        escape_json(&call.tool)
-                    ),
-                );
-
-                if call.tool == "kb.search" && ok {
-                    if let Some(hits_json) = extract_raw_array(&result_json, "hits") {
-                        let count = count_json_array_items(&hits_json);
+                    if let Some(ap) = &artifact_path {
+                        if !is_ws_file {
+                            let full = resolve_repo_root()
+                                .unwrap_or_else(|| PathBuf::from("."))
+                                .join(ap);
+                            created_artifacts.push(full);
+                        }
                         let _ = write_sse_chunk(
                             out,
                             &trace_id,
                             &task_id,
                             &ts,
-                            "kb_citations",
-                            &format!(
-                                "{{\"citations\":{hits_json},\"count\":{count},\"search_mode\":\"agent_tool\",\"use_kb\":true}}"
-                            ),
+                            "file_written",
+                            &format!("{{\"path\":\"{}\"}}", escape_json(ap)),
                         );
                     }
-                }
 
-                if ok {
-                    guard_loop.record_success();
-                } else if guard_loop.record_error(&call.tool).is_err() {
                     let _ = write_sse_chunk(
                         out,
                         &trace_id,
                         &task_id,
                         &ts,
-                        "model_error",
-                        "{\"error\":\"circuit breaker tripped after repeated tool errors\"}",
+                        "tool_result",
+                        &format!(
+                            "{{\"tool\":\"{}\",\"ok\":{ok},\"duration_ms\":{duration_ms},\"result\":{result_json}}}",
+                            escape_json(&call.tool)
+                        ),
                     );
+
+                    if call.tool == "kb.search" && ok {
+                        if let Some(hits_json) = extract_raw_array(&result_json, "hits") {
+                            let count = count_json_array_items(&hits_json);
+                            let _ = write_sse_chunk(
+                                out,
+                                &trace_id,
+                                &task_id,
+                                &ts,
+                                "kb_citations",
+                                &format!(
+                                    "{{\"citations\":{hits_json},\"count\":{count},\"search_mode\":\"agent_tool\",\"use_kb\":true}}"
+                                ),
+                            );
+                        }
+                    }
+
+                    messages.push(AgentMessage {
+                        role: "tool".into(),
+                        content: result_json,
+                        tool_calls_json: None,
+                        tool_name: Some(call.tool.clone()),
+                    });
+
+                    if ok {
+                        guard_loop.record_success();
+                    } else if guard_loop.record_error(&call.tool).is_err() {
+                        let _ = write_sse_chunk(
+                            out,
+                            &trace_id,
+                            &task_id,
+                            &ts,
+                            "model_error",
+                            "{\"error\":\"circuit breaker tripped after repeated tool errors\"}",
+                        );
+                        circuit_tripped = true;
+                        break;
+                    }
+                }
+                if circuit_tripped {
                     break;
                 }
-
-                messages.push(ChatMessage { role: "assistant".into(), content: reply });
-                messages.push(ChatMessage {
-                    role: "user".into(),
-                    content: format!("Tool `{}` result: {result_json}\nNow continue or provide the final answer to the user in plain Markdown.", call.tool),
-                });
             } else {
-                final_reply = reply;
+                final_reply = ollama_turn.content;
                 let _ = write_sse_chunk(
                     out,
                     &trace_id,
@@ -1079,5 +1588,59 @@ mod tests {
         let call = parse_tool_call(reply).expect("should parse fenced kb.search");
         assert_eq!(call.tool, "kb.search");
         assert!(call.args_json.contains("CDU pump seal"));
+    }
+
+    #[test]
+    fn test_parse_native_tool_call_and_tools_json() {
+        let ollama_body = r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"fs.read","arguments":{"path":"index.html"}}}]}}"#;
+        let call = parse_native_tool_call(ollama_body).expect("should parse native tool call");
+        assert_eq!(call.tool, "fs.read");
+        assert_eq!(call.args_json, r#"{"path":"index.html"}"#);
+
+        let ws_tools = build_ollama_tools_json(true);
+        assert!(ws_tools.contains("fs.list"));
+        assert!(ws_tools.contains("fs.read"));
+        assert!(ws_tools.contains("fs.write"));
+        assert!(ws_tools.contains("fs.append"));
+        assert!(ws_tools.contains("fs.edit"));
+        assert!(!build_ollama_tools_json(false).contains("fs.list"));
+    }
+
+    #[test]
+    fn test_parse_all_native_tool_calls_multi() {
+        let ollama_body = r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"fs.read","arguments":{"path":"app.js"}}},{"function":{"name":"fs.edit","arguments":{"path":"app.js","target":"const x = { a: 1 };","replacement":"const x = { a: 2, b: \"}\" };"}}}]}}"#;
+        let calls = parse_all_native_tool_calls(ollama_body);
+        assert_eq!(calls.len(), 2, "expected 2 tool calls, got: {calls:?}");
+        assert_eq!(calls[0].tool, "fs.read");
+        assert_eq!(calls[0].args_json, r#"{"path":"app.js"}"#);
+        assert_eq!(calls[1].tool, "fs.edit");
+        assert!(calls[1].args_json.contains(r#""target":"const x = { a: 1 };""#));
+        assert!(calls[1].args_json.contains(r#""replacement":"const x = { a: 2, b: \"}\" };""#));
+    }
+
+    #[test]
+    fn test_agent_message_json_serialization() {
+        let raw_tc = r#"[{"function":{"name":"fs.read","arguments":{"path":"index.html"}}}]"#;
+        let assistant_msg = AgentMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls_json: Some(raw_tc.to_string()),
+            tool_name: None,
+        };
+        assert_eq!(
+            assistant_msg.to_json(),
+            format!(r#"{{"role":"assistant","content":"","tool_calls":{raw_tc}}}"#)
+        );
+
+        let tool_msg = AgentMessage {
+            role: "tool".into(),
+            content: r#"{"ok":true}"#.into(),
+            tool_calls_json: None,
+            tool_name: Some("fs.read".into()),
+        };
+        assert_eq!(
+            tool_msg.to_json(),
+            r#"{"role":"tool","content":"{\"ok\":true}","tool_name":"fs.read"}"#
+        );
     }
 }

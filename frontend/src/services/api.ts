@@ -9,6 +9,7 @@ import type {
   KbCitation,
   KbDocument,
   KbIngestJob,
+  KbPickFolderResponse,
   KbStats,
   LoginResponse,
   MemoryFact,
@@ -841,6 +842,26 @@ export function getKbChunk(
       token,
     },
   );
+}
+
+export async function pickKbFolder(token: string): Promise<KbPickFolderResponse> {
+  const controller = new AbortController();
+  const timeoutMs = 62000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await request<KbPickFolderResponse>("/api/kb/pick-folder", {
+      method: "POST",
+      token,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("Folder picker timed out");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function ingestKbFolder(

@@ -396,6 +396,11 @@ export interface KbDocument {
   source_path?: string;
 }
 
+export interface KbPickFolderResponse {
+  cancelled: boolean;
+  path: string | null;
+}
+
 export interface KbIngestJob {
   job_id: string;
   status:

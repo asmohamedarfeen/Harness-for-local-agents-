@@ -325,12 +325,16 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         return HttpResponse::no_content().with_cors_origin(cors_origin);
     }
 
-    // Handle native folder picker outside `state.lock()` so health polling stays responsive.
+    // Handle native folder pickers outside `state.lock()` so health polling stays responsive.
     if req.method == "POST" && req.path == "/api/workspace/pick" {
         let now_s = current_unix_s();
         let now_ms = current_unix_ms();
         return crate::workspace::handle_pick_workspace_unlocked(state, req, now_s, now_ms)
             .with_cors_origin(cors_origin);
+    }
+    if req.method == "POST" && req.path == "/api/kb/pick-folder" {
+        let now_s = current_unix_s();
+        return handle_kb_pick_folder_unlocked(state, req, now_s).with_cors_origin(cors_origin);
     }
 
     let mut guard = match state.lock() {
@@ -2355,6 +2359,54 @@ fn handle_kb_delete_document(
         )
     } else {
         HttpResponse::json(500, result_json)
+    }
+}
+
+/// Handles `POST /api/kb/pick-folder` without holding `AppState` while the OS
+/// folder dialog is open, and without modifying the active workspace root.
+fn handle_kb_pick_folder_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let claims = {
+        let guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+        };
+        match require_auth(&guard, req, now_s) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        }
+    };
+    if claims.role == Role::Reviewer {
+        return HttpResponse::error_json(403, "reviewer role cannot ingest KB folders");
+    }
+
+    match crate::workspace::pick_folder_native_with_prompt("Select Folder to Ingest") {
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
+        Ok(None) => HttpResponse::json(200, "{\"cancelled\":true,\"path\":null}"),
+        Ok(Some(raw_path)) => {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return HttpResponse::json(200, "{\"cancelled\":true,\"path\":null}");
+            }
+            let canonical = match std::fs::canonicalize(trimmed) {
+                Ok(p) if p.is_dir() => p,
+                Ok(_) => return HttpResponse::error_json(400, "selected path is not a directory"),
+                Err(e) => {
+                    return HttpResponse::error_json(400, &format!("invalid folder path: {e}"))
+                }
+            };
+            let path_str = canonical.to_string_lossy().to_string();
+            HttpResponse::json(
+                200,
+                format!(
+                    "{{\"cancelled\":false,\"path\":\"{}\"}}",
+                    escape_json(&path_str)
+                ),
+            )
+        }
     }
 }
 

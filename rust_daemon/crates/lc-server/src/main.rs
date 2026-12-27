@@ -309,6 +309,20 @@ fn main() {
         }
     }
 
+    if let Some(ws_path) = lc_server::workspace::load_persisted_workspace() {
+        println!(
+            "{}",
+            format_log_json(
+                "INFO",
+                "lc-server",
+                "workspace_restored",
+                &startup_ctx,
+                &format!("restored persisted workspace={}", ws_path.display()),
+            )
+        );
+        app_state.workspace_root = Some(ws_path);
+    }
+
     println!(
         "{}",
         format_log_json(

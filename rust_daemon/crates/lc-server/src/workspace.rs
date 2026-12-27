@@ -568,6 +568,63 @@ pub fn edit_file_with_backup(
     })
 }
 
+/// Appends `content` to `rel_path` (creating the file if it does not exist),
+/// backing up the original content before writing.
+pub fn append_file_with_backup(
+    root: &Path,
+    backups: &mut Vec<WorkspaceBackup>,
+    rel_path: &str,
+    content: &str,
+    now_ms: u64,
+) -> Result<FileWriteResult, LcError> {
+    if rel_path.trim().is_empty() {
+        return Err(LcError::InvalidInput("missing file path".into()));
+    }
+    let (abs_path, norm_rel) = resolve_jailed_path(root, rel_path, true)?;
+    if norm_rel.is_empty() {
+        return Err(LcError::InvalidInput("cannot write to workspace root directory".into()));
+    }
+    if abs_path.is_dir() {
+        return Err(LcError::InvalidInput(format!("path is a directory: {norm_rel}")));
+    }
+
+    let (previous_content, updated) = if abs_path.exists() {
+        let old = fs::read_to_string(&abs_path).map_err(|e| {
+            LcError::InvalidInput(format!(
+                "cannot back up existing non-UTF-8 file '{norm_rel}': {e}"
+            ))
+        })?;
+        let mut combined = old.clone();
+        combined.push_str(content);
+        (Some(old), combined)
+    } else {
+        (None, content.to_string())
+    };
+
+    if let Some(parent) = abs_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| LcError::Io(format!("failed creating parent directory: {e}")))?;
+    }
+
+    push_backup(
+        backups,
+        WorkspaceBackup {
+            rel_path: norm_rel.clone(),
+            previous_content,
+            timestamp_ms: now_ms,
+        },
+    );
+
+    fs::write(&abs_path, updated.as_bytes())
+        .map_err(|e| LcError::Io(format!("failed appending to '{norm_rel}': {e}")))?;
+
+    Ok(FileWriteResult {
+        path: norm_rel,
+        size_bytes: updated.len() as u64,
+        backed_up: true,
+    })
+}
+
 /// Performs a case-insensitive substring search across UTF-8 files (<= 512 KB) inside `root`.
 pub fn search_text(
     root: &Path,
@@ -742,6 +799,348 @@ pub fn undo_last_backup(
     })
 }
 
+/// Maximum size (bytes) of a file whose UTF-8 content is backed up on delete or rename overwrite.
+const MAX_DELETE_BACKUP_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum captured size (bytes) for each of stdout and stderr from [`run_workspace_command`].
+const MAX_COMMAND_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// Deletes a file or empty directory strictly inside `root`.
+///
+/// Rejects empty or workspace-root paths. For a file, backs up its UTF-8 content
+/// (when size <= 2 MB and valid UTF-8) via the undo stack before removing it.
+/// For a directory, removes it only if empty.
+pub fn delete_path_with_backup(
+    root: &Path,
+    backups: &mut Vec<WorkspaceBackup>,
+    rel_path: &str,
+    now_ms: u64,
+) -> Result<String, LcError> {
+    if rel_path.trim().is_empty() {
+        return Err(LcError::InvalidInput("missing path to delete".into()));
+    }
+    let (abs_path, norm_rel) = resolve_jailed_path(root, rel_path, false)?;
+    if norm_rel.is_empty() {
+        return Err(LcError::InvalidInput(
+            "cannot delete workspace root directory".into(),
+        ));
+    }
+
+    if abs_path.is_file() {
+        if let Ok(meta) = fs::metadata(&abs_path) {
+            if meta.len() <= MAX_DELETE_BACKUP_BYTES {
+                if let Ok(content) = fs::read_to_string(&abs_path) {
+                    push_backup(
+                        backups,
+                        WorkspaceBackup {
+                            rel_path: norm_rel.clone(),
+                            previous_content: Some(content),
+                            timestamp_ms: now_ms,
+                        },
+                    );
+                }
+            }
+        }
+        fs::remove_file(&abs_path)
+            .map_err(|e| LcError::Io(format!("failed deleting '{norm_rel}': {e}")))?;
+        Ok(norm_rel)
+    } else if abs_path.is_dir() {
+        fs::remove_dir(&abs_path)
+            .map_err(|e| LcError::Io(format!("failed removing directory '{norm_rel}': {e}")))?;
+        Ok(norm_rel)
+    } else {
+        Err(LcError::InvalidInput(format!(
+            "path is neither a file nor directory: {norm_rel}"
+        )))
+    }
+}
+
+/// Renames or moves a file or directory strictly inside `root`.
+///
+/// Rejects moving/renaming the workspace root. Creates parent directories for the
+/// destination when needed and backs up an overwritten UTF-8 target file (<= 2 MB).
+/// Returns the normalized destination relative path.
+pub fn rename_path_jailed(
+    root: &Path,
+    backups: &mut Vec<WorkspaceBackup>,
+    from_rel: &str,
+    to_rel: &str,
+    now_ms: u64,
+) -> Result<String, LcError> {
+    if from_rel.trim().is_empty() || to_rel.trim().is_empty() {
+        return Err(LcError::InvalidInput(
+            "source and destination paths must not be empty".into(),
+        ));
+    }
+    let (from_abs, from_norm) = resolve_jailed_path(root, from_rel, false)?;
+    let (to_abs, to_norm) = resolve_jailed_path(root, to_rel, true)?;
+    if from_norm.is_empty() || to_norm.is_empty() {
+        return Err(LcError::InvalidInput(
+            "cannot move or rename workspace root directory".into(),
+        ));
+    }
+
+    if let Some(parent) = to_abs.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| LcError::Io(format!("failed creating parent directory: {e}")))?;
+    }
+
+    if from_norm != to_norm && to_abs.is_file() {
+        if let Ok(meta) = fs::metadata(&to_abs) {
+            if meta.len() <= MAX_DELETE_BACKUP_BYTES {
+                if let Ok(content) = fs::read_to_string(&to_abs) {
+                    push_backup(
+                        backups,
+                        WorkspaceBackup {
+                            rel_path: to_norm.clone(),
+                            previous_content: Some(content),
+                            timestamp_ms: now_ms,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fs::rename(&from_abs, &to_abs).map_err(|e| {
+        LcError::Io(format!(
+            "failed renaming '{from_norm}' to '{to_norm}': {e}"
+        ))
+    })?;
+
+    Ok(to_norm)
+}
+
+/// Creates a directory (and any missing parents) strictly inside `root`.
+///
+/// Rejects empty or workspace-root paths and returns the normalized relative path.
+pub fn create_dir_jailed(root: &Path, rel_path: &str) -> Result<String, LcError> {
+    if rel_path.trim().is_empty() {
+        return Err(LcError::InvalidInput("missing directory path".into()));
+    }
+    let (abs_path, norm_rel) = resolve_jailed_path(root, rel_path, true)?;
+    if norm_rel.is_empty() {
+        return Err(LcError::InvalidInput(
+            "cannot create workspace root directory".into(),
+        ));
+    }
+    fs::create_dir_all(&abs_path)
+        .map_err(|e| LcError::Io(format!("failed creating directory '{norm_rel}': {e}")))?;
+    Ok(norm_rel)
+}
+
+/// Reads a 1-indexed inclusive line range from a UTF-8 file strictly inside `root`.
+///
+/// If `start_line == 0`, it is treated as `1`. If `end_line == 0`, up to 400 lines
+/// starting at `start_line` are returned. Returned content prefixes each line with
+/// `<line_no>: `. Returns `(FileReadResult, actual_start, actual_end, total_lines)`.
+pub fn read_file_lines(
+    root: &Path,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<(FileReadResult, usize, usize, usize), LcError> {
+    if rel_path.trim().is_empty() {
+        return Err(LcError::InvalidInput("missing file path".into()));
+    }
+    let (abs_path, norm_rel) = resolve_jailed_path(root, rel_path, false)?;
+    if norm_rel.is_empty() || !abs_path.is_file() {
+        return Err(LcError::InvalidInput(format!("not a file: {norm_rel}")));
+    }
+    let text = fs::read_to_string(&abs_path)
+        .map_err(|e| LcError::Io(format!("failed reading '{norm_rel}': {e}")))?;
+    let size_bytes = text.len() as u64;
+    let language = detect_language(&norm_rel);
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return Ok((
+            FileReadResult {
+                path: norm_rel,
+                content: String::new(),
+                size_bytes,
+                language,
+                truncated: false,
+            },
+            0,
+            0,
+            0,
+        ));
+    }
+
+    let actual_start = if start_line == 0 {
+        1
+    } else {
+        start_line.min(total_lines)
+    };
+    let actual_end = if end_line == 0 {
+        actual_start.saturating_add(400).min(total_lines)
+    } else {
+        end_line.max(actual_start).min(total_lines)
+    };
+
+    let mut out = String::new();
+    for line_no in actual_start..=actual_end {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("{line_no}: {}", lines[line_no - 1]));
+    }
+
+    let (slice, byte_truncated) = truncate_utf8(&out, MAX_FILE_BYTES);
+    let truncated = byte_truncated || actual_start > 1 || actual_end < total_lines;
+
+    Ok((
+        FileReadResult {
+            path: norm_rel,
+            content: slice.to_string(),
+            size_bytes,
+            language,
+            truncated,
+        },
+        actual_start,
+        actual_end,
+        total_lines,
+    ))
+}
+
+/// Returns the default path used to persist the active workspace root (`data/workspace.json`).
+pub fn default_workspace_state_path() -> PathBuf {
+    PathBuf::from("data/workspace.json")
+}
+
+/// Atomically persists the active workspace root to `data/workspace.json` via a `.tmp` file rename.
+pub fn save_persisted_workspace(root: &Path) -> Result<(), LcError> {
+    let state_path = default_workspace_state_path();
+    if let Some(parent) = state_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| LcError::Io(format!("failed creating workspace state dir: {e}")))?;
+        }
+    }
+    let tmp_path = state_path.with_extension("json.tmp");
+    let root_str = display_path(root);
+    let payload = format!("{{\"root\":\"{}\"}}", escape_json(&root_str));
+    fs::write(&tmp_path, payload.as_bytes())
+        .map_err(|e| LcError::Io(format!("failed writing temp workspace state: {e}")))?;
+    fs::rename(&tmp_path, &state_path)
+        .map_err(|e| LcError::Io(format!("failed persisting workspace state: {e}")))?;
+    Ok(())
+}
+
+/// Loads the persisted workspace root from `data/workspace.json` if it exists and is a directory.
+pub fn load_persisted_workspace() -> Option<PathBuf> {
+    let content = fs::read_to_string(default_workspace_state_path()).ok()?;
+    let raw_root = extract_json_string(&content, "root")?;
+    let path = PathBuf::from(raw_root.trim());
+    if path.exists() && path.is_dir() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Removes `data/workspace.json`, ignoring `NotFound`.
+pub fn clear_persisted_workspace() {
+    if let Err(e) = fs::remove_file(default_workspace_state_path()) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            let _ = e;
+        }
+    }
+}
+
+/// Result returned by [`run_workspace_command`].
+#[derive(Debug, Clone)]
+pub struct CommandResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Executes a shell command with `current_dir(root)` and a bounded timeout.
+///
+/// Rejects empty commands. `timeout_secs == 0` defaults to `30`; non-zero values are
+/// clamped to `1..=120`. Stdout and stderr are truncated to 16 KB each.
+pub fn run_workspace_command(
+    root: &Path,
+    command: &str,
+    timeout_secs: u64,
+) -> Result<CommandResult, LcError> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err(LcError::InvalidInput("command must not be empty".into()));
+    }
+    let effective_secs = if timeout_secs == 0 {
+        30
+    } else {
+        timeout_secs.clamp(1, 120)
+    };
+    let timeout = Duration::from_secs(effective_secs);
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", trimmed]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", trimmed]);
+        c
+    };
+
+    let mut child = cmd
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| LcError::Io(format!("failed spawning command: {e}")))?;
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(CommandResult {
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: format!("command timed out after {effective_secs}s"),
+                        timed_out: true,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LcError::Io(format!("failed waiting on command: {e}")));
+            }
+        }
+    };
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| LcError::Io(format!("failed reading command output: {e}")))?;
+    let raw_stdout = String::from_utf8_lossy(&output.stdout);
+    let raw_stderr = String::from_utf8_lossy(&output.stderr);
+    let (stdout_slice, _) = truncate_utf8(&raw_stdout, MAX_COMMAND_OUTPUT_BYTES);
+    let (stderr_slice, _) = truncate_utf8(&raw_stderr, MAX_COMMAND_OUTPUT_BYTES);
+
+    Ok(CommandResult {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: stdout_slice.to_string(),
+        stderr: stderr_slice.to_string(),
+        timed_out: false,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // HTTP handlers for `/api/workspace*`
 // ---------------------------------------------------------------------------
@@ -795,6 +1194,7 @@ pub(crate) fn handle_set_workspace(
     };
     let root_str = display_path(&canonical);
     let name = folder_name(&canonical);
+    let _ = save_persisted_workspace(&canonical);
     state.workspace_root = Some(canonical);
     state.workspace_backups.clear();
 
@@ -855,16 +1255,25 @@ fn wait_child_with_timeout(
 /// Opens the OS-native "Open Folder" dialog and returns the selected path,
 /// or `Ok(None)` if the user cancelled.
 pub fn pick_folder_native() -> Result<Option<String>, LcError> {
+    pick_folder_native_with_prompt("Select Workspace Folder")
+}
+
+/// Opens the OS-native "Open Folder" dialog with a custom prompt string and
+/// returns the selected path, or `Ok(None)` if the user cancelled.
+pub fn pick_folder_native_with_prompt(prompt: &str) -> Result<Option<String>, LcError> {
     let picker_timeout = Duration::from_secs(60);
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps_prompt = prompt.replace('\'', "''");
 
-        let script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $owner = New-Object System.Windows.Forms.Form; $owner.StartPosition = 'Manual'; $owner.Location = New-Object System.Drawing.Point(-32000, -32000); $owner.Size = New-Object System.Drawing.Size(1, 1); $owner.ShowInTaskbar = $false; $owner.TopMost = $true; $owner.Show(); $owner.Activate(); $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select Workspace Folder'; $d.ShowNewFolderButton = $true; $d.AutoUpgradeEnabled = $true; try { if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath } } finally { $owner.Close(); $owner.Dispose() }";
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $owner = New-Object System.Windows.Forms.Form; $owner.StartPosition = 'Manual'; $owner.Location = New-Object System.Drawing.Point(-32000, -32000); $owner.Size = New-Object System.Drawing.Size(1, 1); $owner.ShowInTaskbar = $false; $owner.TopMost = $true; $owner.Show(); $owner.Activate(); $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{ps_prompt}'; $d.ShowNewFolderButton = $true; $d.AutoUpgradeEnabled = $true; try {{ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }} }} finally {{ $owner.Close(); $owner.Dispose() }}"
+        );
         let child = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
+            .args(["-NoProfile", "-STA", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -889,12 +1298,14 @@ pub fn pick_folder_native() -> Result<Option<String>, LcError> {
 
     #[cfg(target_os = "macos")]
     {
+        let escaped_prompt = prompt.replace('\\', "\\\\").replace('"', "\\\"");
+        let osa_expr = format!("POSIX path of (choose folder with prompt \"{escaped_prompt}\")");
         let output = Command::new("osascript")
             .args([
                 "-e",
                 "try",
                 "-e",
-                "POSIX path of (choose folder with prompt \"Select Workspace Folder\")",
+                &osa_expr,
                 "-e",
                 "on error",
                 "-e",
@@ -922,19 +1333,16 @@ pub fn pick_folder_native() -> Result<Option<String>, LcError> {
 
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let candidates: &[(&str, &[&str])] = &[
+        let zenity_title = format!("--title={prompt}");
+        let candidates: Vec<(&str, Vec<&str>)> = vec![
             (
                 "zenity",
-                &[
-                    "--file-selection",
-                    "--directory",
-                    "--title=Select Workspace Folder",
-                ],
+                vec!["--file-selection", "--directory", zenity_title.as_str()],
             ),
-            ("kdialog", &["--getexistingdirectory", "."]),
+            ("kdialog", vec!["--getexistingdirectory", "."]),
         ];
         for (cmd, args) in candidates {
-            match Command::new(cmd).args(*args).output() {
+            match Command::new(cmd).args(&args).output() {
                 Ok(output) => {
                     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     if !output.status.success() || path.is_empty() {
@@ -1001,6 +1409,7 @@ fn apply_picked_folder(
             };
             let root_str = display_path(&canonical);
             let name = folder_name(&canonical);
+            let _ = save_persisted_workspace(&canonical);
             state.workspace_root = Some(canonical);
             state.workspace_backups.clear();
 
@@ -1091,6 +1500,7 @@ pub(crate) fn handle_clear_workspace(
     if !matches!(claims.role, Role::Admin | Role::Engineer) {
         return HttpResponse::error_json(403, "admin or engineer role required to clear workspace");
     }
+    clear_persisted_workspace();
     state.workspace_root = None;
     state.workspace_backups.clear();
     HttpResponse::json(200, "{\"cleared\":true}")
@@ -1655,6 +2065,139 @@ mod tests {
                 .expect("write");
         }
         assert_eq!(backups.len(), MAX_BACKUPS);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_delete_path_with_backup_and_empty_dir() {
+        let root = make_temp_workspace("delete");
+        let mut backups = Vec::new();
+
+        // Reject empty/root paths.
+        assert!(delete_path_with_backup(&root, &mut backups, "", 1).is_err());
+        assert!(delete_path_with_backup(&root, &mut backups, ".", 1).is_err());
+
+        write_file_with_backup(&root, &mut backups, "notes.txt", "keep me", 1).unwrap();
+        let deleted = delete_path_with_backup(&root, &mut backups, "notes.txt", 2)
+            .expect("delete file");
+        assert_eq!(deleted, "notes.txt");
+        assert!(!root.join("notes.txt").exists());
+
+        // Last backup holds the deleted content so undo restores it.
+        let undone = undo_last_backup(&root, &mut backups, Some("notes.txt")).expect("undo delete");
+        assert!(undone.restored);
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "keep me");
+
+        // Empty directory removal succeeds; non-empty fails.
+        fs::create_dir_all(root.join("empty_dir")).unwrap();
+        let rm_dir = delete_path_with_backup(&root, &mut backups, "empty_dir", 3)
+            .expect("delete empty dir");
+        assert_eq!(rm_dir, "empty_dir");
+        assert!(!root.join("empty_dir").exists());
+
+        fs::create_dir_all(root.join("nonempty")).unwrap();
+        fs::write(root.join("nonempty/a.txt"), "x").unwrap();
+        assert!(delete_path_with_backup(&root, &mut backups, "nonempty", 4).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_rename_path_jailed_and_overwrite_backup() {
+        let root = make_temp_workspace("rename");
+        let mut backups = Vec::new();
+
+        fs::write(root.join("src.txt"), "new content").unwrap();
+        fs::write(root.join("dst.txt"), "old dst").unwrap();
+
+        // Reject root rename and traversal.
+        assert!(rename_path_jailed(&root, &mut backups, "", "a.txt", 1).is_err());
+        assert!(rename_path_jailed(&root, &mut backups, "src.txt", "../escape.txt", 1).is_err());
+
+        // Overwriting existing destination backs up dst.txt.
+        let norm = rename_path_jailed(&root, &mut backups, "src.txt", "nested/dst2.txt", 2)
+            .expect("rename to nested");
+        assert_eq!(norm, "nested/dst2.txt");
+        assert!(!root.join("src.txt").exists());
+        assert_eq!(fs::read_to_string(root.join("nested/dst2.txt")).unwrap(), "new content");
+
+        // Rename over existing dst.txt pushes backup for dst.txt.
+        let norm2 = rename_path_jailed(&root, &mut backups, "nested/dst2.txt", "dst.txt", 3)
+            .expect("rename overwrite");
+        assert_eq!(norm2, "dst.txt");
+        assert_eq!(fs::read_to_string(root.join("dst.txt")).unwrap(), "new content");
+        assert!(backups.iter().any(|b| b.rel_path == "dst.txt" && b.previous_content.as_deref() == Some("old dst")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_dir_jailed() {
+        let root = make_temp_workspace("mkdir");
+        assert!(create_dir_jailed(&root, "").is_err());
+        assert!(create_dir_jailed(&root, "../outside").is_err());
+
+        let created = create_dir_jailed(&root, "a/b/c").expect("create nested dirs");
+        assert_eq!(created, "a/b/c");
+        assert!(root.join("a/b/c").is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_file_lines_clamping_and_numbering() {
+        let root = make_temp_workspace("lines");
+        let content = (1..=10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(root.join("ten.txt"), &content).unwrap();
+
+        let (res, start, end, total) = read_file_lines(&root, "ten.txt", 3, 5).expect("slice");
+        assert_eq!(start, 3);
+        assert_eq!(end, 5);
+        assert_eq!(total, 10);
+        assert_eq!(res.content, "3: line 3\n4: line 4\n5: line 5");
+        assert!(res.truncated);
+
+        // start_line=0 -> 1, end_line=0 -> up to start+400 (clamped to total).
+        let (all, s2, e2, t2) = read_file_lines(&root, "ten.txt", 0, 0).expect("all lines");
+        assert_eq!(s2, 1);
+        assert_eq!(e2, 10);
+        assert_eq!(t2, 10);
+        assert!(!all.truncated);
+        assert!(all.content.starts_with("1: line 1\n"));
+        assert!(all.content.ends_with("10: line 10"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_run_workspace_command_stdout_nonzero_and_timeout() {
+        let root = make_temp_workspace("cmd");
+
+        // Reject empty command.
+        assert!(run_workspace_command(&root, "   ", 5).is_err());
+
+        // Stdout capture.
+        let ok = run_workspace_command(&root, "echo hello_lc", 5).expect("echo cmd");
+        assert_eq!(ok.exit_code, 0);
+        assert!(!ok.timed_out);
+        assert!(ok.stdout.contains("hello_lc"));
+
+        // Non-zero exit code.
+        let fail = run_workspace_command(&root, "exit 7", 5).expect("exit 7");
+        assert_eq!(fail.exit_code, 7);
+        assert!(!fail.timed_out);
+
+        // Timeout handling.
+        #[cfg(not(windows))]
+        let timed = run_workspace_command(&root, "sleep 3", 1).expect("timeout cmd");
+        #[cfg(windows)]
+        let timed = run_workspace_command(&root, "ping -n 5 127.0.0.1 >nul", 1).expect("timeout cmd");
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit_code, -1);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

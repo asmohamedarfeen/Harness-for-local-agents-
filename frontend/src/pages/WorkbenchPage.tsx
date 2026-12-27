@@ -593,6 +593,9 @@ export function WorkbenchPage({
     }
     try {
       const converted = await Promise.all(list.map(readAttachedImage));
+      if (converted.length > 0) {
+        setAgentMode(true);
+      }
       setImages((prev) => [...prev, ...converted].slice(0, 4));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to attach file.");
@@ -1434,6 +1437,14 @@ export function WorkbenchPage({
   }, [isActive, workspaceOpen]);
 
   const workspaceHasRoot = Boolean(workspaceInfo?.root);
+  const lastWorkspaceRootRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextRoot = workspaceInfo?.root ?? null;
+    if (nextRoot && nextRoot !== lastWorkspaceRootRef.current) {
+      setAgentMode(true);
+    }
+    lastWorkspaceRootRef.current = nextRoot;
+  }, [workspaceInfo?.root]);
   const workspaceDisplayName =
     workspaceInfo?.name ||
     (workspaceInfo?.root
@@ -2202,6 +2213,21 @@ export function WorkbenchPage({
           </div>
         )}
 
+        {workspaceHasRoot && !agentMode && !isReviewer && (
+          <div className="flex items-center justify-between gap-2 border-t border-[#fde68a] bg-[#fffbeb] px-4 py-1 text-[11px] text-[#92400e]">
+            <span>
+              Folder <strong>{workspaceDisplayName}</strong> is attached, but Direct Chat cannot read or edit folder files.
+            </span>
+            <button
+              type="button"
+              onClick={() => setAgentMode(true)}
+              className="shrink-0 rounded border border-[#f59e0b]/40 bg-white px-2 py-0.5 font-medium text-[#92400e] hover:bg-[#fef3c7]"
+            >
+              Enable Agent
+            </button>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-1 border-t border-[#e4e4e7] bg-[#fafafa] px-2 py-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <div
@@ -2505,8 +2531,14 @@ export function WorkbenchPage({
               initialShowPathInput={workspaceInitialShowPathInput}
               initialError={workspaceFallbackReason}
               onClose={() => setWorkspaceOpen(false)}
-              onWorkspaceChange={onWorkspaceChange}
+              onWorkspaceChange={(nextWs) => {
+                if (nextWs?.root) {
+                  setAgentMode(true);
+                }
+                onWorkspaceChange?.(nextWs);
+              }}
               onAskWorkbench={(nextPrompt) => {
+                setAgentMode(true);
                 setPrompt(nextPrompt);
                 setWorkspaceOpen(false);
                 window.setTimeout(() => textareaRef.current?.focus(), 20);
