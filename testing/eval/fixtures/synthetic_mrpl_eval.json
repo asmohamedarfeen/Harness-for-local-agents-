@@ -1,0 +1,97 @@
+{
+  "schema_version": "1.0",
+  "description": "100% synthetic MRPL-style offline OCR and RAG evaluation fixtures (zero confidential data).",
+  "ocr_pages": [
+    {
+      "id": "syn-pid-01",
+      "doc_type": "pid",
+      "ground_truth": "Train 1 distillation loop: Relief valve HCVAA-101 set at 14.5 bar discharges to flare header. Temperature controller TICVS-204B maintains overhead at 185 C.",
+      "ocr_output": "Train 1 distillation loop: Relief valve HCVAA-101 set at 14.5 bar discharges to flare header. Temperature controller TICVS-204B maintains overhead at 185 C.",
+      "expected_tags": ["HCVAA-101", "TICVS-204B"],
+      "is_handwritten": false,
+      "has_complex_table": false,
+      "page_no": 1,
+      "filename": "synthetic_pid_train1.pdf"
+    },
+    {
+      "id": "syn-sop-02",
+      "doc_type": "sop",
+      "ground_truth": "Start pump PM-302 only after suction valve PSV-101 is verified open and seal flush pressure reads 4.2 bar.",
+      "ocr_output": "Start pump PM-302 only after suction valve PSV-101 is verified open and seal flush pressure reads 4.2 bar.",
+      "expected_tags": ["PM-302", "PSV-101"],
+      "is_handwritten": false,
+      "has_complex_table": false,
+      "page_no": 2,
+      "filename": "synthetic_sop_pump.pdf"
+    },
+    {
+      "id": "syn-hand-03",
+      "doc_type": "handwritten_log",
+      "ground_truth": "Shift note Unit 2: Flow transmitter FCV-410 calibrated after minor drift; zero check OK.",
+      "ocr_output": "Shift note Unit 2: Flow transmitter FCV-410 calibrated after minor drift; zero check OK.",
+      "expected_tags": ["FCV-410"],
+      "is_handwritten": true,
+      "has_complex_table": false,
+      "page_no": 1,
+      "filename": "synthetic_log_unit2.pdf"
+    },
+    {
+      "id": "syn-tbl-04",
+      "doc_type": "table",
+      "ground_truth": "Valve schedule summary for safety valve PSV-225 set at 35.5 bar in SS316 service.",
+      "ocr_output": "Valve schedule summary for safety valve PSV-225 set at 35.5 bar in SS316 service.",
+      "expected_tags": ["PSV-225"],
+      "is_handwritten": false,
+      "has_complex_table": false,
+      "page_no": 1,
+      "filename": "synthetic_valve_schedule.md"
+    }
+  ],
+  "table_fixture": {
+    "document_id": "syn-table-doc",
+    "filename": "synthetic_relief_table.md",
+    "header": "| Tag | Service | Set Pressure (bar) | Material |",
+    "separator": "| :--- | :--- | :---: | :--- |",
+    "row_count": 32,
+    "target_row_token": "PSV-225",
+    "max_chars": 550
+  },
+  "rag_queries": [
+    {
+      "id": "q-hcvaa-lower",
+      "query": "hcvaa-101 set pressure",
+      "expected_doc_id": "syn-pid-01",
+      "answerable": true
+    },
+    {
+      "id": "q-ticvs",
+      "query": "TICVS-204B overhead temperature",
+      "expected_doc_id": "syn-pid-01",
+      "answerable": true
+    },
+    {
+      "id": "q-psv101",
+      "query": "PSV-101 suction valve seal flush",
+      "expected_doc_id": "syn-sop-02",
+      "answerable": true
+    },
+    {
+      "id": "q-fcv410",
+      "query": "FCV-410 flow transmitter calibrated",
+      "expected_doc_id": "syn-hand-03",
+      "answerable": true
+    },
+    {
+      "id": "q-abst-1",
+      "query": "quarterly payroll bonus policy for cafeteria staff",
+      "expected_doc_id": null,
+      "answerable": false
+    },
+    {
+      "id": "q-abst-2",
+      "query": "quantum gravity propulsion schematics for mars rover",
+      "expected_doc_id": null,
+      "answerable": false
+    }
+  ]
+}

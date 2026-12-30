@@ -3,6 +3,12 @@
 
 version: "1.0"
 
+classification_tiers:
+  - public
+  - internal
+  - confidential
+  - restricted
+
 evaluation_order:
   - hooks
   - deny
@@ -83,6 +89,13 @@ rules:
       tools:
         - "python.exec"
       reason: "Approval required outside sandbox_auto mode."
+    - id: ask_kb_ocr_mutations
+      tools:
+        - "kb.write"
+        - "kb.delete"
+        - "kb.clear"
+        - "ocr.correct_page"
+      reason: "Human approval required before mutating knowledge base or OCR records."
 
   ALLOW:
     - id: allow_read_safe
@@ -90,6 +103,7 @@ rules:
         - "fs.read"
         - "fs.search"
         - "kb.search"
+        - "ocr.inspect"
         - "tools.load"
         - "skill.read"
         - "pdf.inspect"

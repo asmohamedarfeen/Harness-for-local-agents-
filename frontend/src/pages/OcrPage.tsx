@@ -1,8 +1,21 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { Badge, type BadgeTone } from "../components/Badge";
 import { CheckIcon, CloseIcon, CopyIcon, RefreshIcon, ScanIcon, TableIcon, UploadIcon } from "../components/Icons";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
-import { runWorker } from "../services/api";
+import {
+  cancelTask,
+  correctOcrPage,
+  createOcrJob,
+  getOcrDoc,
+  getOcrJob,
+  getOcrReviewQueue,
+  indexOcrDoc,
+  MAX_CLIENT_UPLOAD_BYTES,
+  runWorker,
+  type OcrJobRecord,
+  type OcrPageRecord,
+  type OcrReviewItem,
+} from "../services/api";
 import type { OcrDocumentResult, OcrPageResult, Session } from "../types/api";
 
 interface OcrPageProps {
@@ -25,8 +38,60 @@ const OCR_TASKS = [
   { id: "Formula Recognition:", label: "Formula" },
 ];
 
+const OCR_POLL_INTERVAL_MS = 1200;
+
 const formatBytes = (b: number) =>
   b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
+
+function formatOcrApiError(err: unknown, fallback: string): string {
+  const status =
+    err && typeof err === "object" && "status" in err
+      ? (err as { status?: number }).status
+      : undefined;
+  const msg = err instanceof Error ? err.message : fallback;
+  if (status === 409) {
+    if (/heavy_model_busy/i.test(msg)) {
+      return "OCR engine is busy processing another heavy job (HTTP 409). Please wait for it to finish and retry.";
+    }
+    if (/approval_required/i.test(msg)) {
+      return `Approval required (HTTP 409): ${msg}. Please confirm the action and try again.`;
+    }
+    return `Conflict (HTTP 409): ${msg}`;
+  }
+  if (status === 403) {
+    return `Access denied (HTTP 403): ${msg}`;
+  }
+  return msg || fallback;
+}
+
+function parseTagsValue(tags?: string[], tagsJson?: string): string[] {
+  if (Array.isArray(tags) && tags.length > 0) return tags;
+  if (typeof tagsJson === "string" && tagsJson.trim()) {
+    try {
+      const parsed = JSON.parse(tagsJson);
+      if (Array.isArray(parsed)) return parsed.map((t) => String(t));
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function normalizeOcrPageRecord(p: OcrPageRecord | OcrPageResult, idx: number): OcrPageResult {
+  const rec = p as OcrPageRecord & OcrPageResult;
+  const text =
+    typeof rec.text === "string" && rec.text
+      ? rec.text
+      : typeof rec.text_markdown === "string"
+        ? rec.text_markdown
+        : "";
+  return {
+    ...rec,
+    page_no: Number(rec.page_no ?? rec.page) || idx + 1,
+    text,
+    tags: parseTagsValue(rec.tags, rec.tags_json),
+  };
+}
 
 function computePreviewTiles(w: number, h: number, size: number, overlap: number): TileRect[] {
   const safeW = Math.max(256, Math.min(32000, Math.round(w) || 4096));
@@ -126,7 +191,7 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
   const isReviewer = session.role === "reviewer";
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const [tab, setTab] = useState<"extract" | "tiler">("extract");
+  const [tab, setTab] = useState<"extract" | "review" | "tiler">("extract");
   const [task, setTask] = useState(OCR_TASKS[0].id);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -145,8 +210,21 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
   const [docEscalated, setDocEscalated] = useState(false);
   const [pages, setPages] = useState<OcrPageResult[]>([]);
   const [selectedPageIdx, setSelectedPageIdx] = useState<number | "all">("all");
+  const [ocrDocId, setOcrDocId] = useState<string | null>(null);
+  const [truncated, setTruncated] = useState(false);
+  const [totalPages, setTotalPages] = useState<number | null>(null);
+  const [activeJob, setActiveJob] = useState<OcrJobRecord | null>(null);
   const [indexed, setIndexed] = useState(false);
   const [error, setError] = useState("");
+
+  // Human Review Queue state
+  const [reviewItems, setReviewItems] = useState<OcrReviewItem[]>([]);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [reviewNotice, setReviewNotice] = useState("");
+  const [reviewDrafts, setReviewDrafts] = useState<Record<string, string>>({});
+  const [reviewSavingKey, setReviewSavingKey] = useState<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
 
   const [imgWidth, setImgWidth] = useState("4096");
   const [imgHeight, setImgHeight] = useState("2896");
@@ -166,6 +244,52 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
   }, [busy, onBusyChange]);
 
   useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
+
+  useEffect(
+    () => () => {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const loadReviewQueue = useCallback(async () => {
+    setReviewLoading(true);
+    setReviewError("");
+    try {
+      const res = await getOcrReviewQueue(session.token, { limit: 100 });
+      const raw = Array.isArray(res.items)
+        ? res.items
+        : Array.isArray(res.queue)
+          ? res.queue
+          : Array.isArray(res.pages)
+            ? res.pages
+            : [];
+      setReviewItems(raw);
+      setReviewDrafts((prev) => {
+        const next = { ...prev };
+        for (const item of raw) {
+          const k = `${item.ocr_doc_id}:${item.page_no}`;
+          if (!(k in next)) {
+            next[k] = String(item.text_markdown ?? item.text ?? "");
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      setReviewError(formatOcrApiError(err, "Failed to load human review queue."));
+    } finally {
+      setReviewLoading(false);
+    }
+  }, [session.token]);
+
+  useEffect(() => {
+    if (tab === "review") {
+      void loadReviewQueue();
+    }
+  }, [tab, loadReviewQueue]);
 
   const numW = Math.max(256, Number(imgWidth) || 4096);
   const numH = Math.max(256, Number(imgHeight) || 2896);
@@ -229,11 +353,171 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
     tags: tags.length > 0 ? "done" : extracted ? "ready" : "idle",
   } as const;
 
+  function applyExtractedPayload(
+    payload: OcrDocumentResult & { pages?: Array<OcrPageResult | OcrPageRecord>; truncated?: boolean; total_pages?: number },
+    fallbackDocId: string | null,
+    jobTruncated?: boolean,
+    jobTotalPages?: number,
+  ) {
+    const rawPages = Array.isArray(payload.pages) ? payload.pages : [];
+    const pageList = rawPages.map((p, idx) => normalizeOcrPageRecord(p, idx));
+    const combinedText =
+      typeof payload.text === "string" && payload.text.trim()
+        ? payload.text
+        : pageList
+            .map((p, idx) => {
+              const pNo = normalizePageNo(p, idx);
+              const body = String(p.text || "").trim();
+              return body ? `## Page ${pNo}\n\n${body}` : "";
+            })
+            .filter(Boolean)
+            .join("\n\n---\n\n");
+    const combinedTags = dedupeTags([
+      payload.tags,
+      ...pageList.map((p) => p.tags),
+    ]);
+    const anyEscalated =
+      Boolean(payload.escalated) || pageList.some((p) => Boolean(p.escalated));
+    const inferredEngine =
+      typeof payload.engine === "string" && payload.engine.trim()
+        ? payload.engine
+        : pageList.length === 1 && typeof pageList[0].engine === "string"
+          ? pageList[0].engine
+          : "";
+    const resolvedTruncated = Boolean(payload.truncated ?? jobTruncated);
+    const resolvedTotalPages =
+      typeof payload.total_pages === "number" && payload.total_pages > 0
+        ? payload.total_pages
+        : typeof payload.page_count === "number" && payload.page_count > 0
+          ? payload.page_count
+          : typeof jobTotalPages === "number" && jobTotalPages > 0
+            ? jobTotalPages
+            : pageList.length > 0
+              ? pageList.length
+              : null;
+
+    setOcrDocId(
+      typeof payload.ocr_doc_id === "string" && payload.ocr_doc_id.trim()
+        ? payload.ocr_doc_id
+        : fallbackDocId,
+    );
+    setTruncated(resolvedTruncated);
+    setTotalPages(resolvedTotalPages);
+    setPages(pageList);
+    setSelectedPageIdx("all");
+    setExtracted(combinedText);
+    setTags(combinedTags);
+    setDocEngine(inferredEngine);
+    setDocQuality(
+      typeof payload.quality === "number" && Number.isFinite(payload.quality)
+        ? payload.quality
+        : null,
+    );
+    setDocEscalated(anyEscalated);
+    setOutputView("preview");
+  }
+
+  function stopPolling() {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }
+
+  async function pollOcrJobUntilDone(jobId: string, fallbackDocId: string) {
+    stopPolling();
+    const poll = async () => {
+      try {
+        const job = await getOcrJob(session.token, jobId);
+        setActiveJob(job);
+        if (job.status === "queued" || job.status === "running") {
+          pollTimerRef.current = window.setTimeout(() => void poll(), OCR_POLL_INTERVAL_MS);
+          return;
+        }
+        stopPolling();
+        setBusy(false);
+
+        if (job.status === "failed" || job.status === "cancelled") {
+          setError(
+            job.error ||
+              (job.status === "cancelled"
+                ? "OCR job was cancelled."
+                : "OCR job failed."),
+          );
+          return;
+        }
+
+        const docId = job.ocr_doc_id || fallbackDocId;
+        let docPayload: (OcrDocumentResult & { pages?: Array<OcrPageResult | OcrPageRecord>; truncated?: boolean; total_pages?: number }) | null = null;
+        if (docId) {
+          try {
+            const docRes = await getOcrDoc(session.token, docId);
+            const docMeta = (docRes.document ?? docRes) as Record<string, unknown>;
+            docPayload = {
+              ...(docMeta as OcrDocumentResult),
+              ocr_doc_id:
+                typeof docMeta.ocr_doc_id === "string"
+                  ? docMeta.ocr_doc_id
+                  : docId,
+              pages: Array.isArray(docRes.pages) ? docRes.pages : [],
+              truncated: Boolean(docMeta.truncated ?? docRes.truncated ?? job.truncated),
+              total_pages:
+                typeof docMeta.total_pages === "number"
+                  ? docMeta.total_pages
+                  : typeof docMeta.page_count === "number"
+                    ? docMeta.page_count
+                    : job.total_pages || undefined,
+            };
+          } catch {
+            // Fall back to job.result payload if document wasn't persisted
+          }
+        }
+
+        if (!docPayload && job.result && typeof job.result === "object") {
+          docPayload = job.result as OcrDocumentResult;
+        }
+        if (docPayload) {
+          applyExtractedPayload(docPayload, docId, job.truncated, job.total_pages);
+        } else if (job.quarantined_pages > 0) {
+          setOcrDocId(docId);
+          setTruncated(Boolean(job.truncated));
+          setTotalPages(job.total_pages || null);
+          setReviewNotice(`${job.quarantined_pages} page(s) queued for human review.`);
+        }
+
+        if (job.quarantined_pages > 0) {
+          void loadReviewQueue();
+        }
+      } catch (err) {
+        stopPolling();
+        setBusy(false);
+        setError(formatOcrApiError(err, "Failed while polling OCR job status."));
+      }
+    };
+    await poll();
+  }
+
   async function processFile(file: File) {
     if (isReviewer || busy) return;
     setError("");
+    setReviewNotice("");
     setIndexed(false);
     setPreviewBroken(false);
+    setTruncated(false);
+    setTotalPages(null);
+    setOcrDocId(null);
+    setActiveJob(null);
+    stopPolling();
+
+    // Enforce client-side 50 MB limit BEFORE reading into base64
+    if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+      const limitMb = Math.round(MAX_CLIENT_UPLOAD_BYTES / (1024 * 1024));
+      setError(
+        `"${file.name}" (${formatBytes(file.size)}) exceeds the ${limitMb} MB local upload limit.`,
+      );
+      return;
+    }
+
     setFileName(file.name);
     setFileSize(file.size);
     const heic = /\.(heic|heif)$/i.test(file.name) || /image\/hei[cf]/i.test(file.type);
@@ -258,82 +542,55 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
       });
       const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
 
-      if (pdf) {
-        const res = await runWorker(session.token, {
-          worker: "ocr",
-          action: "inspect_pdf",
-          args: {
-            pdf_b64: base64,
-            filename: file.name,
-            task,
-            max_pages: 10,
-            dpi: 200,
-          },
-        });
-        const payload = (res.result ?? {}) as OcrDocumentResult;
-        const pageList = Array.isArray(payload.pages) ? payload.pages : [];
-        const combinedText =
-          typeof payload.text === "string" && payload.text.trim()
-            ? payload.text
-            : pageList
-                .map((p, idx) => {
-                  const pNo = normalizePageNo(p, idx);
-                  const body = String(p.text || "").trim();
-                  return body ? `## Page ${pNo}\n\n${body}` : "";
-                })
-                .filter(Boolean)
-                .join("\n\n---\n\n");
-        const combinedTags = dedupeTags([
-          payload.tags,
-          ...pageList.map((p) => p.tags),
-        ]);
-        const anyEscalated =
-          Boolean(payload.escalated) || pageList.some((p) => Boolean(p.escalated));
-        const inferredEngine =
-          typeof payload.engine === "string" && payload.engine.trim()
-            ? payload.engine
-            : pageList.length === 1 && typeof pageList[0].engine === "string"
-              ? pageList[0].engine
-              : "";
-        setPages(pageList);
-        setSelectedPageIdx("all");
-        setExtracted(combinedText);
-        setTags(combinedTags);
-        setDocEngine(inferredEngine);
-        setDocQuality(
-          typeof payload.quality === "number" && Number.isFinite(payload.quality)
-            ? payload.quality
-            : null,
-        );
-        setDocEscalated(anyEscalated);
-      } else {
-        const res = await runWorker(session.token, {
-          worker: "ocr",
-          action: "extract_document",
-          args: { image_b64: base64, task, model_id: "glm-ocr:q8_0" },
-        });
-        const payload = (res.result ?? {}) as OcrDocumentResult;
-        setPages([]);
-        setSelectedPageIdx("all");
-        setExtracted(String(payload.text || ""));
-        setTags(dedupeTags([payload.tags]));
-        setDocEngine(typeof payload.engine === "string" ? payload.engine : "");
-        setDocQuality(
-          typeof payload.quality === "number" && Number.isFinite(payload.quality)
-            ? payload.quality
-            : null,
-        );
-        setDocEscalated(Boolean(payload.escalated));
-      }
-      setOutputView("preview");
+      const created = await createOcrJob(
+        session.token,
+        pdf
+          ? {
+              pdf_b64: base64,
+              filename: file.name,
+              task,
+              max_pages: 0,
+              dpi: 250,
+            }
+          : {
+              image_b64: base64,
+              filename: file.name,
+              task,
+            },
+      );
+      setActiveJob({
+        job_id: created.job_id,
+        ocr_doc_id: created.ocr_doc_id,
+        status: created.status || "queued",
+        filename: file.name,
+        total_pages: 0,
+        processed_pages: 0,
+        quarantined_pages: 0,
+        failed_pages: 0,
+      });
+      setOcrDocId(created.ocr_doc_id);
+      await pollOcrJobUntilDone(created.job_id, created.ocr_doc_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "OCR extraction failed.");
-    } finally {
+      setError(formatOcrApiError(err, "OCR extraction failed."));
       setBusy(false);
     }
   }
 
+  async function handleCancelActiveJob() {
+    if (!activeJob) return;
+    try {
+      await cancelTask(session.token, activeJob.job_id);
+      stopPolling();
+      setActiveJob((prev) => (prev ? { ...prev, status: "cancelled" } : null));
+      setBusy(false);
+      setError("OCR job cancelled.");
+    } catch (err) {
+      setError(formatOcrApiError(err, "Failed to cancel OCR job."));
+    }
+  }
+
   function clearFile() {
+    stopPolling();
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setPreviewUrl(null);
     setPreviewBroken(false);
@@ -348,6 +605,10 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
     setDocEscalated(false);
     setPages([]);
     setSelectedPageIdx("all");
+    setOcrDocId(null);
+    setTruncated(false);
+    setTotalPages(null);
+    setActiveJob(null);
     setIndexed(false);
   }
 
@@ -364,14 +625,45 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
     if (!extracted.trim() || isReviewer) return;
     setError("");
     try {
-      await runWorker(session.token, {
-        worker: "rag",
-        action: "index_doc",
-        args: { document_id: `ocr-${fileName || Date.now()}.md`, filename: `${fileName || "scan"} (OCR).md`, text: extracted, embed: true },
-      });
+      if (ocrDocId) {
+        await indexOcrDoc(session.token, ocrDocId, {
+          embed: true,
+          approved: true,
+        });
+      } else {
+        await runWorker(session.token, {
+          worker: "rag",
+          action: "index_doc",
+          approved: true,
+          args: {
+            document_id: `ocr-${fileName || Date.now()}.md`,
+            filename: `${fileName || "scan"} (OCR).md`,
+            text: extracted,
+            embed: true,
+          },
+        });
+      }
       setIndexed(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to index OCR output.");
+      setError(formatOcrApiError(err, "Failed to index OCR output."));
+    }
+  }
+
+  async function handleApproveReviewItem(item: OcrReviewItem) {
+    if (isReviewer) return;
+    const key = `${item.ocr_doc_id}:${item.page_no}`;
+    const updatedText = reviewDrafts[key] ?? String(item.text_markdown ?? item.text ?? "");
+    setReviewError("");
+    setReviewNotice("");
+    setReviewSavingKey(key);
+    try {
+      await correctOcrPage(session.token, item.ocr_doc_id, item.page_no, updatedText, true);
+      setReviewNotice(`Re-validated and approved ${item.ocr_doc_id} page ${item.page_no}.`);
+      await loadReviewQueue();
+    } catch (err) {
+      setReviewError(formatOcrApiError(err, "Failed to submit page correction."));
+    } finally {
+      setReviewSavingKey(null);
     }
   }
 
@@ -433,7 +725,7 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
           <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-[#09090b]">OCR Studio</h1>
           <span className="font-mono-data inline-flex items-center gap-1.5 rounded-md border border-[#e4e4e7] bg-[#f4f4f5] px-2 py-0.5 text-[11px] font-medium text-[#52525b]">
             <span className={`h-1.5 w-1.5 rounded-full ${busy ? "animate-soft-pulse bg-[#1d4ed8]" : "bg-[#166534]"}`} />
-            glm-ocr:q8_0
+            profile-routed OCR
           </span>
         </div>
 
@@ -453,6 +745,24 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
           </button>
           <button
             type="button"
+            aria-selected={tab === "review"}
+            onClick={() => setTab("review")}
+            className={`btn-press inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium ${
+              tab === "review"
+                ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(9,9,11,0.08)]"
+                : "text-[#52525b] hover:text-[#09090b]"
+            }`}
+          >
+            <CheckIcon className="h-3.5 w-3.5" />
+            Review Queue
+            {reviewItems.length > 0 && (
+              <span className="font-mono-data rounded bg-[#fef3c7] px-1 text-[10px] font-semibold text-[#92400e]">
+                {reviewItems.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             aria-selected={tab === "tiler"}
             onClick={() => setTab("tiler")}
             className={`btn-press inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium ${
@@ -469,12 +779,39 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
 
       {isReviewer && (
         <div className="rounded-md border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]">
-          Read-only reviewer mode. Extraction and routing actions are disabled.
+          Read-only reviewer mode. Extraction, correction, and routing actions are disabled.
         </div>
       )}
       {error && (
         <div role="alert" className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-[12px] text-[#991b1b]">
           {error}
+        </div>
+      )}
+      {truncated && (
+        <div role="alert" className="rounded-md border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]">
+          <strong className="font-semibold">Document truncated: </strong>
+          Showing {pages.length} of {totalPages ?? "unknown"} total pages. Some pages were not processed due to a page limit.
+        </div>
+      )}
+      {activeJob && (activeJob.status === "queued" || activeJob.status === "running") && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#bfdbfe] bg-[#eff6ff] px-3 py-2 text-[12px] text-[#1d4ed8]">
+          <span className="inline-flex items-center gap-2 font-medium">
+            <RefreshIcon className="h-3.5 w-3.5 animate-spin" />
+            OCR job <span className="font-mono-data">{activeJob.job_id}</span>: {activeJob.status}
+            {activeJob.total_pages > 0
+              ? ` (${activeJob.processed_pages}/${activeJob.total_pages} pages)`
+              : ""}
+            {activeJob.quarantined_pages > 0
+              ? ` · ${activeJob.quarantined_pages} quarantined`
+              : ""}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleCancelActiveJob()}
+            className="btn-press rounded border border-[#bfdbfe] bg-white px-2 py-0.5 text-[11px] font-medium text-[#1d4ed8] hover:bg-[#dbeafe]"
+          >
+            Cancel Job
+          </button>
         </div>
       )}
 
@@ -689,7 +1026,7 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
                       onClick={() => void indexIntoRag()}
                       className="btn-press btn-secondary px-2 py-1 text-[11px] font-medium"
                     >
-                      Index into Knowledge Base
+                      {ocrDocId ? "Index With Provenance" : "Index into Knowledge Base"}
                     </button>
                   )}
                   <button
@@ -829,6 +1166,110 @@ export function OcrPage({ session, onAskWorkbench, onBusyChange }: OcrPageProps)
               </div>
             )}
           </div>
+        </div>
+      ) : tab === "review" ? (
+        <div className="space-y-3">
+          <div className="surface-card flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[#09090b]">Human Review Queue</h2>
+              <p className="text-[11.5px] text-[#71717a]">
+                Quarantined OCR pages requiring manual inspection, correction, and re-validation before RAG indexing.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={reviewLoading}
+              onClick={() => void loadReviewQueue()}
+              className="btn-press btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium"
+            >
+              <RefreshIcon className={`h-3.5 w-3.5 ${reviewLoading ? "animate-spin" : ""}`} />
+              Refresh Queue
+            </button>
+          </div>
+
+          {reviewError && (
+            <div role="alert" className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-[12px] text-[#991b1b]">
+              {reviewError}
+            </div>
+          )}
+          {reviewNotice && (
+            <div className="flex items-center justify-between rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-2 text-[12px] text-[#166534]">
+              <span>{reviewNotice}</span>
+              <button
+                type="button"
+                onClick={() => setReviewNotice("")}
+                aria-label="Dismiss notice"
+                className="hover:opacity-70"
+              >
+                <CloseIcon className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {reviewItems.length === 0 ? (
+            <div className="surface-card px-4 py-10 text-center text-[12.5px] text-[#71717a]">
+              {reviewLoading ? "Loading review queue..." : "No quarantined pages awaiting review."}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {reviewItems.map((item) => {
+                const key = `${item.ocr_doc_id}:${item.page_no}`;
+                const draft = reviewDrafts[key] ?? String(item.text_markdown ?? item.text ?? "");
+                const saving = reviewSavingKey === key;
+                const reason = item.review_reason || item.reason || "Quality gate triggered quarantine";
+                return (
+                  <div key={key} className="surface-elevated space-y-2.5 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono-data text-[12px] font-semibold text-[#09090b]">
+                          {item.filename || item.ocr_doc_id}
+                        </span>
+                        <Badge tone="neutral">Page {item.page_no}</Badge>
+                        <Badge tone="yellow" dot>
+                          {item.review_status || "quarantined"}
+                        </Badge>
+                        {typeof item.quality === "number" && (
+                          <span className="font-mono-data rounded border border-[#e4e4e7] bg-[#fafafa] px-1.5 py-0.5 text-[10.5px] text-[#52525b]">
+                            q {item.quality.toFixed(2)}
+                          </span>
+                        )}
+                        {item.engine && (
+                          <Badge tone="neutral">{item.engine}</Badge>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-[#92400e]">{reason}</span>
+                    </div>
+
+                    <textarea
+                      value={draft}
+                      disabled={isReviewer || saving}
+                      onChange={(e) =>
+                        setReviewDrafts((prev) => ({ ...prev, [key]: e.target.value }))
+                      }
+                      rows={7}
+                      aria-label={`Correction text for ${item.ocr_doc_id} page ${item.page_no}`}
+                      className="input-archival font-mono-data w-full rounded-md p-2.5 text-[12px] leading-relaxed text-[#09090b] disabled:bg-[#f4f4f5]"
+                    />
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono-data text-[10.5px] text-[#71717a]">
+                        doc: {item.ocr_doc_id}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isReviewer || saving}
+                        onClick={() => void handleApproveReviewItem(item)}
+                        className="btn-press btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium disabled:opacity-50"
+                      >
+                        <CheckIcon className="h-3.5 w-3.5" />
+                        {saving ? "Validating..." : "Re-validate & Approve"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-4">

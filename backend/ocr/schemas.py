@@ -1,8 +1,10 @@
-"""Data transfer objects for OCR extraction, P&ID tiles, and VLM fallback."""
+"""Data transfer objects for OCR extraction, P&ID tiles, jobs, and VLM fallback."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+
+from backend.shared.ocr_constants import DEFAULT_OCR_DPI, DEFAULT_QUALITY_THRESHOLD
 
 
 @dataclass(slots=True)
@@ -11,8 +13,8 @@ class OcrInspectRequest:
 
     file_path: str
     task_id: str
-    dpi: int = 250
-    confidence_threshold: float = 0.80
+    dpi: int = DEFAULT_OCR_DPI
+    confidence_threshold: float = DEFAULT_QUALITY_THRESHOLD
     enable_vlm_fallback: bool = True
 
 
@@ -31,7 +33,7 @@ class PidTileSpec:
 
 @dataclass(slots=True)
 class OcrPageResult:
-    """Structured per-page extraction output with confidence and VLM flag."""
+    """Structured per-page extraction output with confidence, routing, and review state."""
 
     page_no: int
     text_markdown: str
@@ -39,6 +41,17 @@ class OcrPageResult:
     used_vlm: bool = False
     extracted_tags: list[str] = field(default_factory=list)
     tile_refs: list[str] = field(default_factory=list)
+    route_tier: str = "ocr"
+    engine: str = ""
+    model_id: str = ""
+    qa_passed: bool = False
+    escalated: bool = False
+    retries: int = 0
+    latency_ms: int = 0
+    tokens_out: int = 0
+    review_status: str = "quarantined"
+    reviewed_by: str | None = None
+    reviewed_at: str | None = None
 
 
 @dataclass(slots=True)
@@ -50,3 +63,34 @@ class OcrExtractionBundle:
     page_count: int
     pages: list[OcrPageResult] = field(default_factory=list)
     artifact_path: str = ""
+    truncated: bool = False
+    total_pages: int = 0
+
+
+@dataclass(slots=True)
+class OcrBlobRecord:
+    """Content-addressed binary blob metadata stored in ``ocr_blobs``."""
+
+    sha256: str
+    mime_type: str
+    size_bytes: int
+    storage_relpath: str
+    original_filename: str
+    created_at: str
+    last_accessed_at: str
+
+
+@dataclass(slots=True)
+class OcrJobRecord:
+    """Background OCR job progress metadata stored in ``ocr_jobs``."""
+
+    job_id: str
+    ocr_doc_id: str
+    status: str
+    total_pages: int = 0
+    processed_pages: int = 0
+    quarantined_pages: int = 0
+    failed_pages: int = 0
+    error_text: str | None = None
+    created_at: str = ""
+    updated_at: str = ""

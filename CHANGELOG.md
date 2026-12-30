@@ -4,6 +4,59 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.1] - 2026-12-30
+
+### Fixed
+- **Cold-Start SQLite Migration Race (`backend/rag/store.py`):** `_ensure_columns()` now tolerates concurrent `OperationalError: duplicate column name` races when parallel Knowledge Page workers initialize a brand-new database simultaneously (caught live via BrowserOS neo MCP).
+- **Dynamic Daemon Version (`rust_daemon/crates/lc-server/src/routes.rs`):** `/api/health` now reads `VERSION` at compile time (`include_str!("../../../../VERSION").trim()`) instead of hardcoded `"0.3.0"`.
+- **Single-Active-Heavy VRAM Caption (`frontend/src/pages/ModelsPage.tsx`):** Shows `swapped Â· single active heavy` instead of red `+X.X GB over` when previewing non-resident profiles under `swap_policy: single_active_heavy`.
+
+## [4.3.0] - 2026-12-30
+
+### Added
+- **Zero-Silent-Fallback RAG & ML Optimizations:**
+  - Single-probe circuit breaker on `fetch_local_embeddings_batch` (`backend/rag/store.py`) eliminating the 99-call retry storm during Ollama/vLLM outages; legacy `/api/embeddings` fallback probes once first.
+  - Explicit `degraded_files` / `degraded_docs` / `ingest_status = "indexed_degraded_bm25"` tracking in `backend/rag/ingest_queue.py` whenever `embed=True` and embedding fails (`embedded == False`).
+  - Pure-stdlib deterministic ML cross-feature reranker (`rerank_hits` in `backend/rag/service.py`) combining normalized RRF, term coverage, exact tag boundary match, phrase/bigram proximity, and OCR quality weighting (`enable_rerank=True` default).
+  - Post-generation claim-to-citation verifier (`verify_citations` action in `backend/rag/service.py` + `kb.verify_citations` and `kb.overview` in `lc-agent/src/tools.rs`) returning `{verified, citation_validity_rate, invalid_citations, unsupported_claims}`.
+  - SQL-only `rag_health` action (`backend/rag/store.py` / `service.py`) exposed via unlocked `GET /api/kb/health` in `lc-server` (`routes.rs`) plus **RAG Health** strip and **Backfill Embeddings** button in `KnowledgePage.tsx`.
+  - Unit test suite `testing/backend/unit/test_rag_v43_antifallback.py` (21 tests).
+
+### Fixed
+- **Live Chat Silent Fallback (`rust_daemon/crates/lc-server/src/routes.rs`):** Wired `WorkerProfileBindings` through `inject_worker_args` for both `rag.kb_overview` and `rag.hybrid_search` in live chat (eliminating silent `768d` fallback on CUDA `1024d` `bge-m3`); emitted `low_confidence`, `abstention_reason`, `skipped_dim_mismatch`, and `skipped_model_mismatch` on SSE `kb_citations`; appended strict `KB_ABSTENTION_INSTRUCTION` refusal prompt when `low_confidence || search_mode == "unavailable"`; preserved full OCR/RAG provenance inside `format_kb_context_block`; passed calibrated `min_cosine=0.15`, `min_bm25=1.5`, `rrf_k=60`, `enable_rerank=true` in `build_kb_search_args`.
+- **Domain-Neutral Grounding Prompt:** Replaced hardcoded `"Insurance."` / `"Insurance & Legal."` text in `KB_GROUNDING_SYSTEM_PROMPT` with configurable `LC_KB_DOMAIN_LABEL` (default `"Local Knowledge Base"`).
+- **OCR Quarantine & Extraction Integrity:** `ingest_folder` now enforces OCR quarantine (`review_status in ("quarantined", "rejected")` held instead of silently indexed) and forwards profile OCR/VLM models; stdlib `FlateDecode` PDF fallback joins pages with `\f` and surfaces `extract_engine`; `unpack_vector` guards `math.isfinite`; `_chunk_multipage_text` preserves `tile_segments` on multi-page `\f` docs.
+- **Cosine Floor & Tightened Abstention:** `hybrid_search` excludes `sim < min_cosine` (0.15) noise from `vector_ids` and requires `best_cosine >= min_cosine` OR `best_bm25 >= min_bm25` (1.5) before clearing `low_confidence`.
+- **PgVector RBAC Pre-Filter:** `PgVectorStore` now filters `allowed_roles` inside SQL `WHERE` before `LIMIT` (eliminating post-filter starvation).
+- **Frontend Surveillance Blind Spots:** Removed hardcoded `"768d"` badge in `KnowledgePage.tsx` (displays real dim/model or `"BM25 only"`); removed duplicate RAG health JSX block caught during verification; surfaced `low_confidence`, `abstention_reason`, and mismatch badges in `WorkbenchPage.tsx`.
+
+## [4.2.0] - 2026-12-30
+
+### Added
+- **Sovereign Production OCR Pipeline & Human Review Loop:**
+  - `backend/ocr/repository.py` (`SqliteOcrRepository`): WAL-mode SQLite schema (`ocr_blobs`, `ocr_documents`, `ocr_pages`, `ocr_jobs`) with content-addressed SHA-256 original blob storage under `data/ocr_blobs/`, deduplication, quarantine queue, and RBAC-gated `submit_page_correction` (`admin`/`engineer` only; re-validates quality/tags before approval).
+  - `backend/shared/ocr_constants.py`: single source of truth for unified MRPL 5-letter equipment tag regex (`\b[A-Z]{2,5}-\d{2,4}[A-Z]?\b`), `MAX_UPLOAD_BYTES` (50 MB), `MAX_INDEXED_TEXT_CHARS` (200k), `DEFAULT_OCR_DPI` (250), `DEFAULT_QUALITY_THRESHOLD` (0.80), `DEFAULT_MAX_TILES` (24), and `CLASSIFICATION_TIERS`.
+  - Bounded async Rust OCR job runner & 6 unlocked `/api/ocr/*` routes in `lc-server` (`POST /api/ocr/jobs` `202`, `GET /api/ocr/jobs/:id`, `GET /api/ocr/docs/:id`, `GET /api/ocr/review-queue`, `POST /api/ocr/docs/:id/pages/:page_no/correct`, `POST /api/ocr/docs/:id/index`) reusing `cancel_flags` and enforcing `single_active_heavy` slot guards.
+  - `ModelRole::Ocr` and `ModelRole::Heavy` in `lc-router` with explicit `ocr`/`is_heavy` entries across all 5 hardware profiles (`metal-24gb`, `cuda-8gb`, `cuda-24gb`, `cuda-48gb`, `cuda-80gb`), plus `embedding_model`/`embedding_dim` parity notes in `db/schema/pgvector_v1.sql` and `db/README.md`.
+  - Offline **Human Review Queue** tab, async OCR job polling/cancel, truncation warning banners, **Index With Provenance**, and `MAX_CLIENT_UPLOAD_BYTES` (50 MB) checks in `OcrPage.tsx` and `KnowledgePage.tsx`.
+  - Pure-stdlib offline golden eval harness (`testing/eval/golden_ocr_eval.py` + `fixtures/synthetic_mrpl_eval.json` + `README.md`) measuring CER, WER, tag recall/precision, table header retention, `recall@5`, abstention accuracy, escalation rate, and `external_calls == 0`, plus `testing/backend/unit/test_ocr_pipeline_e2e.py`, `test_ocr_repository.py`, `test_rag_senior_hardening.py`, and `test_ocr_constants.py`.
+- **Senior RAG Production Hardening (`backend/rag/`):**
+  - Table-aware contextual chunking (no mid-row splits, repeated Markdown table headers + separator rows, consecutive heading preservation via `section_path`, prose overlap, `\f` multi-page `index_file` preservation, tile-segment attribution).
+  - Embedding space isolation (`embedding_model` + `embedding_dim` filtering in `hybrid_search`), `math.isfinite`/zero-norm vector guards, `backfill_embeddings` action, OpenAI-compatible `/v1/embeddings` support alongside Ollama `/api/embed` retry/backoff, and `skip_if_unchanged` re-embedding for `embedded=0` or drifted models.
+  - SQLite WAL mode, cached FTS5 availability check, SQL `COUNT`/`SUM` stats, fail-closed RBAC pre-filtering before `LIMIT`, single-digit refinery unit IDs (`"Train 1"`, `"Unit 2"`), case-insensitive word-boundary tag boost (`PSV-10` != `PSV-101`), calibrated `low_confidence` abstention, hard refusal of `quarantined`/`rejected` pages, and atomic stale-chunk purge on re-OCR/correction.
+- **Vision & Multi-Agent Plan Docs:**
+  - `docs/plans/2026-12-30-production-ocr-pipeline-vision-and-design.md`
+  - `docs/plans/2026-12-30-production-ocr-pipeline-plan.md`
+
+### Fixed
+- **Rust Daemon Global Deadlock & Body Cap (`lc-server`):** Unlocked `state.lock()` around `spawn_python_worker_command` with threaded stdin, bounded stdout/stderr, subprocess timeout (`504`), and `cancel_flag` kill (`409`); raised HTTP body limit from 12 MiB to **70 MiB** returning `413 Payload Too Large`.
+- **Fail-Closed OCR QA & Keep-Best Escalation:** `backend/worker_runner.py` now defaults `qa_verified = False` when `worker == "ocr"` omits it; `_extract_image_with_escalation` retries transient errors (`max_retries=2`) and prevents lower-scoring VLM output from overwriting better cheap OCR; native-text PDF extraction runs first before OCR; `max_pages=0` processes all pages with explicit `truncated` flag.
+- **Audit & Egress Integrity:** Fixed `AuditPage.tsx` reading `timestamp_ms` (fallback `timestamp`); surfaced `AppState::audit_write_error` instead of silent `eprintln!`; recorded `egress.record_local_allowed()` and OCR telemetry in `audit_events`; fixed Windows `.exe` binary path in `testing/backend/api/test_api_contracts.py`.
+
+### Security
+- Enforced HEIC/WebP/PDF/PNG/JPEG/TIFF magic-byte validation automatically in `extract_document` and `inspect_pdf`.
+- Injected server JWT `user_role` into all workers (`ocr`, `rag`, `deliverables`, `sandbox`) and profile-resolved models into `ocr` and `rag`; mapped mutating KB/OCR actions (`kb.write`, `kb.delete`, `kb.clear`, `ocr.correct_page`) to `Decision::Ask` (`409 approval_required` unless explicitly confirmed) for `admin`/`engineer` and `Decision::Deny` for `reviewer`/`plan`; added `classification_tiers` in `config/policy.yaml`.
+
 ## [4.1.0] - 2026-12-27
 
 ### Added

@@ -34,8 +34,8 @@ pub use memory::{
     ConversationMeta, MemoryFact, MemoryStore, StoredConversation, MAX_FACT_CHARS, MAX_TITLE_CHARS,
 };
 pub use routes::{
-    format_iso8601_utc, handle_stream_chat, parse_http_request, route_request, HttpRequest,
-    HttpResponse, TaskRecord,
+    format_iso8601_utc, handle_stream_chat, http_error_status, parse_http_request, route_request,
+    HttpRequest, HttpResponse, OcrJobRecord, TaskRecord, MAX_HTTP_BODY_BYTES,
 };
 
 /// Single turn stored in an in-memory multi-turn conversation.
@@ -51,6 +51,7 @@ pub struct AppState {
     pub router: ModelRouter,
     pub audit: AuditChain,
     pub audit_path: Option<PathBuf>,
+    pub audit_write_error: Option<String>,
     pub user_store: UserStore,
     pub revocations: RevocationList,
     pub dev_auth: bool,
@@ -65,6 +66,8 @@ pub struct AppState {
     pub default_budget_tokens: usize,
     pub cancelled_tasks: HashSet<String>,
     pub cancel_flags: HashMap<String, Arc<AtomicBool>>,
+    pub ocr_jobs: Arc<Mutex<HashMap<String, OcrJobRecord>>>,
+    pub ocr_heavy_in_flight: Arc<AtomicBool>,
     pub undo_paths: HashMap<String, Vec<PathBuf>>,
     pub workspace_root: Option<PathBuf>,
     pub workspace_backups: Vec<workspace::WorkspaceBackup>,
@@ -115,6 +118,7 @@ impl AppState {
             router: ModelRouter::new(profile),
             audit: AuditChain::new(),
             audit_path: None,
+            audit_write_error: None,
             user_store: UserStore::in_memory(),
             revocations: RevocationList::in_memory(),
             dev_auth: true,
@@ -129,6 +133,8 @@ impl AppState {
             default_budget_tokens,
             cancelled_tasks: HashSet::new(),
             cancel_flags: HashMap::new(),
+            ocr_jobs: Arc::new(Mutex::new(HashMap::new())),
+            ocr_heavy_in_flight: Arc::new(AtomicBool::new(false)),
             undo_paths: HashMap::new(),
             workspace_root: None,
             workspace_backups: Vec::new(),
@@ -159,6 +165,10 @@ impl AppState {
     }
 
     /// Appends an audit event in memory and flushes it atomically to JSONL when configured.
+    ///
+    /// Tracks persistence failures in [`Self::audit_write_error`] so `/api/health`,
+    /// `/api/audit/events`, and `/api/compliance/report` surface disk write errors instead
+    /// of silently swallowing them.
     pub fn append_audit(
         &mut self,
         ctx: &lc_core::TraceContext,
@@ -167,18 +177,30 @@ impl AppState {
         payload: impl Into<String>,
     ) {
         if let Some(path) = self.audit_path.clone() {
-            if let Err(e) = self
+            match self
                 .audit
                 .append_persisted(ctx, timestamp_ms, event_type, payload, &path)
             {
-                eprintln!(
-                    "ERROR: failed persisting audit record to '{}': {e}",
-                    path.display()
-                );
+                Ok(_) => {
+                    self.audit_write_error = None;
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "failed persisting audit record to '{}': {e}",
+                        path.display()
+                    );
+                    eprintln!("ERROR: {msg}");
+                    self.audit_write_error = Some(msg);
+                }
             }
         } else {
             self.audit.append(ctx, timestamp_ms, event_type, payload);
         }
+    }
+
+    /// Returns the most recent audit persistence error, if any.
+    pub fn audit_write_error(&self) -> Option<&str> {
+        self.audit_write_error.as_deref()
     }
 
     /// Creates a persistent [`AppState`] backed by `dir`, loading stored conversations and facts.
@@ -505,7 +527,8 @@ pub fn serve_listener(
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        let response = HttpResponse::error_json(400, &e.to_string());
+                        let status = http_error_status(&e);
+                        let response = HttpResponse::error_json(status, &e.to_string());
                         let _ = stream.write_all(&response.to_http_bytes());
                         let _ = stream.flush();
                     }
@@ -545,7 +568,7 @@ pub fn serve_listener(
                 }
                 continue;
             }
-            Err(e) => HttpResponse::error_json(400, &e.to_string()),
+            Err(e) => HttpResponse::error_json(http_error_status(&e), &e.to_string()),
         };
 
         let _ = stream.write_all(&response.to_http_bytes());
@@ -1362,5 +1385,128 @@ mod tests {
         assert!(matches!(err, LcError::AuditTampered(_)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_append_audit_surfaces_persistence_error_in_health() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bad_dir =
+            std::env::temp_dir().join(format!("lc_audit_err_dir_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&bad_dir).expect("create dir to trigger write error");
+
+        let mut app = AppState::new(metal_profile(), TEST_JWT_SECRET.to_vec());
+        // Point audit_path at an existing directory so persisting JSONL fails deterministically.
+        app.audit_path = Some(bad_dir.clone());
+        let ctx = lc_core::TraceContext::new("tr-err", "task-err");
+        app.append_audit(&ctx, 1_700_000_000_000, "test_event", "{}");
+        assert!(
+            app.audit_write_error().is_some(),
+            "audit_write_error should be set on persistence failure"
+        );
+
+        let state = Arc::new(Mutex::new(app));
+        let health_req = HttpRequest {
+            method: "GET".into(),
+            path: "/api/health".into(),
+            query: String::new(),
+            headers: vec![],
+            body: String::new(),
+        };
+        let resp = route_request(&state, &health_req);
+        assert_eq!(resp.status, 200);
+        assert!(
+            resp.body.contains("\"audit_write_error\":\"failed persisting audit record"),
+            "health response should surface audit_write_error: {}",
+            resp.body
+        );
+
+        let _ = std::fs::remove_dir_all(&bad_dir);
+    }
+
+    #[test]
+    fn test_oversized_http_body_returns_413_over_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let state = Arc::new(Mutex::new(AppState::new(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+        )));
+        let server_state = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            serve_listener(listener, server_state, Some(1)).expect("serve one request");
+        });
+
+        let mut stream = TcpStream::connect(addr).expect("connect to test server");
+        let oversized = MAX_HTTP_BODY_BYTES + 1;
+        let req = format!(
+            "POST /api/ocr/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("write header");
+        stream.flush().expect("flush header");
+
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read response");
+        assert!(
+            raw.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "expected 413 Payload Too Large, got: {raw}"
+        );
+        assert!(raw.contains("\"error\":\""));
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn test_health_stays_responsive_while_slow_worker_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let state = Arc::new(Mutex::new(AppState::new(
+            metal_profile(),
+            TEST_JWT_SECRET.to_vec(),
+        )));
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let eng_tok = issue_jwt(
+            &JwtClaims::new("eng", Role::Engineer, now_s + 3600),
+            TEST_JWT_SECRET,
+        )
+        .expect("issue jwt");
+
+        let server_state = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            serve_listener(listener, server_state, None).expect("serve loop");
+        });
+
+        // Start a slow sandbox python worker (~0.6s sleep) via /api/workers/run.
+        let worker_tok = eng_tok.clone();
+        let worker_thread = thread::spawn(move || {
+            let body = r#"{"worker":"sandbox","action":"run_code","args":{"code":"import time\ntime.sleep(0.6)\nprint('slow_done')"}}"#;
+            send_http(addr, "POST", "/api/workers/run", Some(&worker_tok), body)
+        });
+
+        // Give worker thread a moment to enter Python subprocess execution.
+        thread::sleep(std::time::Duration::from_millis(120));
+
+        let t0 = std::time::Instant::now();
+        let (health_status, health_body) = send_http(addr, "GET", "/api/health", None, "");
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(health_status, 200);
+        assert!(health_body.contains("\"status\":\"ok\""));
+        assert!(
+            elapsed_ms < 250,
+            "expected /api/health to respond quickly while worker runs, took {elapsed_ms}ms"
+        );
+
+        let (worker_status, worker_body) = worker_thread.join().expect("worker thread join");
+        assert!(
+            worker_status == 200 || worker_status == 400,
+            "unexpected worker status {worker_status}: {worker_body}"
+        );
+        // Drop handle cleanly (detached listener thread exits at process teardown).
+        drop(handle);
     }
 }

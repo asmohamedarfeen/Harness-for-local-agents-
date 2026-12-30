@@ -291,6 +291,32 @@ class RagIngestQueueTests(unittest.TestCase):
         self.assertEqual(res["error_breakdown"][0]["reason"], "encrypted_pdf")
         self.assertEqual(res["error_breakdown"][0]["count"], 1)
 
+    def test_ingest_folder_passes_max_pages_zero_and_records_truncated_warning(self) -> None:
+        (self.corpus / "scanned_multi.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        seen_args: list[dict] = []
+
+        def fake_ocr(action: str, args: dict) -> dict:
+            seen_args.append(dict(args))
+            return {
+                "pages": [{"page_no": 1, "text": "Pump P-101A long scan."}],
+                "truncated": True,
+                "total_pages": 25,
+            }
+
+        with patch("backend.ocr.service.dispatch_ocr_action", side_effect=fake_ocr):
+            res = ingest_folder(
+                self.corpus,
+                embed=False,
+                ocr_fallback=True,
+                db_path=self.db_path,
+            )
+
+        self.assertEqual(len(seen_args), 1)
+        self.assertEqual(seen_args[0].get("max_pages"), 0)
+        self.assertEqual(res["indexed_files"], 1)
+        self.assertTrue(res.get("warnings"))
+        self.assertIn("truncat", " ".join(str(w).lower() for w in res["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

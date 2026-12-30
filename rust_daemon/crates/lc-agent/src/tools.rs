@@ -111,6 +111,18 @@ pub const LAZY_CATALOG: &[ToolDef] = &[
         eager: false,
     },
     ToolDef {
+        name: "kb.overview",
+        summary: "Inspect local knowledge base corpus overview and categories.",
+        safety: ToolSafety::ReadSafe,
+        eager: false,
+    },
+    ToolDef {
+        name: "kb.verify_citations",
+        summary: "Verify generated claims against retrieved KB chunk citations.",
+        safety: ToolSafety::ReadSafe,
+        eager: false,
+    },
+    ToolDef {
         name: "skill.read",
         summary: "Read a local skill specification.",
         safety: ToolSafety::ReadSafe,
@@ -173,4 +185,32 @@ pub fn partition_batch<'a>(
     }
 
     (read_safe, mutating)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_catalog_exposes_kb_overview_and_verify_citations() {
+        for name in ["kb.overview", "kb.verify_citations"] {
+            let def = lookup_tool(name).expect("lazy KB tool must be registered");
+            assert!(!def.eager, "{name} should stay in LAZY_CATALOG");
+            assert_eq!(def.safety, ToolSafety::ReadSafe);
+            assert!(is_read_safe_tool(name));
+        }
+
+        let catalog = render_compact_catalog();
+        assert!(catalog.contains("kb.overview [R]"));
+        assert!(catalog.contains("kb.verify_citations [R]"));
+
+        let batch = vec![
+            ToolRequest::new("kb.overview", "{}"),
+            ToolRequest::new("kb.verify_citations", "{}"),
+            ToolRequest::new("unknown.tool", "{}"),
+        ];
+        let (reads, writes) = partition_batch(&batch);
+        assert_eq!(reads.len(), 2);
+        assert_eq!(writes.len(), 1);
+    }
 }

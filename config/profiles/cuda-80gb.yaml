@@ -22,6 +22,7 @@ models:
     quant: fp8
     tensor_parallel_size: 1
     supports_tools: true
+    is_heavy: true
   coder:
     provider: vllm
     base_url: http://vllm-text:8000/v1
@@ -32,6 +33,7 @@ models:
     quant: fp8
     tensor_parallel_size: 1
     supports_tools: true
+    is_heavy: true
   vision:
     provider: vllm
     base_url: http://vllm-vl:8001/v1
@@ -41,6 +43,17 @@ models:
     supports_tools: false
     quant: fp8
     tensor_parallel_size: 1
+    is_heavy: true
+  ocr:
+    provider: vllm
+    base_url: http://vllm-vl:8001/v1
+    model_id: Qwen/Qwen2.5-VL-7B-Instruct-FP8
+    context_limit: 65536
+    supports_vision: true
+    supports_tools: false
+    quant: fp8
+    tensor_parallel_size: 1
+    is_heavy: true
   fast:
     provider: vllm
     base_url: http://vllm-text:8000/v1
@@ -50,8 +63,10 @@ models:
     quant: fp8
     tensor_parallel_size: 1
     supports_tools: true
+    is_heavy: false
   embedder:
     provider: onnx-cuda
     base_url: http://ocr-gpu:8002
     model_id: BAAI/bge-m3
     dimensions: 1024
+    is_heavy: false

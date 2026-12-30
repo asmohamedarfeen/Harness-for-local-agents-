@@ -3,14 +3,14 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lc_agent::{TaskState, TaskStateMachine};
 use lc_core::{escape_json, LcError, TraceContext};
 use lc_policy::{Decision, PermissionMode, Role, ToolRequest};
-use lc_router::{classify_role, ModelRole, TaskHints};
+use lc_router::{classify_role, ModelRole, SwapPolicy, TaskHints};
 
 use lc_sovereignty::sha256_hex;
 
@@ -190,18 +190,43 @@ pub(crate) fn allowed_loopback_origin(req: &HttpRequest) -> Option<String> {
     }
 }
 
+/// Maximum allowed HTTP request body size (70 MiB, accommodates 50 MB raw base64 JSON).
+pub const MAX_HTTP_BODY_BYTES: usize = 70 * 1024 * 1024;
+
+/// Default maximum runtime in seconds for a Python worker subprocess.
+pub const DEFAULT_WORKER_MAX_RUNTIME_S: u64 = 300;
+
+/// Maximum captured stdout bytes from a Python worker subprocess (32 MiB).
+pub const MAX_WORKER_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum retained stderr bytes drained from a Python worker subprocess (64 KiB).
+const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
+
+/// Maps an HTTP request parse error to the appropriate status code (`413` for oversized bodies).
+pub fn http_error_status(err: &LcError) -> u16 {
+    let msg = err.to_string();
+    if msg.contains("Payload Too Large") || msg.contains("exceeds 70 MiB") {
+        413
+    } else {
+        400
+    }
+}
+
 fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "OK",
     }
 }
@@ -266,8 +291,10 @@ pub fn parse_http_request(stream: &mut impl Read) -> Result<Option<HttpRequest>,
                 content_length = trimmed_value
                     .parse::<usize>()
                     .map_err(|_| LcError::InvalidInput("invalid Content-Length header".into()))?;
-                if content_length > 12 * 1024 * 1024 {
-                    return Err(LcError::InvalidInput("HTTP body exceeds 12 MiB limit".into()));
+                if content_length > MAX_HTTP_BODY_BYTES {
+                    return Err(LcError::InvalidInput(
+                        "Payload Too Large: HTTP body exceeds 70 MiB limit".into(),
+                    ));
                 }
             }
             headers.push((trimmed_name, trimmed_value));
@@ -318,6 +345,52 @@ pub struct TaskRecord {
     pub pending_approval: bool,
 }
 
+/// In-memory background OCR job record tracked independently of `AppState` lock.
+#[derive(Debug, Clone)]
+pub struct OcrJobRecord {
+    pub job_id: String,
+    pub ocr_doc_id: String,
+    pub status: String,
+    pub filename: String,
+    pub total_pages: u64,
+    pub processed_pages: u64,
+    pub quarantined_pages: u64,
+    pub failed_pages: u64,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub result_json: Option<String>,
+}
+
+impl OcrJobRecord {
+    /// Serializes this job record as a compact JSON object.
+    pub fn to_json(&self) -> String {
+        let error_json = match &self.error {
+            Some(e) => format!("\"{}\"", escape_json(e)),
+            None => "null".to_string(),
+        };
+        let result_field = match &self.result_json {
+            Some(r) => format!(",\"result\":{}", compact_json_single_line(r)),
+            None => String::new(),
+        };
+        format!(
+            "{{\"job_id\":\"{}\",\"ocr_doc_id\":\"{}\",\"status\":\"{}\",\"filename\":\"{}\",\"total_pages\":{},\"processed_pages\":{},\"quarantined_pages\":{},\"failed_pages\":{},\"truncated\":{},\"error\":{error_json},\"created_at_ms\":{},\"updated_at_ms\":{}{result_field}}}",
+            escape_json(&self.job_id),
+            escape_json(&self.ocr_doc_id),
+            escape_json(&self.status),
+            escape_json(&self.filename),
+            self.total_pages,
+            self.processed_pages,
+            self.quarantined_pages,
+            self.failed_pages,
+            self.truncated,
+            self.created_at_ms,
+            self.updated_at_ms
+        )
+    }
+}
+
 /// Dispatches an incoming [`HttpRequest`] against the shared daemon [`AppState`].
 pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpResponse {
     let cors_origin = allowed_loopback_origin(req);
@@ -325,16 +398,97 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         return HttpResponse::no_content().with_cors_origin(cors_origin);
     }
 
-    // Handle native folder pickers outside `state.lock()` so health polling stays responsive.
+    let now_s = current_unix_s();
+    let now_ms = current_unix_ms();
+
+    // Handle native folder pickers, Python worker calls, KB routes, and OCR routes
+    // outside `state.lock()` so health/status/audit/cancel endpoints stay responsive.
     if req.method == "POST" && req.path == "/api/workspace/pick" {
-        let now_s = current_unix_s();
-        let now_ms = current_unix_ms();
         return crate::workspace::handle_pick_workspace_unlocked(state, req, now_s, now_ms)
             .with_cors_origin(cors_origin);
     }
     if req.method == "POST" && req.path == "/api/kb/pick-folder" {
-        let now_s = current_unix_s();
         return handle_kb_pick_folder_unlocked(state, req, now_s).with_cors_origin(cors_origin);
+    }
+    if req.method == "POST" && req.path == "/api/workers/run" {
+        return handle_run_worker_unlocked(state, req, now_s, now_ms).with_cors_origin(cors_origin);
+    }
+    if req.method == "GET" && req.path == "/api/kb/documents" {
+        return handle_kb_list_documents_unlocked(state, req, now_s).with_cors_origin(cors_origin);
+    }
+    if req.method == "GET"
+        && req.path.starts_with("/api/kb/documents/")
+        && req.path.contains("/chunk/")
+    {
+        let rest = &req.path["/api/kb/documents/".len()..];
+        let resp = match rest.split_once("/chunk/") {
+            Some((raw_id, raw_chunk_id)) => {
+                handle_kb_get_chunk_unlocked(state, req, raw_id, raw_chunk_id, now_s)
+            }
+            None => HttpResponse::error_json(400, "invalid chunk route"),
+        };
+        return resp.with_cors_origin(cors_origin);
+    }
+    if req.method == "DELETE" && req.path.starts_with("/api/kb/documents/") {
+        let raw_id = &req.path["/api/kb/documents/".len()..];
+        return handle_kb_delete_document_unlocked(state, req, raw_id, now_s, now_ms)
+            .with_cors_origin(cors_origin);
+    }
+    if req.method == "POST" && req.path == "/api/kb/ingest-folder" {
+        return handle_kb_ingest_folder_unlocked(state, req, now_s, now_ms)
+            .with_cors_origin(cors_origin);
+    }
+    if req.method == "GET" && req.path == "/api/kb/jobs" {
+        return handle_kb_list_jobs_unlocked(state, req, now_s).with_cors_origin(cors_origin);
+    }
+    if req.method == "GET" && req.path == "/api/kb/stats" {
+        return handle_kb_stats_unlocked(state, req, now_s).with_cors_origin(cors_origin);
+    }
+    if req.method == "GET" && req.path == "/api/kb/health" {
+        return handle_kb_health_unlocked(state, req, now_s).with_cors_origin(cors_origin);
+    }
+    if req.method == "DELETE" && req.path == "/api/kb" {
+        return handle_kb_clear_unlocked(state, req, now_s, now_ms).with_cors_origin(cors_origin);
+    }
+    // Production OCR pipeline routes (all unlocked).
+    if req.method == "POST" && req.path == "/api/ocr/jobs" {
+        return handle_ocr_create_job_unlocked(state, req, now_s, now_ms)
+            .with_cors_origin(cors_origin);
+    }
+    if req.method == "GET" && req.path.starts_with("/api/ocr/jobs/") {
+        let job_id = &req.path["/api/ocr/jobs/".len()..];
+        return handle_ocr_get_job_unlocked(state, req, job_id, now_s)
+            .with_cors_origin(cors_origin);
+    }
+    if req.method == "GET" && req.path == "/api/ocr/review-queue" {
+        return handle_ocr_review_queue_unlocked(state, req, now_s).with_cors_origin(cors_origin);
+    }
+    if req.method == "POST"
+        && req.path.starts_with("/api/ocr/docs/")
+        && req.path.contains("/pages/")
+        && req.path.ends_with("/correct")
+    {
+        let rest = &req.path["/api/ocr/docs/".len()..req.path.len() - "/correct".len()];
+        let resp = match rest.split_once("/pages/") {
+            Some((raw_id, raw_page_no)) => {
+                handle_ocr_correct_page_unlocked(state, req, raw_id, raw_page_no, now_s, now_ms)
+            }
+            None => HttpResponse::error_json(400, "invalid OCR page correction route"),
+        };
+        return resp.with_cors_origin(cors_origin);
+    }
+    if req.method == "POST"
+        && req.path.starts_with("/api/ocr/docs/")
+        && req.path.ends_with("/index")
+    {
+        let raw_id = &req.path["/api/ocr/docs/".len()..req.path.len() - "/index".len()];
+        return handle_ocr_index_doc_unlocked(state, req, raw_id, now_s, now_ms)
+            .with_cors_origin(cors_origin);
+    }
+    if req.method == "GET" && req.path.starts_with("/api/ocr/docs/") {
+        let raw_id = &req.path["/api/ocr/docs/".len()..];
+        return handle_ocr_get_doc_unlocked(state, req, raw_id, now_s)
+            .with_cors_origin(cors_origin);
     }
 
     let mut guard = match state.lock() {
@@ -345,13 +499,15 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         }
     };
 
-    let now_s = current_unix_s();
-    let now_ms = current_unix_ms();
-
     let response = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/health") => {
+            let audit_err_json = match guard.audit_write_error.as_deref() {
+                Some(e) => format!("\"{}\"", escape_json(e)),
+                None => "null".to_string(),
+            };
             let body = format!(
-                "{{\"status\":\"ok\",\"version\":\"0.3.0\",\"profile_id\":\"{}\",\"external_calls\":{},\"dev_auth\":{},\"audit_persisted\":{},\"audit_count\":{}}}",
+                "{{\"status\":\"ok\",\"version\":\"{}\",\"profile_id\":\"{}\",\"external_calls\":{},\"dev_auth\":{},\"audit_persisted\":{},\"audit_count\":{},\"audit_write_error\":{audit_err_json}}}",
+                include_str!("../../../../VERSION").trim(),
                 escape_json(&guard.router.profile().profile_id),
                 guard.egress.external_calls(),
                 guard.dev_auth,
@@ -365,30 +521,14 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("GET", "/api/auth/me") => handle_auth_me(&guard, req, now_s),
         ("POST", "/api/auth/users") => handle_upsert_user(&mut guard, req, now_s, now_ms),
         ("GET", "/api/models") => HttpResponse::json(200, guard.router.status_json()),
+        ("GET", "/api/models/installed") => {
+            drop(guard);
+            handle_models_installed_unlocked()
+        }
         ("GET", "/api/conversations") => handle_list_conversations(&guard, req, now_s),
         ("GET", "/api/memory/facts") => handle_list_memory_facts(&guard, req, now_s),
         ("POST", "/api/memory/facts") => handle_add_memory_fact(&mut guard, req, now_s, now_ms),
         ("GET", "/api/memory/stats") => handle_memory_stats(&guard, req, now_s),
-        ("GET", "/api/kb/documents") => handle_kb_list_documents(&mut guard, req, now_s),
-        ("GET", path) if path.starts_with("/api/kb/documents/") && path.contains("/chunk/") => {
-            let rest = &path["/api/kb/documents/".len()..];
-            match rest.split_once("/chunk/") {
-                Some((raw_id, raw_chunk_id)) => {
-                    handle_kb_get_chunk(&mut guard, req, raw_id, raw_chunk_id, now_s)
-                }
-                None => HttpResponse::error_json(400, "invalid chunk route"),
-            }
-        }
-        ("DELETE", path) if path.starts_with("/api/kb/documents/") => {
-            let raw_id = &path["/api/kb/documents/".len()..];
-            handle_kb_delete_document(&mut guard, req, raw_id, now_s, now_ms)
-        }
-        ("POST", "/api/kb/ingest-folder") => {
-            handle_kb_ingest_folder(&mut guard, req, now_s, now_ms)
-        }
-        ("GET", "/api/kb/jobs") => handle_kb_list_jobs(&mut guard, req, now_s),
-        ("GET", "/api/kb/stats") => handle_kb_stats(&mut guard, req, now_s),
-        ("DELETE", "/api/kb") => handle_kb_clear(&mut guard, req, now_s, now_ms),
         ("POST", path) if path.starts_with("/api/conversations/") && path.ends_with("/rename") => {
             let conv_id = &path["/api/conversations/".len()..path.len() - "/rename".len()];
             handle_rename_conversation(&mut guard, req, conv_id, now_s, now_ms)
@@ -429,7 +569,6 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("POST", "/api/workspace/search") => crate::workspace::handle_workspace_search(&guard, req, now_s),
         ("POST", "/api/workspace/undo") => crate::workspace::handle_workspace_undo(&mut guard, req, now_s, now_ms),
         ("POST", "/api/tasks") => handle_create_task(&mut guard, req, now_s, now_ms),
-        ("POST", "/api/workers/run") => handle_run_worker(&mut guard, req, now_s, now_ms),
         ("GET", "/api/audit/events") => handle_get_audit_events(&guard, req, now_s),
         ("GET", "/api/compliance/report") => handle_compliance_report(&guard, req, now_s),
         ("GET", "/api/network/status") => {
@@ -1202,6 +1341,10 @@ fn handle_get_audit_events(state: &AppState, req: &HttpRequest, now_s: u64) -> H
     }
 
     let valid = state.audit.verify_all().is_ok();
+    let audit_err_json = match state.audit_write_error.as_deref() {
+        Some(e) => format!("\"{}\"", escape_json(e)),
+        None => "null".to_string(),
+    };
     let events_json = state
         .audit
         .records()
@@ -1210,7 +1353,7 @@ fn handle_get_audit_events(state: &AppState, req: &HttpRequest, now_s: u64) -> H
         .collect::<Vec<_>>()
         .join(",");
     let body = format!(
-        "{{\"valid\":{valid},\"count\":{},\"head_hash\":\"{}\",\"events\":[{events_json}]}}",
+        "{{\"valid\":{valid},\"count\":{},\"head_hash\":\"{}\",\"audit_write_error\":{audit_err_json},\"events\":[{events_json}]}}",
         state.audit.records().len(),
         escape_json(state.audit.head_hash())
     );
@@ -1224,14 +1367,19 @@ fn is_valid_worker_name(worker: &str) -> bool {
 
 fn policy_tool_for_worker(worker: &str, action: &str) -> &'static str {
     match worker {
-        "ocr" => {
-            if action == "plan_pid_tiles" || action == "deduplicate_tags" {
-                "pid.tile_image"
-            } else {
-                "pdf.ocr_page"
-            }
-        }
-        "rag" => "kb.search",
+        "ocr" => match action {
+            "plan_pid_tiles" | "deduplicate_tags" | "build_pid_tiles" => "pid.tile_image",
+            "submit_page_correction" => "ocr.correct_page",
+            "validate_magic" | "route_page" | "get_ocr_doc" | "list_review_queue"
+            | "get_ocr_job" => "ocr.inspect",
+            _ => "pdf.ocr_page",
+        },
+        "rag" => match action {
+            "index_doc" | "index_file" | "ingest_folder" | "backfill_embeddings" => "kb.write",
+            "delete_doc" => "kb.delete",
+            "clear_kb" => "kb.clear",
+            _ => "kb.search",
+        },
         "sandbox" => "python.exec",
         "deliverables" => {
             if action.contains("docx") || action.contains("approval") {
@@ -1242,6 +1390,39 @@ fn policy_tool_for_worker(worker: &str, action: &str) -> &'static str {
         }
         _ => "unknown.worker",
     }
+}
+
+/// Extracts a raw JSON numeric token (integer or float) for `key` without external crates.
+fn extract_json_number_raw(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", escape_json(key));
+    let mut search_from = 0;
+
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let key_start = search_from + rel;
+        let after_key = key_start + needle.len();
+        let rest = json[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            let len = val
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+                .count();
+            if len == 0 {
+                return None;
+            }
+            let num = &val[..len];
+            let next = val[len..].chars().next();
+            if matches!(next, None | Some(',' | '}' | ']' | ' ' | '\t' | '\r' | '\n'))
+                && num.parse::<f64>().map(|v| v.is_finite()).unwrap_or(false)
+            {
+                return Some(num.to_string());
+            }
+            return None;
+        }
+        search_from = after_key;
+    }
+
+    None
 }
 
 /// Extracts the raw JSON object slice for `key` (e.g. `"args": { ... }`).
@@ -1466,16 +1647,23 @@ fn split_json_array_objects(array_json: &str) -> Vec<&str> {
     objs
 }
 
-/// Strips any top-level `"user_role"` or `"role"` keys and prepends server-derived `"user_role"`.
-pub(crate) fn prepend_user_role(args_json: &str, role: Role) -> String {
-    let role_pair = format!("\"user_role\":\"{}\"", role_to_str(role));
+/// Strips specified top-level keys from `args_json` and prepends trusted `injected_fields`.
+fn prepend_json_fields(
+    args_json: &str,
+    injected_fields: &[(&str, String)],
+    strip_keys: &[&str],
+) -> String {
+    let mut kept: Vec<String> = Vec::with_capacity(injected_fields.len() + 8);
+    for (k, raw_val) in injected_fields {
+        kept.push(format!("\"{}\":{raw_val}", escape_json(k)));
+    }
     let trimmed = args_json.trim();
     let inner = match trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
         Some(i) => i.trim(),
-        None => return format!("{{{role_pair}}}"),
+        None => return format!("{{{}}}", kept.join(",")),
     };
     if inner.is_empty() {
-        return format!("{{{role_pair}}}");
+        return format!("{{{}}}", kept.join(","));
     }
 
     let mut pairs: Vec<&str> = Vec::new();
@@ -1517,27 +1705,282 @@ pub(crate) fn prepend_user_role(args_json: &str, role: Role) -> String {
         pairs.push(last);
     }
 
-    let mut kept = Vec::with_capacity(pairs.len() + 1);
-    kept.push(role_pair);
     for pair in pairs {
         let key_opt = pair.strip_prefix('"').and_then(|after_quote| {
             let end_quote = after_quote.find('"')?;
             Some(&after_quote[..end_quote])
         });
-        if matches!(key_opt, Some("user_role") | Some("role")) {
-            continue;
+        if let Some(key) = key_opt {
+            if strip_keys.contains(&key) {
+                continue;
+            }
         }
         kept.push(pair.to_string());
     }
     format!("{{{}}}", kept.join(","))
 }
 
+/// Strips any top-level `"user_role"` or `"role"` keys and prepends server-derived `"user_role"`.
+#[cfg(test)]
+pub(crate) fn prepend_user_role(args_json: &str, role: Role) -> String {
+    let role_val = format!("\"{}\"", role_to_str(role));
+    prepend_json_fields(args_json, &[("user_role", role_val)], &["user_role", "role"])
+}
+
+/// Resolved hardware profile bindings passed down to Python OCR and RAG workers.
+#[derive(Debug, Clone, Default)]
+struct WorkerProfileBindings {
+    swap_policy: Option<SwapPolicy>,
+    ocr_model: Option<String>,
+    vlm_model: Option<String>,
+    embed_model: Option<String>,
+    embed_base_url: Option<String>,
+    embed_api: Option<String>,
+}
+
+impl WorkerProfileBindings {
+    fn from_profile(profile: &lc_router::HardwareProfile) -> Self {
+        let ocr_model = profile.model_for(ModelRole::Ocr).map(|s| s.model_id.clone());
+        let vlm_model = profile
+            .model_for(ModelRole::Vision)
+            .map(|s| s.model_id.clone());
+        let (embed_model, embed_base_url, embed_api) =
+            if let Some(emb) = profile.model_for(ModelRole::Embedder) {
+                let api = if emb.provider.eq_ignore_ascii_case("ollama") {
+                    "ollama".to_string()
+                } else {
+                    "openai".to_string()
+                };
+                (Some(emb.model_id.clone()), emb.base_url.clone(), Some(api))
+            } else {
+                (None, None, None)
+            };
+        Self {
+            swap_policy: Some(profile.swap_policy),
+            ocr_model,
+            vlm_model,
+            embed_model,
+            embed_base_url,
+            embed_api,
+        }
+    }
+}
+
+/// Prepends trusted server `user_role` and resolved hardware profile args for Python workers.
+fn inject_worker_args(
+    worker: &str,
+    raw_args_json: &str,
+    role: Role,
+    bindings: &WorkerProfileBindings,
+) -> String {
+    let mut fields: Vec<(&str, String)> =
+        vec![("user_role", format!("\"{}\"", role_to_str(role)))];
+    let mut strip: Vec<&str> = vec!["user_role", "role"];
+
+    if worker == "ocr" {
+        if let Some(ref ocr_model) = bindings.ocr_model {
+            fields.push((
+                "profile_ocr_model",
+                format!("\"{}\"", escape_json(ocr_model)),
+            ));
+            strip.push("profile_ocr_model");
+        }
+        if let Some(ref vlm_model) = bindings.vlm_model {
+            fields.push((
+                "profile_vlm_model",
+                format!("\"{}\"", escape_json(vlm_model)),
+            ));
+            strip.push("profile_vlm_model");
+        }
+    } else if worker == "rag" {
+        if let Some(ref embed_model) = bindings.embed_model {
+            fields.push((
+                "profile_embed_model",
+                format!("\"{}\"", escape_json(embed_model)),
+            ));
+            strip.push("profile_embed_model");
+        }
+        if let Some(ref embed_url) = bindings.embed_base_url {
+            fields.push((
+                "profile_embed_base_url",
+                format!("\"{}\"", escape_json(embed_url)),
+            ));
+            strip.push("profile_embed_base_url");
+        }
+        if let Some(ref embed_api) = bindings.embed_api {
+            fields.push((
+                "profile_embed_api",
+                format!("\"{}\"", escape_json(embed_api)),
+            ));
+            strip.push("profile_embed_api");
+        }
+    }
+
+    prepend_json_fields(raw_args_json, &fields, &strip)
+}
+
+/// Extracts optional OCR telemetry fields from a worker RPC JSON response for audit logging.
+fn format_ocr_telemetry_fields(response_json: &str) -> String {
+    let target = extract_json_object_raw(response_json, "result")
+        .unwrap_or_else(|| response_json.to_string());
+    let mut extra = String::new();
+    if let Some(engine) = extract_json_string(&target, "engine") {
+        extra.push_str(&format!(",\"engine\":\"{}\"", escape_json(&engine)));
+    }
+    if let Some(quality) = extract_json_number_raw(&target, "quality") {
+        extra.push_str(&format!(",\"quality\":{quality}"));
+    }
+    if let Some(escalated) = extract_json_bool(&target, "escalated") {
+        extra.push_str(&format!(",\"escalated\":{escalated}"));
+    }
+    if let Some(retries) = extract_json_u64(&target, "retries") {
+        extra.push_str(&format!(",\"retries\":{retries}"));
+    }
+    if let Some(latency_ms) = extract_json_u64(&target, "latency_ms") {
+        extra.push_str(&format!(",\"latency_ms\":{latency_ms}"));
+    }
+    extra
+}
+
+fn approval_confirmed(body: &str) -> bool {
+    extract_json_bool(body, "approved") == Some(true)
+        || extract_json_bool(body, "confirm_approval") == Some(true)
+}
+
+fn approval_required_response(tool_name: &str, rule_id: &str, reason: &str) -> HttpResponse {
+    HttpResponse::json(
+        409,
+        format!(
+            "{{\"error\":\"approval_required\",\"tool\":\"{}\",\"rule_id\":\"{}\",\"reason\":\"{}\"}}",
+            escape_json(tool_name),
+            escape_json(rule_id),
+            escape_json(reason)
+        ),
+    )
+}
+
+const DEFAULT_KB_DOMAIN_LABEL: &str = "Local Knowledge Base";
+
 const KB_GROUNDING_SYSTEM_PROMPT: &str = "\
-You are LocalCodex, a sharp enterprise analyst grounded in the user's local Knowledge Base.\n\
+You are LocalCodex, a sharp enterprise analyst grounded in the user's sovereign Knowledge Base.\n\
 ALWAYS read `[KB_OVERVIEW]` first to understand the entire corpus (total documents, chunks, folder categories, and sample filenames) before answering.\n\
 Never generalize the entire Knowledge Base from only 1–2 excerpt snippets. Synthesize across all relevant folder categories and excerpts.\n\
-If the user asks to describe, categorize, or acknowledge what the KB contains (even in one word), give the actual domain label (for example, 'Insurance.' or 'Insurance & Legal.') instead of replying 'Acknowledged.'\n\
+If the user asks to describe, categorize, or acknowledge what the KB contains (even in one word), give the actual domain label grounded in `[KB_OVERVIEW]` instead of replying 'Acknowledged.'\n\
 Cite specific filenames and page numbers when stating facts from `[KB_CONTEXT]`. Clearly distinguish corpus-level overview facts from excerpt-level facts. Never invent facts that are not supported by `[KB_OVERVIEW]` or `[KB_CONTEXT]`.";
+
+const KB_ABSTENTION_INSTRUCTION: &str = "CRITICAL: Retrieved knowledge base evidence is insufficient/unavailable. State clearly that the local knowledge base does not contain verified evidence to answer this question. Do NOT guess or fabricate facts.";
+
+/// Resolves the configured KB domain label from an explicit override, `LC_KB_DOMAIN_LABEL`, or default.
+fn resolve_kb_domain_label(override_label: Option<&str>) -> String {
+    override_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("LC_KB_DOMAIN_LABEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_KB_DOMAIN_LABEL.to_string())
+}
+
+/// Builds the domain-neutral KB grounding system prompt using the resolved domain label.
+fn build_kb_grounding_system_prompt(override_label: Option<&str>) -> String {
+    let label = resolve_kb_domain_label(override_label);
+    format!("Active KB domain: {label}.\n{KB_GROUNDING_SYSTEM_PROMPT}")
+}
+
+/// Signals extracted from a `rag.hybrid_search` response for grounding and SSE transparency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KbSearchSignals {
+    search_mode: String,
+    low_confidence: bool,
+    abstention_reason: Option<String>,
+    skipped_dim_mismatch: u64,
+    skipped_model_mismatch: u64,
+}
+
+impl KbSearchSignals {
+    fn disabled() -> Self {
+        Self {
+            search_mode: "disabled".to_string(),
+            low_confidence: false,
+            abstention_reason: None,
+            skipped_dim_mismatch: 0,
+            skipped_model_mismatch: 0,
+        }
+    }
+}
+
+/// Extracts retrieval confidence and embedding mismatch signals from `rag.hybrid_search` JSON.
+fn extract_kb_search_signals(kb_ok: bool, kb_result_json: &str) -> KbSearchSignals {
+    if !kb_ok {
+        return KbSearchSignals {
+            search_mode: "unavailable".to_string(),
+            low_confidence: true,
+            abstention_reason: Some("search_unavailable".to_string()),
+            skipped_dim_mismatch: 0,
+            skipped_model_mismatch: 0,
+        };
+    }
+    let search_mode = extract_json_string(kb_result_json, "search_mode")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "hybrid".to_string());
+    let low_confidence = extract_json_bool(kb_result_json, "low_confidence").unwrap_or(false);
+    let abstention_reason = extract_json_string(kb_result_json, "abstention_reason")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let skipped_dim_mismatch =
+        extract_json_u64(kb_result_json, "skipped_dim_mismatch").unwrap_or(0);
+    let skipped_model_mismatch =
+        extract_json_u64(kb_result_json, "skipped_model_mismatch").unwrap_or(0);
+    KbSearchSignals {
+        search_mode,
+        low_confidence,
+        abstention_reason,
+        skipped_dim_mismatch,
+        skipped_model_mismatch,
+    }
+}
+
+/// Formats the SSE `kb_citations` event payload while preserving all existing fields.
+fn format_kb_citations_payload(
+    hits_array: &str,
+    hit_count: usize,
+    signals: &KbSearchSignals,
+) -> String {
+    let abstention_json = match &signals.abstention_reason {
+        Some(reason) => format!("\"{}\"", escape_json(reason)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"citations\":{hits_array},\"count\":{hit_count},\"search_mode\":\"{}\",\"use_kb\":true,\"low_confidence\":{},\"abstention_reason\":{abstention_json},\"skipped_dim_mismatch\":{},\"skipped_model_mismatch\":{}}}",
+        escape_json(&signals.search_mode),
+        signals.low_confidence,
+        signals.skipped_dim_mismatch,
+        signals.skipped_model_mismatch
+    )
+}
+
+/// Returns the strict explicit refusal prompt when KB evidence is insufficient or unavailable.
+fn kb_abstention_instruction(signals: &KbSearchSignals) -> Option<&'static str> {
+    if signals.low_confidence || signals.search_mode == "unavailable" {
+        Some(KB_ABSTENTION_INSTRUCTION)
+    } else {
+        None
+    }
+}
+
+/// Injects trusted server role and resolved hardware profile bindings into RAG worker args.
+fn build_chat_rag_args(
+    raw_args_json: &str,
+    role: Role,
+    bindings: &WorkerProfileBindings,
+) -> String {
+    inject_worker_args("rag", raw_args_json, role, bindings)
+}
 
 /// Returns true when the prompt asks about the KB corpus as a whole rather than a narrow fact.
 fn is_kb_meta_query(prompt: &str) -> bool {
@@ -1584,6 +2027,10 @@ fn build_kb_search_args(
         format!("\"user_role\":\"{}\"", role_to_str(role)),
         format!("\"query\":\"{}\"", escape_json(query)),
         format!("\"top_k\":{top_k}"),
+        "\"min_cosine\":0.15".to_string(),
+        "\"min_bm25\":1.5".to_string(),
+        "\"rrf_k\":60".to_string(),
+        "\"enable_rerank\":true".to_string(),
     ];
     if let Some(dept) = department.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("\"department\":\"{}\"", escape_json(dept)));
@@ -1635,6 +2082,25 @@ fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
             .filter(|s| !s.is_empty());
         let chunk_id =
             extract_json_string(obj, "chunk_id").unwrap_or_else(|| "chunk".to_string());
+        let ocr_engine = extract_json_string(obj, "ocr_engine")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ocr_quality = extract_json_number_raw(obj, "ocr_quality")
+            .or_else(|| extract_json_string(obj, "ocr_quality"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let route_tier = extract_json_string(obj, "route_tier")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let tile_id = extract_json_string(obj, "tile_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let section_path = extract_json_string(obj, "section_path")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let blob_sha256 = extract_json_string(obj, "blob_sha256")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let content = extract_json_string(obj, "content")
             .or_else(|| extract_json_string(obj, "text"))
             .or_else(|| extract_json_string(obj, "snippet"))
@@ -1646,6 +2112,24 @@ fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
         }
         if let Some(dt) = doc_type {
             meta_parts.push(dt);
+        }
+        if let Some(eng) = ocr_engine {
+            meta_parts.push(format!("ocr_engine={eng}"));
+        }
+        if let Some(qual) = ocr_quality {
+            meta_parts.push(format!("ocr_quality={qual}"));
+        }
+        if let Some(tier) = route_tier {
+            meta_parts.push(format!("route_tier={tier}"));
+        }
+        if let Some(tid) = tile_id {
+            meta_parts.push(format!("tile_id={tid}"));
+        }
+        if let Some(sec) = section_path {
+            meta_parts.push(format!("section_path={sec}"));
+        }
+        if let Some(sha) = blob_sha256 {
+            meta_parts.push(format!("blob_sha256={sha}"));
         }
         meta_parts.push(chunk_id);
         let header_line = format!("[{filename} · p.{page} | {}]", meta_parts.join(" | "));
@@ -1691,8 +2175,28 @@ pub(crate) fn resolve_repo_root() -> Option<PathBuf> {
     None
 }
 
-fn spawn_python_worker_command(
+fn worker_max_runtime() -> Duration {
+    let secs = std::env::var("LC_WORKER_MAX_RUNTIME_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 3600))
+        .unwrap_or(DEFAULT_WORKER_MAX_RUNTIME_S);
+    Duration::from_secs(secs)
+}
+
+fn read_bounded<R: Read + Send + 'static>(reader: R, limit: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.take(limit as u64).read_to_end(&mut buf);
+        buf
+    })
+}
+
+fn spawn_python_worker_command_with_options(
     rpc_request: &str,
+    max_runtime: Duration,
+    max_stdout_bytes: usize,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(bool, String), String> {
     let root = resolve_repo_root();
     let mut last_err: Option<String> = None;
@@ -1725,17 +2229,79 @@ fn spawn_python_worker_command(
     let mut child = child_opt
         .ok_or_else(|| last_err.unwrap_or_else(|| "no python executable found".to_string()))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(rpc_request.as_bytes()) {
-            return Err(format!("failed writing to worker stdin: {e}"));
+    // Write stdin on a dedicated thread so large base64 payloads (>64 KiB) cannot deadlock pipes.
+    let stdin_handle = child.stdin.take().map(|mut stdin| {
+        let payload = rpc_request.as_bytes().to_vec();
+        std::thread::spawn(move || stdin.write_all(&payload))
+    });
+
+    // Capture bounded stdout and drain bounded stderr concurrently to prevent pipe deadlocks.
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|stdout| read_bounded(stdout, max_stdout_bytes.saturating_add(1)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|stderr| read_bounded(stderr, MAX_WORKER_STDERR_BYTES));
+
+    let deadline = Instant::now() + max_runtime;
+    let exit_status = loop {
+        if let Some(flag) = cancel_flag {
+            if flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("python worker cancelled".to_string());
+            }
         }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "python worker timed out after {}s",
+                        max_runtime.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on python worker: {e}"));
+            }
+        }
+    };
+
+    if let Some(handle) = stdin_handle {
+        let _ = handle.join();
+    }
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if let Some(handle) = stderr_handle {
+        let _ = handle.join();
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting on python worker: {e}"))?;
-    let stdout_trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((output.status.success(), stdout_trimmed))
+    if stdout_bytes.len() > max_stdout_bytes {
+        return Err(format!(
+            "python worker stdout exceeded {max_stdout_bytes} byte limit"
+        ));
+    }
+
+    let stdout_trimmed = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    Ok((exit_status.success(), stdout_trimmed))
+}
+
+fn spawn_python_worker_command(rpc_request: &str) -> Result<(bool, String), String> {
+    spawn_python_worker_command_with_options(
+        rpc_request,
+        worker_max_runtime(),
+        MAX_WORKER_STDOUT_BYTES,
+        None,
+    )
 }
 
 /// Runs a Python worker RPC call (`python3` with `python` fallback on NotFound) and returns
@@ -1773,22 +2339,48 @@ pub(crate) fn run_python_worker(
     let result_raw = if is_json_obj {
         extract_json_object_raw(&stdout_trimmed, "result").unwrap_or_else(|| stdout_trimmed.clone())
     } else {
-        format!("{{\"error\":\"invalid RPC response\"}}")
+        "{\"error\":\"invalid RPC response\"}".to_string()
     };
     let compact = compact_json_single_line(&result_raw);
-    let artifact_path = extract_json_string(&compact, "artifact_path")
-        .or_else(|| if is_json_obj { extract_json_string(&stdout_trimmed, "artifact_path") } else { None });
+    let artifact_path = extract_json_string(&compact, "artifact_path").or_else(|| {
+        if is_json_obj {
+            extract_json_string(&stdout_trimmed, "artifact_path")
+        } else {
+            None
+        }
+    });
     (ok, compact, artifact_path)
 }
 
-fn handle_run_worker(
-    state: &mut AppState,
+fn lock_auth_and_context(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+) -> Result<(JwtClaims, u64, WorkerProfileBindings), HttpResponse> {
+    let mut guard = state
+        .lock()
+        .map_err(|_| HttpResponse::error_json(500, "internal state lock error"))?;
+    let claims = require_auth(&guard, req, now_s)?;
+    let seq = guard.next_task_seq;
+    guard.next_task_seq += 1;
+    let bindings = WorkerProfileBindings::from_profile(guard.router.profile());
+    Ok((claims, seq, bindings))
+}
+
+fn record_local_egress(state: &Arc<Mutex<AppState>>) {
+    if let Ok(mut guard) = state.lock() {
+        guard.egress.record_local_allowed();
+    }
+}
+
+fn handle_run_worker_unlocked(
+    state: &Arc<Mutex<AppState>>,
     req: &HttpRequest,
     now_s: u64,
     now_ms: u64,
 ) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
@@ -1811,8 +2403,6 @@ fn handle_run_worker(
         _ => return HttpResponse::error_json(400, "missing or empty 'action'"),
     };
 
-    let seq = state.next_task_seq;
-    state.next_task_seq += 1;
     let trace_id = extract_json_string(&req.body, "trace_id")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("tr-worker-{seq}"));
@@ -1821,11 +2411,8 @@ fn handle_run_worker(
         .unwrap_or_else(|| format!("task-worker-{seq}"));
     let raw_args_json =
         extract_json_object_raw(&req.body, "args").unwrap_or_else(|| "{}".to_string());
-    let args_json = if worker == "rag" {
-        prepend_user_role(&raw_args_json, claims.role)
-    } else {
-        raw_args_json
-    };
+    // Inject server JWT user_role for ALL workers, plus hardware profile bindings for ocr/rag.
+    let args_json = inject_worker_args(&worker, &raw_args_json, claims.role, &bindings);
 
     let tool_name = policy_tool_for_worker(&worker, &action);
     let mode = if worker == "sandbox" {
@@ -1835,8 +2422,14 @@ fn handle_run_worker(
     };
     let tool_req = ToolRequest::new(tool_name, &action);
     let outcome = lc_policy::evaluate(claims.role, mode, &tool_req);
-    if outcome.decision == Decision::Deny {
-        return HttpResponse::error_json(403, outcome.reason);
+    match outcome.decision {
+        Decision::Deny => return HttpResponse::error_json(403, outcome.reason),
+        Decision::Ask => {
+            if !approval_confirmed(&req.body) {
+                return approval_required_response(tool_name, outcome.rule_id, outcome.reason);
+            }
+        }
+        Decision::Allow => {}
     }
 
     let rpc_request = format!(
@@ -1850,7 +2443,15 @@ fn handle_run_worker(
     let (exit_ok, stdout_trimmed) = match spawn_python_worker_command(&rpc_request) {
         Ok(res) => res,
         Err(e) => {
-            return HttpResponse::error_json(502, &e);
+            record_local_egress(state);
+            let status = if e.contains("timed out") {
+                504
+            } else if e.contains("cancelled") {
+                409
+            } else {
+                502
+            };
+            return HttpResponse::error_json(status, &e);
         }
     };
 
@@ -1861,10 +2462,16 @@ fn handle_run_worker(
         None
     };
 
+    let telemetry = if worker == "ocr" && is_json_obj {
+        format_ocr_telemetry_fields(&stdout_trimmed)
+    } else {
+        String::new()
+    };
+
     let ctx = TraceContext::new(&trace_id, &task_id);
     let audit_status = worker_status.as_deref().unwrap_or("invalid_response");
     let audit_payload = format!(
-        "{{\"actor\":\"{}\",\"role\":\"{}\",\"worker\":\"{}\",\"action\":\"{}\",\"status\":\"{}\",\"policy_rule\":\"{}\"}}",
+        "{{\"actor\":\"{}\",\"role\":\"{}\",\"worker\":\"{}\",\"action\":\"{}\",\"status\":\"{}\",\"policy_rule\":\"{}\"{telemetry}}}",
         escape_json(&claims.sub),
         role_to_str(claims.role),
         escape_json(&worker),
@@ -1872,7 +2479,10 @@ fn handle_run_worker(
         escape_json(audit_status),
         escape_json(outcome.rule_id)
     );
-    state.append_audit(&ctx, now_ms, "worker_dispatched", audit_payload);
+    if let Ok(mut guard) = state.lock() {
+        guard.egress.record_local_allowed();
+        guard.append_audit(&ctx, now_ms, "worker_dispatched", audit_payload);
+    }
 
     match worker_status.as_deref() {
         Some("ok") if exit_ok => HttpResponse::json(200, stdout_trimmed),
@@ -2334,12 +2944,6 @@ fn handle_memory_stats(state: &AppState, req: &HttpRequest, now_s: u64) -> HttpR
     )
 }
 
-fn next_kb_trace(state: &mut AppState) -> (String, String) {
-    let seq = state.next_task_seq;
-    state.next_task_seq += 1;
-    (format!("tr-kb-{seq}"), format!("task-kb-{seq}"))
-}
-
 fn validate_kb_path_id(raw: &str, label: &str) -> Result<String, HttpResponse> {
     let decoded = url_decode(raw);
     let trimmed = decoded.trim();
@@ -2354,17 +2958,17 @@ fn validate_kb_path_id(raw: &str, label: &str) -> Result<String, HttpResponse> {
     Ok(trimmed.to_string())
 }
 
-fn handle_kb_list_documents(
-    state: &mut AppState,
+fn handle_kb_list_documents_unlocked(
+    state: &Arc<Mutex<AppState>>,
     req: &HttpRequest,
     now_s: u64,
 ) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let mut parts = vec![format!("\"user_role\":\"{}\"", role_to_str(claims.role))];
+    let mut parts = Vec::new();
     for key in ["department", "classification", "search"] {
         if let Some(val) = query_param(&req.query, key)
             .map(|s| s.trim().to_string())
@@ -2383,10 +2987,12 @@ fn handle_kb_list_documents(
         parts.push(format!("\"offset\":{offset}"));
     }
 
-    let args = format!("{{{}}}", parts.join(","));
-    let (trace_id, task_id) = next_kb_trace(state);
+    let raw_args = format!("{{{}}}", parts.join(","));
+    let args = inject_worker_args("rag", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
     let (ok, result_json, _artifact) =
         run_python_worker(&trace_id, &task_id, "rag", "list_docs", &args);
+    record_local_egress(state);
     if ok {
         HttpResponse::json(200, result_json)
     } else {
@@ -2394,15 +3000,15 @@ fn handle_kb_list_documents(
     }
 }
 
-fn handle_kb_get_chunk(
-    state: &mut AppState,
+fn handle_kb_get_chunk_unlocked(
+    state: &Arc<Mutex<AppState>>,
     req: &HttpRequest,
     raw_id: &str,
     raw_chunk_id: &str,
     now_s: u64,
 ) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     let doc_id = match validate_kb_path_id(raw_id, "document id") {
@@ -2414,15 +3020,16 @@ fn handle_kb_get_chunk(
         Err(resp) => return resp,
     };
 
-    let args = format!(
-        "{{\"user_role\":\"{}\",\"document_id\":\"{}\",\"chunk_id\":\"{}\"}}",
-        role_to_str(claims.role),
+    let raw_args = format!(
+        "{{\"document_id\":\"{}\",\"chunk_id\":\"{}\"}}",
         escape_json(&doc_id),
         escape_json(&chunk_id)
     );
-    let (trace_id, task_id) = next_kb_trace(state);
+    let args = inject_worker_args("rag", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
     let (ok, result_json, _artifact) =
         run_python_worker(&trace_id, &task_id, "rag", "get_chunk", &args);
+    record_local_egress(state);
     if !ok {
         return HttpResponse::json(500, result_json);
     }
@@ -2438,14 +3045,14 @@ fn handle_kb_get_chunk(
     }
 }
 
-fn handle_kb_clear(
-    state: &mut AppState,
+fn handle_kb_clear_unlocked(
+    state: &Arc<Mutex<AppState>>,
     req: &HttpRequest,
     now_s: u64,
     now_ms: u64,
 ) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     if claims.role != Role::Admin {
@@ -2455,29 +3062,39 @@ fn handle_kb_clear(
         );
     }
 
+    let outcome = lc_policy::evaluate(
+        claims.role,
+        PermissionMode::RequestReview,
+        &ToolRequest::new("kb.clear", "clear_kb"),
+    );
+    if outcome.decision == Decision::Deny {
+        return HttpResponse::error_json(403, outcome.reason);
+    }
+
     let include_jobs = query_param(&req.query, "include_jobs")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
-    let args = format!(
-        "{{\"user_role\":\"{}\",\"include_jobs\":{include_jobs}}}",
-        role_to_str(claims.role)
-    );
-    let (trace_id, task_id) = next_kb_trace(state);
+    let raw_args = format!("{{\"include_jobs\":{include_jobs}}}");
+    let args = inject_worker_args("rag", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
     let (ok, result_json, _artifact) =
         run_python_worker(&trace_id, &task_id, "rag", "clear_kb", &args);
 
     let ctx = TraceContext::new(&trace_id, &task_id);
     let audit_status = if ok { "OK" } else { "ERROR" };
-    state.append_audit(
-        &ctx,
-        now_ms,
-        "kb_cleared",
-        format!(
-            "{{\"actor\":\"{}\",\"role\":\"{}\",\"include_jobs\":{include_jobs},\"status\":\"{audit_status}\"}}",
-            escape_json(&claims.sub),
-            role_to_str(claims.role)
-        ),
-    );
+    if let Ok(mut guard) = state.lock() {
+        guard.egress.record_local_allowed();
+        guard.append_audit(
+            &ctx,
+            now_ms,
+            "kb_cleared",
+            format!(
+                "{{\"actor\":\"{}\",\"role\":\"{}\",\"include_jobs\":{include_jobs},\"status\":\"{audit_status}\"}}",
+                escape_json(&claims.sub),
+                role_to_str(claims.role)
+            ),
+        );
+    }
 
     if ok {
         HttpResponse::json(200, result_json)
@@ -2486,15 +3103,15 @@ fn handle_kb_clear(
     }
 }
 
-fn handle_kb_delete_document(
-    state: &mut AppState,
+fn handle_kb_delete_document_unlocked(
+    state: &Arc<Mutex<AppState>>,
     req: &HttpRequest,
     raw_id: &str,
     now_s: u64,
     now_ms: u64,
 ) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     if claims.role == Role::Reviewer {
@@ -2505,29 +3122,38 @@ fn handle_kb_delete_document(
         Err(resp) => return resp,
     };
 
-    let args = format!(
-        "{{\"user_role\":\"{}\",\"document_id\":\"{}\"}}",
-        role_to_str(claims.role),
-        escape_json(&doc_id)
+    let outcome = lc_policy::evaluate(
+        claims.role,
+        PermissionMode::RequestReview,
+        &ToolRequest::new("kb.delete", "delete_doc"),
     );
-    let (trace_id, task_id) = next_kb_trace(state);
+    if outcome.decision == Decision::Deny {
+        return HttpResponse::error_json(403, outcome.reason);
+    }
+
+    let raw_args = format!("{{\"document_id\":\"{}\"}}", escape_json(&doc_id));
+    let args = inject_worker_args("rag", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
     let (ok, result_json, _artifact) =
         run_python_worker(&trace_id, &task_id, "rag", "delete_doc", &args);
     let deleted = ok && extract_json_bool(&result_json, "deleted").unwrap_or(false);
 
     let ctx = TraceContext::new(&trace_id, &task_id);
     let audit_status = if ok { "OK" } else { "ERROR" };
-    state.append_audit(
-        &ctx,
-        now_ms,
-        "kb_document_deleted",
-        format!(
-            "{{\"actor\":\"{}\",\"role\":\"{}\",\"document_id\":\"{}\",\"deleted\":{deleted},\"status\":\"{audit_status}\"}}",
-            escape_json(&claims.sub),
-            role_to_str(claims.role),
-            escape_json(&doc_id)
-        ),
-    );
+    if let Ok(mut guard) = state.lock() {
+        guard.egress.record_local_allowed();
+        guard.append_audit(
+            &ctx,
+            now_ms,
+            "kb_document_deleted",
+            format!(
+                "{{\"actor\":\"{}\",\"role\":\"{}\",\"document_id\":\"{}\",\"deleted\":{deleted},\"status\":\"{audit_status}\"}}",
+                escape_json(&claims.sub),
+                role_to_str(claims.role),
+                escape_json(&doc_id)
+            ),
+        );
+    }
 
     if ok {
         HttpResponse::json(
@@ -2590,32 +3216,50 @@ fn handle_kb_pick_folder_unlocked(
     }
 }
 
-fn handle_kb_ingest_folder(
-    state: &mut AppState,
+fn handle_kb_ingest_folder_unlocked(
+    state: &Arc<Mutex<AppState>>,
     req: &HttpRequest,
     now_s: u64,
     now_ms: u64,
 ) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     if claims.role == Role::Reviewer {
         return HttpResponse::error_json(403, "reviewer role cannot ingest KB folders");
     }
 
+    let outcome = lc_policy::evaluate(
+        claims.role,
+        PermissionMode::RequestReview,
+        &ToolRequest::new("kb.write", "ingest_folder"),
+    );
+    match outcome.decision {
+        Decision::Deny => return HttpResponse::error_json(403, outcome.reason),
+        Decision::Ask => {
+            if !approval_confirmed(&req.body) {
+                return approval_required_response("kb.write", outcome.rule_id, outcome.reason);
+            }
+        }
+        Decision::Allow => {}
+    }
+
     let folder_path = match extract_json_string(&req.body, "folder_path") {
-        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        Some(p) if !p.trim().is_empty() => {
+            let trimmed = p.trim();
+            trimmed
+                .strip_prefix(r"\\?\")
+                .unwrap_or(trimmed)
+                .to_string()
+        }
         _ => return HttpResponse::error_json(400, "missing or empty 'folder_path'"),
     };
     let recursive = extract_json_bool(&req.body, "recursive").unwrap_or(true);
     let embed = extract_json_bool(&req.body, "embed").unwrap_or(true);
     let ocr_fallback = extract_json_bool(&req.body, "ocr_fallback").unwrap_or(true);
 
-    let mut parts = vec![
-        format!("\"user_role\":\"{}\"", role_to_str(claims.role)),
-        format!("\"folder_path\":\"{}\"", escape_json(&folder_path)),
-    ];
+    let mut parts = vec![format!("\"folder_path\":\"{}\"", escape_json(&folder_path))];
     for key in ["department", "classification", "doc_type"] {
         if let Some(val) = extract_json_string(&req.body, key)
             .map(|s| s.trim().to_string())
@@ -2640,58 +3284,191 @@ fn handle_kb_ingest_folder(
         parts.push(format!("\"max_files\":{}", max_files.clamp(1, 5000)));
     }
 
-    let args = format!("{{{}}}", parts.join(","));
-    let (trace_id, task_id) = next_kb_trace(state);
-    let (ok, result_json, _artifact) =
-        run_python_worker(&trace_id, &task_id, "rag", "ingest_folder", &args);
-
-    let ctx = TraceContext::new(&trace_id, &task_id);
-    let audit_status = if ok { "OK" } else { "ERROR" };
-    state.append_audit(
-        &ctx,
-        now_ms,
-        "kb_ingest_folder",
-        format!(
-            "{{\"actor\":\"{}\",\"role\":\"{}\",\"folder_path\":\"{}\",\"status\":\"{audit_status}\"}}",
-            escape_json(&claims.sub),
-            role_to_str(claims.role),
-            escape_json(&folder_path)
-        ),
+    let raw_args = format!("{{{}}}", parts.join(","));
+    let args = inject_worker_args("rag", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
+    let job_id = format!("kb-job-{seq}-{now_ms}");
+    let dept = extract_json_string(&req.body, "department")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "general".to_string());
+    let cls = extract_json_string(&req.body, "classification")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "internal".to_string());
+    let ingest_secs = std::env::var("LC_INGEST_MAX_RUNTIME_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(60, 7200))
+        .unwrap_or(3600);
+    let rpc_req = format!(
+        "{{\"trace_id\":\"{}\",\"task_id\":\"{}\",\"worker\":\"rag\",\"action\":\"ingest_folder\",\"args\":{}}}",
+        escape_json(&trace_id),
+        escape_json(&task_id),
+        args
     );
 
-    if ok {
-        HttpResponse::json(200, result_json)
-    } else {
-        let lower = result_json.to_lowercase();
-        let status = if lower.contains("invalid")
-            || lower.contains("not found")
-            || lower.contains("does not exist")
-            || lower.contains("required")
-        {
-            400
-        } else {
-            500
+    let cancel_flag = match state.lock() {
+        Ok(mut guard) => {
+            let flag = guard.register_cancel_flag(&job_id);
+            let ctx = TraceContext::new(&trace_id, &task_id);
+            guard.append_audit(
+                &ctx,
+                now_ms,
+                "kb_ingest_folder_queued",
+                format!(
+                    "{{\"actor\":\"{}\",\"role\":\"{}\",\"job_id\":\"{}\",\"folder_path\":\"{}\",\"policy_rule\":\"{}\"}}",
+                    escape_json(&claims.sub),
+                    role_to_str(claims.role),
+                    escape_json(&job_id),
+                    escape_json(&folder_path),
+                    escape_json(outcome.rule_id)
+                ),
+            );
+            flag
+        }
+        Err(_) => return HttpResponse::error_json(500, "failed to acquire daemon state lock"),
+    };
+
+    let state_bg = Arc::clone(state);
+    let job_id_bg = job_id.clone();
+    let trace_id_bg = trace_id.clone();
+    let task_id_bg = task_id.clone();
+    let actor_bg = claims.sub.clone();
+    let role_str_bg = role_to_str(claims.role).to_string();
+    let folder_bg = folder_path.clone();
+    let rule_bg = outcome.rule_id.to_string();
+    std::thread::spawn(move || {
+        let (ok, _body) = match spawn_python_worker_command_with_options(
+            &rpc_req,
+            Duration::from_secs(ingest_secs),
+            MAX_WORKER_STDOUT_BYTES,
+            Some(&cancel_flag),
+        ) {
+            Ok((ok, body)) => (ok, body),
+            Err(err) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&err))),
         };
-        HttpResponse::json(status, result_json)
-    }
+        let done_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(now_ms);
+        let ctx = TraceContext::new(&trace_id_bg, &task_id_bg);
+        let audit_status = if ok { "OK" } else { "ERROR" };
+        if let Ok(mut guard) = state_bg.lock() {
+            guard.remove_cancel_flag(&job_id_bg);
+            guard.egress.record_local_allowed();
+            guard.append_audit(
+                &ctx,
+                done_ms,
+                "kb_ingest_folder",
+                format!(
+                    "{{\"actor\":\"{}\",\"role\":\"{}\",\"job_id\":\"{}\",\"folder_path\":\"{}\",\"status\":\"{audit_status}\",\"policy_rule\":\"{}\"}}",
+                    escape_json(&actor_bg),
+                    escape_json(&role_str_bg),
+                    escape_json(&job_id_bg),
+                    escape_json(&folder_bg),
+                    escape_json(&rule_bg)
+                ),
+            );
+        }
+    });
+
+    HttpResponse::json(
+        202,
+        format!(
+            "{{\"job_id\":\"{}\",\"status\":\"queued\",\"source_path\":\"{}\",\"total_files\":0,\"processed_files\":0,\"indexed_files\":0,\"skipped_files\":0,\"failed_files\":0,\"errors\":[],\"department\":\"{}\",\"classification\":\"{}\",\"created_at\":{now_s},\"updated_at\":{now_s}}}",
+            escape_json(&job_id),
+            escape_json(&folder_path),
+            escape_json(&dept),
+            escape_json(&cls),
+        ),
+    )
 }
 
-fn handle_kb_list_jobs(state: &mut AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+fn fetch_ollama_loopback_get(path: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    use std::net::ToSocketAddrs as _;
+    let base = std::env::var("LC_OLLAMA_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+    let host_port = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .unwrap_or("127.0.0.1:11434");
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("invalid ollama addr: {e}"))?
+        .next()
+        .ok_or_else(|| "no loopback address resolved".to_string())?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("ollama unreachable: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("")
+        .trim();
+    if body.is_empty() {
+        return Err("empty ollama response".to_string());
+    }
+    Ok(body.to_string())
+}
+
+fn handle_models_installed_unlocked() -> HttpResponse {
+    let tags_res = fetch_ollama_loopback_get("/api/tags");
+    let ps_res = fetch_ollama_loopback_get("/api/ps");
+    let reachable = tags_res.is_ok() || ps_res.is_ok();
+    let tags_arr = tags_res
+        .ok()
+        .and_then(|s| extract_json_array_raw(&s, "models"))
+        .unwrap_or_else(|| "[]".to_string());
+    let ps_arr = ps_res
+        .ok()
+        .and_then(|s| extract_json_array_raw(&s, "models"))
+        .unwrap_or_else(|| "[]".to_string());
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"ollama_reachable\":{reachable},\"installed\":{tags_arr},\"running\":{ps_arr}}}"
+        ),
+    )
+}
+
+fn handle_kb_list_jobs_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let mut parts = vec![format!("\"user_role\":\"{}\"", role_to_str(claims.role))];
+    let mut parts = Vec::new();
     if let Some(limit) = query_param(&req.query, "limit").and_then(|s| s.trim().parse::<u64>().ok())
     {
         parts.push(format!("\"limit\":{}", limit.clamp(1, 500)));
     }
 
-    let args = format!("{{{}}}", parts.join(","));
-    let (trace_id, task_id) = next_kb_trace(state);
+    let raw_args = format!("{{{}}}", parts.join(","));
+    let args = inject_worker_args("rag", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
     let (ok, result_json, _artifact) =
         run_python_worker(&trace_id, &task_id, "rag", "list_jobs", &args);
+    record_local_egress(state);
     if ok {
         HttpResponse::json(200, result_json)
     } else {
@@ -2699,20 +3476,757 @@ fn handle_kb_list_jobs(state: &mut AppState, req: &HttpRequest, now_s: u64) -> H
     }
 }
 
-fn handle_kb_stats(state: &mut AppState, req: &HttpRequest, now_s: u64) -> HttpResponse {
-    let claims = match require_auth(state, req, now_s) {
-        Ok(c) => c,
+fn handle_kb_stats_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let args = format!("{{\"user_role\":\"{}\"}}", role_to_str(claims.role));
-    let (trace_id, task_id) = next_kb_trace(state);
+    let args = inject_worker_args("rag", "{}", claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
     let (ok, result_json, _artifact) =
         run_python_worker(&trace_id, &task_id, "rag", "stats", &args);
+    record_local_egress(state);
     if ok {
         HttpResponse::json(200, result_json)
     } else {
         HttpResponse::json(500, result_json)
+    }
+}
+
+fn normalize_kb_health_json(result_json: &str) -> String {
+    let total_docs = extract_json_u64(result_json, "total_docs").unwrap_or(0);
+    let embedded_docs = extract_json_u64(result_json, "embedded_docs").unwrap_or(0);
+    let degraded_bm25_docs = extract_json_u64(result_json, "degraded_bm25_docs").unwrap_or(0);
+    let embedding_models = extract_json_array_raw(result_json, "embedding_models")
+        .map(|a| compact_json_single_line(&a))
+        .unwrap_or_else(|| "[]".to_string());
+    let embedding_dims = extract_json_array_raw(result_json, "embedding_dims")
+        .map(|a| compact_json_single_line(&a))
+        .unwrap_or_else(|| "[]".to_string());
+    let model_drift_detected =
+        extract_json_bool(result_json, "model_drift_detected").unwrap_or(false);
+    format!(
+        "{{\"total_docs\":{total_docs},\"embedded_docs\":{embedded_docs},\"degraded_bm25_docs\":{degraded_bm25_docs},\"embedding_models\":{embedding_models},\"embedding_dims\":{embedding_dims},\"model_drift_detected\":{model_drift_detected}}}"
+    )
+}
+
+fn handle_kb_health_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let args = inject_worker_args("rag", "{}", claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "rag_health", &args);
+    record_local_egress(state);
+    if ok {
+        HttpResponse::json(200, normalize_kb_health_json(&result_json))
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+/// Panic-safe guard that releases the single-active-heavy OCR slot on exit.
+struct HeavySlotGuard {
+    slot: Arc<AtomicBool>,
+    active: bool,
+}
+
+impl Drop for HeavySlotGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.slot.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn prune_finished_ocr_jobs(jobs: &mut std::collections::HashMap<String, OcrJobRecord>) {
+    const MAX_RETAINED_JOBS: usize = 200;
+    if jobs.len() <= MAX_RETAINED_JOBS {
+        return;
+    }
+    let mut finished: Vec<(u64, String)> = jobs
+        .values()
+        .filter(|j| !matches!(j.status.as_str(), "queued" | "running"))
+        .map(|j| (j.updated_at_ms, j.job_id.clone()))
+        .collect();
+    finished.sort_by_key(|(ts, _)| *ts);
+    let to_drop = jobs.len().saturating_sub(MAX_RETAINED_JOBS);
+    for (_, id) in finished.into_iter().take(to_drop) {
+        jobs.remove(&id);
+    }
+}
+
+fn handle_ocr_create_job_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    // Authenticate and authorize before parsing/validating request payload.
+    let (claims, bindings, is_single_heavy) = {
+        let guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+        };
+        let claims = match require_auth(&guard, req, now_s) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        if claims.role == Role::Reviewer {
+            return HttpResponse::error_json(403, "reviewer role cannot submit OCR jobs");
+        }
+        let outcome = lc_policy::evaluate(
+            claims.role,
+            PermissionMode::RequestReview,
+            &ToolRequest::new("pdf.ocr_page", "create_ocr_job"),
+        );
+        if outcome.decision == Decision::Deny {
+            return HttpResponse::error_json(403, outcome.reason);
+        }
+        let bindings = WorkerProfileBindings::from_profile(guard.router.profile());
+        let is_single_heavy = bindings.swap_policy == Some(SwapPolicy::SingleActiveHeavy);
+        (claims, bindings, is_single_heavy)
+    };
+
+    let pdf_b64 = extract_json_string(&req.body, "pdf_b64").filter(|s| !s.trim().is_empty());
+    let image_b64 = extract_json_string(&req.body, "image_b64").filter(|s| !s.trim().is_empty());
+    if pdf_b64.is_none() && image_b64.is_none() {
+        return HttpResponse::error_json(400, "missing 'pdf_b64' or 'image_b64'");
+    }
+
+    let (seq, jobs_arc, heavy_slot, cancel_flag, job_id, ocr_doc_id) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+        };
+        if is_single_heavy
+            && guard
+                .ocr_heavy_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return HttpResponse::json(
+                409,
+                "{\"error\":\"heavy_model_busy\",\"swap_policy\":\"single_active_heavy\"}",
+            );
+        }
+
+        let seq = guard.next_task_seq;
+        guard.next_task_seq += 1;
+        let job_id = format!("ocr-job-{seq}");
+        let ocr_doc_id = extract_json_string(&req.body, "ocr_doc_id")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("ocr-doc-{seq}"));
+        let cancel_flag = guard.register_cancel_flag(&job_id);
+        let jobs_arc = Arc::clone(&guard.ocr_jobs);
+        let heavy_slot = Arc::clone(&guard.ocr_heavy_in_flight);
+        (seq, jobs_arc, heavy_slot, cancel_flag, job_id, ocr_doc_id)
+    };
+
+    let filename = extract_json_string(&req.body, "filename")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if pdf_b64.is_some() {
+                "document.pdf".to_string()
+            } else {
+                "image.png".to_string()
+            }
+        });
+    let task = extract_json_string(&req.body, "task").unwrap_or_else(|| "text".to_string());
+    let dpi = extract_json_u64(&req.body, "dpi").unwrap_or(250);
+    let max_pages = extract_json_u64(&req.body, "max_pages").unwrap_or(0);
+
+    let (action, mut parts) = if let Some(b64) = pdf_b64 {
+        (
+            "inspect_pdf",
+            vec![
+                format!("\"pdf_b64\":\"{}\"", escape_json(&b64)),
+                format!("\"filename\":\"{}\"", escape_json(&filename)),
+                format!("\"task\":\"{}\"", escape_json(&task)),
+                format!("\"dpi\":{dpi}"),
+                format!("\"max_pages\":{max_pages}"),
+                format!("\"ocr_doc_id\":\"{}\"", escape_json(&ocr_doc_id)),
+            ],
+        )
+    } else {
+        let b64 = image_b64.unwrap_or_default();
+        (
+            "extract_document",
+            vec![
+                format!("\"image_b64\":\"{}\"", escape_json(&b64)),
+                format!("\"filename\":\"{}\"", escape_json(&filename)),
+                format!("\"task\":\"{}\"", escape_json(&task)),
+                format!("\"ocr_doc_id\":\"{}\"", escape_json(&ocr_doc_id)),
+            ],
+        )
+    };
+    for key in ["department", "classification"] {
+        if let Some(val) = extract_json_string(&req.body, key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("\"{key}\":\"{}\"", escape_json(&val)));
+        }
+    }
+    let allowed_roles = extract_json_string_array(&req.body, "allowed_roles");
+    if !allowed_roles.is_empty() {
+        let joined = allowed_roles
+            .iter()
+            .map(|r| format!("\"{}\"", escape_json(r)))
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("\"allowed_roles\":[{joined}]"));
+    }
+
+    let raw_args = format!("{{{}}}", parts.join(","));
+    let args_json = inject_worker_args("ocr", &raw_args, claims.role, &bindings);
+    let trace_id = format!("tr-ocr-{seq}");
+    let rpc_request = format!(
+        "{{\"trace_id\":\"{}\",\"task_id\":\"{}\",\"worker\":\"ocr\",\"action\":\"{action}\",\"args\":{args_json}}}",
+        escape_json(&trace_id),
+        escape_json(&job_id)
+    );
+
+    let record = OcrJobRecord {
+        job_id: job_id.clone(),
+        ocr_doc_id: ocr_doc_id.clone(),
+        status: "queued".to_string(),
+        filename: filename.clone(),
+        total_pages: 0,
+        processed_pages: 0,
+        quarantined_pages: 0,
+        failed_pages: 0,
+        truncated: false,
+        error: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        result_json: None,
+    };
+    if let Ok(mut jobs) = jobs_arc.lock() {
+        prune_finished_ocr_jobs(&mut jobs);
+        jobs.insert(job_id.clone(), record);
+    }
+
+    let state_bg = Arc::clone(state);
+    let jobs_bg = Arc::clone(&jobs_arc);
+    let job_id_bg = job_id.clone();
+    let doc_id_bg = ocr_doc_id.clone();
+    let actor_bg = claims.sub.clone();
+    let role_bg = claims.role;
+    let slot_guard = HeavySlotGuard {
+        slot: heavy_slot,
+        active: is_single_heavy,
+    };
+
+    std::thread::spawn(move || {
+        let _guard = slot_guard;
+        if let Ok(mut jobs) = jobs_bg.lock() {
+            if let Some(j) = jobs.get_mut(&job_id_bg) {
+                j.status = "running".to_string();
+                j.updated_at_ms = current_unix_ms();
+            }
+        }
+
+        let worker_res = spawn_python_worker_command_with_options(
+            &rpc_request,
+            worker_max_runtime(),
+            MAX_WORKER_STDOUT_BYTES,
+            Some(&cancel_flag),
+        );
+
+        let finished_ms = current_unix_ms();
+        let (final_status, telemetry, result_opt, err_opt, total_pages, processed_pages, quarantined_pages, failed_pages, truncated) =
+            match worker_res {
+                Err(e) => {
+                    let st = if e.contains("cancelled") {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    (st.to_string(), String::new(), None, Some(e), 0, 0, 0, 1, false)
+                }
+                Ok((exit_ok, stdout_trimmed)) => {
+                    let is_json_obj =
+                        stdout_trimmed.starts_with('{') && stdout_trimmed.ends_with('}');
+                    let worker_status = if is_json_obj {
+                        extract_json_string(&stdout_trimmed, "status")
+                    } else {
+                        None
+                    };
+                    let tel = if is_json_obj {
+                        format_ocr_telemetry_fields(&stdout_trimmed)
+                    } else {
+                        String::new()
+                    };
+                    if exit_ok && worker_status.as_deref() == Some("ok") {
+                        let result_raw = extract_json_object_raw(&stdout_trimmed, "result")
+                            .unwrap_or_else(|| stdout_trimmed.clone());
+                        let total = extract_json_u64(&result_raw, "total_pages")
+                            .or_else(|| extract_json_u64(&result_raw, "page_count"))
+                            .unwrap_or(1);
+                        let processed = extract_json_u64(&result_raw, "page_count")
+                            .unwrap_or(total);
+                        let quar = extract_json_u64(&result_raw, "quarantined_pages")
+                            .unwrap_or_else(|| {
+                                if extract_json_string(&result_raw, "review_status").as_deref()
+                                    == Some("quarantined")
+                                    || extract_json_bool(&stdout_trimmed, "qa_verified")
+                                        == Some(false)
+                                {
+                                    1
+                                } else {
+                                    0
+                                }
+                            });
+                        let trunc = extract_json_bool(&result_raw, "truncated").unwrap_or(false);
+                        let status = if quar > 0 {
+                            "needs_review"
+                        } else {
+                            "completed"
+                        };
+                        (
+                            status.to_string(),
+                            tel,
+                            Some(result_raw),
+                            None,
+                            total,
+                            processed,
+                            quar,
+                            0,
+                            trunc,
+                        )
+                    } else {
+                        let err_msg = extract_json_string(&stdout_trimmed, "error")
+                            .unwrap_or_else(|| "OCR worker failed".to_string());
+                        (
+                            "failed".to_string(),
+                            tel,
+                            if is_json_obj {
+                                Some(stdout_trimmed)
+                            } else {
+                                None
+                            },
+                            Some(err_msg),
+                            0,
+                            0,
+                            0,
+                            1,
+                            false,
+                        )
+                    }
+                }
+            };
+
+        if let Ok(mut jobs) = jobs_bg.lock() {
+            if let Some(j) = jobs.get_mut(&job_id_bg) {
+                j.status = final_status.clone();
+                j.total_pages = total_pages;
+                j.processed_pages = processed_pages;
+                j.quarantined_pages = quarantined_pages;
+                j.failed_pages = failed_pages;
+                j.truncated = truncated;
+                j.error = err_opt.clone();
+                j.result_json = result_opt;
+                j.updated_at_ms = finished_ms;
+            }
+        }
+
+        if let Ok(mut guard) = state_bg.lock() {
+            guard.remove_cancel_flag(&job_id_bg);
+            guard.cancelled_tasks.remove(&job_id_bg);
+            guard.egress.record_local_allowed();
+            let ctx = TraceContext::new(&trace_id, &job_id_bg);
+            guard.append_audit(
+                &ctx,
+                finished_ms,
+                "ocr_job_completed",
+                format!(
+                    "{{\"actor\":\"{}\",\"role\":\"{}\",\"ocr_doc_id\":\"{}\",\"status\":\"{}\",\"total_pages\":{total_pages},\"quarantined_pages\":{quarantined_pages},\"truncated\":{truncated}{telemetry}}}",
+                    escape_json(&actor_bg),
+                    role_to_str(role_bg),
+                    escape_json(&doc_id_bg),
+                    escape_json(&final_status)
+                ),
+            );
+        }
+    });
+
+    HttpResponse::json(
+        202,
+        format!(
+            "{{\"job_id\":\"{}\",\"ocr_doc_id\":\"{}\",\"status\":\"queued\"}}",
+            escape_json(&job_id),
+            escape_json(&ocr_doc_id)
+        ),
+    )
+}
+
+fn handle_ocr_get_job_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    raw_job_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    let jobs_arc = {
+        let guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return HttpResponse::error_json(500, "internal state lock error"),
+        };
+        if let Err(resp) = require_auth(&guard, req, now_s) {
+            return resp;
+        }
+        Arc::clone(&guard.ocr_jobs)
+    };
+    let job_id = match validate_kb_path_id(raw_job_id, "job id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let jobs = match jobs_arc.lock() {
+        Ok(j) => j,
+        Err(_) => return HttpResponse::error_json(500, "internal OCR job lock error"),
+    };
+    match jobs.get(&job_id) {
+        Some(rec) => HttpResponse::json(200, rec.to_json()),
+        None => HttpResponse::error_json(404, "OCR job not found"),
+    }
+}
+
+fn handle_ocr_get_doc_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    raw_doc_id: &str,
+    now_s: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let outcome = lc_policy::evaluate(
+        claims.role,
+        if claims.role == Role::Reviewer {
+            PermissionMode::Reviewer
+        } else {
+            PermissionMode::RequestReview
+        },
+        &ToolRequest::new("ocr.inspect", "get_ocr_doc"),
+    );
+    if outcome.decision == Decision::Deny {
+        return HttpResponse::error_json(403, outcome.reason);
+    }
+    let ocr_doc_id = match validate_kb_path_id(raw_doc_id, "ocr_doc_id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let raw_args = format!("{{\"ocr_doc_id\":\"{}\"}}", escape_json(&ocr_doc_id));
+    let args = inject_worker_args("ocr", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-ocr-{seq}"), format!("task-ocr-{seq}"));
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "ocr", "get_ocr_doc", &args);
+    record_local_egress(state);
+
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else if result_json.to_lowercase().contains("not found") {
+        HttpResponse::json(404, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_ocr_review_queue_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let outcome = lc_policy::evaluate(
+        claims.role,
+        if claims.role == Role::Reviewer {
+            PermissionMode::Reviewer
+        } else {
+            PermissionMode::RequestReview
+        },
+        &ToolRequest::new("ocr.inspect", "list_review_queue"),
+    );
+    if outcome.decision == Decision::Deny {
+        return HttpResponse::error_json(403, outcome.reason);
+    }
+
+    let mut parts = Vec::new();
+    for key in ["department", "status"] {
+        if let Some(val) = query_param(&req.query, key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("\"{key}\":\"{}\"", escape_json(&val)));
+        }
+    }
+    if let Some(limit) = query_param(&req.query, "limit").and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        parts.push(format!("\"limit\":{}", limit.clamp(1, 500)));
+    }
+    let raw_args = format!("{{{}}}", parts.join(","));
+    let args = inject_worker_args("ocr", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-ocr-{seq}"), format!("task-ocr-{seq}"));
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "ocr", "list_review_queue", &args);
+    record_local_egress(state);
+
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
+fn handle_ocr_correct_page_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    raw_doc_id: &str,
+    raw_page_no: &str,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !matches!(claims.role, Role::Admin | Role::Engineer) {
+        return HttpResponse::error_json(403, "admin or engineer role required to correct OCR pages");
+    }
+    let outcome = lc_policy::evaluate(
+        claims.role,
+        PermissionMode::RequestReview,
+        &ToolRequest::new("ocr.correct_page", "submit_page_correction"),
+    );
+    if outcome.decision == Decision::Deny {
+        return HttpResponse::error_json(403, outcome.reason);
+    }
+
+    let ocr_doc_id = match validate_kb_path_id(raw_doc_id, "ocr_doc_id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let page_no: u64 = match raw_page_no.trim().parse::<u64>() {
+        Ok(n) if n >= 1 => n,
+        _ => return HttpResponse::error_json(400, "invalid page_no; expected positive integer"),
+    };
+    let text = match extract_json_string(&req.body, "text")
+        .or_else(|| extract_json_string(&req.body, "text_markdown"))
+    {
+        Some(t) => t,
+        None => return HttpResponse::error_json(400, "missing 'text' or 'text_markdown'"),
+    };
+
+    let raw_args = format!(
+        "{{\"ocr_doc_id\":\"{}\",\"page_no\":{page_no},\"text\":\"{}\",\"text_markdown\":\"{}\",\"reviewed_by\":\"{}\"}}",
+        escape_json(&ocr_doc_id),
+        escape_json(&text),
+        escape_json(&text),
+        escape_json(&claims.sub)
+    );
+    let args = inject_worker_args("ocr", &raw_args, claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-ocr-{seq}"), format!("task-ocr-{seq}"));
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "ocr", "submit_page_correction", &args);
+
+    let telemetry = format_ocr_telemetry_fields(&result_json);
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = if ok { "OK" } else { "ERROR" };
+    if let Ok(mut guard) = state.lock() {
+        guard.egress.record_local_allowed();
+        guard.append_audit(
+            &ctx,
+            now_ms,
+            "ocr_corrected",
+            format!(
+                "{{\"actor\":\"{}\",\"role\":\"{}\",\"ocr_doc_id\":\"{}\",\"page_no\":{page_no},\"status\":\"{audit_status}\"{telemetry}}}",
+                escape_json(&claims.sub),
+                role_to_str(claims.role),
+                escape_json(&ocr_doc_id)
+            ),
+        );
+    }
+
+    if ok {
+        HttpResponse::json(200, result_json)
+    } else if result_json.to_lowercase().contains("not found") {
+        HttpResponse::json(404, result_json)
+    } else {
+        HttpResponse::json(400, result_json)
+    }
+}
+
+fn handle_ocr_index_doc_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    raw_doc_id: &str,
+    now_s: u64,
+    now_ms: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !matches!(claims.role, Role::Admin | Role::Engineer) {
+        return HttpResponse::error_json(403, "admin or engineer role required to index OCR docs");
+    }
+    let outcome = lc_policy::evaluate(
+        claims.role,
+        PermissionMode::RequestReview,
+        &ToolRequest::new("kb.write", "index_doc"),
+    );
+    if outcome.decision == Decision::Deny {
+        return HttpResponse::error_json(403, outcome.reason);
+    }
+
+    let ocr_doc_id = match validate_kb_path_id(raw_doc_id, "ocr_doc_id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let (trace_id, task_id) = (format!("tr-ocr-idx-{seq}"), format!("task-ocr-idx-{seq}"));
+    let get_args = inject_worker_args(
+        "ocr",
+        &format!("{{\"ocr_doc_id\":\"{}\"}}", escape_json(&ocr_doc_id)),
+        claims.role,
+        &bindings,
+    );
+    let (get_ok, doc_json, _) =
+        run_python_worker(&trace_id, &task_id, "ocr", "get_ocr_doc", &get_args);
+    if !get_ok {
+        record_local_egress(state);
+        return if doc_json.to_lowercase().contains("not found") {
+            HttpResponse::json(404, doc_json)
+        } else {
+            HttpResponse::json(500, doc_json)
+        };
+    }
+
+    let doc_meta = extract_json_object_raw(&doc_json, "document").unwrap_or_else(|| doc_json.clone());
+    let filename = extract_json_string(&doc_meta, "filename")
+        .unwrap_or_else(|| format!("{ocr_doc_id}.pdf"));
+    let blob_sha256 = extract_json_string(&doc_meta, "blob_sha256").unwrap_or_default();
+    let department = extract_json_string(&req.body, "department")
+        .or_else(|| extract_json_string(&doc_meta, "department"))
+        .unwrap_or_else(|| "general".to_string());
+    let classification = extract_json_string(&req.body, "classification")
+        .or_else(|| extract_json_string(&doc_meta, "classification"))
+        .unwrap_or_else(|| "internal".to_string());
+    let embed = extract_json_bool(&req.body, "embed").unwrap_or(true);
+
+    let pages_raw = extract_json_array_raw(&doc_json, "pages").unwrap_or_else(|| "[]".to_string());
+    let page_objs = split_json_array_objects(&pages_raw);
+
+    let mut approved_texts: Vec<String> = Vec::new();
+    let mut approved_pages_json: Vec<String> = Vec::new();
+    for p_obj in page_objs {
+        let rev_status = extract_json_string(p_obj, "review_status")
+            .unwrap_or_else(|| "quarantined".to_string());
+        if !matches!(rev_status.as_str(), "auto_pass" | "approved") {
+            continue;
+        }
+        let text = extract_json_string(p_obj, "text_markdown")
+            .or_else(|| extract_json_string(p_obj, "text"))
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            continue;
+        }
+        let page_no = extract_json_u64(p_obj, "page_no").unwrap_or((approved_texts.len() + 1) as u64);
+        let route_tier =
+            extract_json_string(p_obj, "route_tier").unwrap_or_else(|| "ocr".to_string());
+        let engine = extract_json_string(p_obj, "engine").unwrap_or_default();
+        let quality = extract_json_number_raw(p_obj, "quality").unwrap_or_else(|| "0.0".to_string());
+        let tile_refs =
+            extract_json_array_raw(p_obj, "tile_refs").unwrap_or_else(|| "[]".to_string());
+
+        approved_texts.push(text.clone());
+        approved_pages_json.push(format!(
+            "{{\"ocr_doc_id\":\"{}\",\"blob_sha256\":\"{}\",\"page_no\":{page_no},\"route_tier\":\"{}\",\"engine\":\"{}\",\"quality\":{quality},\"review_status\":\"{}\",\"tile_refs\":{tile_refs},\"text\":\"{}\"}}",
+            escape_json(&ocr_doc_id),
+            escape_json(&blob_sha256),
+            escape_json(&route_tier),
+            escape_json(&engine),
+            escape_json(&rev_status),
+            escape_json(&text)
+        ));
+    }
+
+    if approved_texts.is_empty() {
+        record_local_egress(state);
+        return HttpResponse::json(
+            409,
+            "{\"error\":\"no_approved_pages\",\"message\":\"No approved or auto_pass pages available to index\"}",
+        );
+    }
+
+    let assembled_text = approved_texts.join("\u{000c}");
+    let allowed_roles_vec = extract_json_string_array(&req.body, "allowed_roles");
+    let allowed_roles_field = if !allowed_roles_vec.is_empty() {
+        let joined = allowed_roles_vec
+            .iter()
+            .map(|r| format!("\"{}\"", escape_json(r)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(",\"allowed_roles\":[{joined}]")
+    } else {
+        String::new()
+    };
+
+    let raw_rag_args = format!(
+        "{{\"document_id\":\"{}\",\"ocr_doc_id\":\"{}\",\"blob_sha256\":\"{}\",\"filename\":\"{}\",\"department\":\"{}\",\"classification\":\"{}\",\"embed\":{embed},\"text\":\"{}\",\"pages\":[{}]{allowed_roles_field}}}",
+        escape_json(&ocr_doc_id),
+        escape_json(&ocr_doc_id),
+        escape_json(&blob_sha256),
+        escape_json(&filename),
+        escape_json(&department),
+        escape_json(&classification),
+        escape_json(&assembled_text),
+        approved_pages_json.join(",")
+    );
+    let rag_args = inject_worker_args("rag", &raw_rag_args, claims.role, &bindings);
+    let (rag_ok, rag_json, _) =
+        run_python_worker(&trace_id, &task_id, "rag", "index_doc", &rag_args);
+
+    let ctx = TraceContext::new(&trace_id, &task_id);
+    let audit_status = if rag_ok { "OK" } else { "ERROR" };
+    if let Ok(mut guard) = state.lock() {
+        guard.egress.record_local_allowed();
+        guard.egress.record_local_allowed();
+        guard.append_audit(
+            &ctx,
+            now_ms,
+            "ocr_indexed",
+            format!(
+                "{{\"actor\":\"{}\",\"role\":\"{}\",\"ocr_doc_id\":\"{}\",\"indexed_pages\":{},\"status\":\"{audit_status}\"}}",
+                escape_json(&claims.sub),
+                role_to_str(claims.role),
+                escape_json(&ocr_doc_id),
+                approved_pages_json.len()
+            ),
+        );
+    }
+
+    if rag_ok {
+        HttpResponse::json(200, rag_json)
+    } else {
+        HttpResponse::json(500, rag_json)
     }
 }
 
@@ -2781,8 +4295,12 @@ fn handle_compliance_report(state: &AppState, req: &HttpRequest, now_s: u64) -> 
     let count = state.audit.records().len();
     let head_hash = state.audit.head_hash();
     let ts = format_iso8601_utc(now_s);
+    let audit_err_json = match state.audit_write_error.as_deref() {
+        Some(e) => format!("\"{}\"", escape_json(e)),
+        None => "null".to_string(),
+    };
     let core = format!(
-        "{{\"generated_at\":\"{ts}\",\"generated_by\":\"{}\",\"role\":\"{}\",\"profile_id\":\"{}\",\"backend\":\"{}\",\"zero_egress\":{zero_egress},\"external_calls\":{ext},\"allowed_local_calls\":{allowed},\"blocked_attempts\":{blocked},\"audit_chain_valid\":{chain_valid},\"audit_event_count\":{count},\"audit_head_hash\":\"{}\"}}",
+        "{{\"generated_at\":\"{ts}\",\"generated_by\":\"{}\",\"role\":\"{}\",\"profile_id\":\"{}\",\"backend\":\"{}\",\"zero_egress\":{zero_egress},\"external_calls\":{ext},\"allowed_local_calls\":{allowed},\"blocked_attempts\":{blocked},\"audit_chain_valid\":{chain_valid},\"audit_event_count\":{count},\"audit_head_hash\":\"{}\",\"audit_write_error\":{audit_err_json}}}",
         escape_json(&claims.sub),
         role_to_str(claims.role),
         escape_json(&state.router.profile().profile_id),
@@ -2881,6 +4399,7 @@ pub fn handle_stream_chat(
         pinned_facts_count,
         mem_report,
         claims,
+        worker_bindings,
     ) = {
         let mut guard = match state.lock() {
             Ok(g) => g,
@@ -2974,6 +4493,7 @@ pub fn handle_stream_chat(
         let pinned_facts_count = guard.memory_facts.len();
 
         let ctx = TraceContext::new(&trace_id, &task_id);
+        let worker_bindings = WorkerProfileBindings::from_profile(guard.router.profile());
         let audit_payload = format!(
             "{{\"actor\":\"{}\",\"role\":\"{}\",\"model_role\":\"{}\",\"model_id\":\"{}\",\"conversation_id\":\"{}\",\"stream\":true}}",
             escape_json(&claims.sub),
@@ -3003,6 +4523,7 @@ pub fn handle_stream_chat(
             pinned_facts_count,
             mem_report,
             claims,
+            worker_bindings,
         )
     };
 
@@ -3062,8 +4583,10 @@ pub fn handle_stream_chat(
         return;
     }
 
-    let (kb_overview, kb_context) = if use_kb {
-        let overview_args = build_kb_overview_args(claims.role, kb_department.as_deref());
+    let (kb_overview, kb_context, kb_signals) = if use_kb {
+        let raw_overview_args = build_kb_overview_args(claims.role, kb_department.as_deref());
+        let overview_args =
+            build_chat_rag_args(&raw_overview_args, claims.role, &worker_bindings);
         let (ov_ok, ov_result_json, _ov_artifact) =
             run_python_worker(&trace_id, &task_id, "rag", "kb_overview", &overview_args);
         let overview_text = if ov_ok {
@@ -3075,13 +4598,14 @@ pub fn handle_stream_chat(
         };
 
         let top_k = if is_kb_meta_query(&prompt) { 12 } else { 10 };
-        let kb_args = build_kb_search_args(
+        let raw_kb_args = build_kb_search_args(
             claims.role,
             &prompt,
             top_k,
             kb_department.as_deref(),
             &kb_document_ids,
         );
+        let kb_args = build_chat_rag_args(&raw_kb_args, claims.role, &worker_bindings);
         let (kb_ok, kb_result_json, _kb_artifact) =
             run_python_worker(&trace_id, &task_id, "rag", "hybrid_search", &kb_args);
         let hits_array = if kb_ok {
@@ -3092,22 +4616,15 @@ pub fn handle_stream_chat(
             "[]".to_string()
         };
         let hit_count = count_json_array_items(&hits_array);
-        let search_mode = if kb_ok {
-            extract_json_string(&kb_result_json, "search_mode")
-                .unwrap_or_else(|| "hybrid".to_string())
-        } else {
-            "unavailable".to_string()
-        };
+        let signals = extract_kb_search_signals(kb_ok, &kb_result_json);
+        let citations_payload = format_kb_citations_payload(&hits_array, hit_count, &signals);
         if !write_sse_chunk(
             out,
             &trace_id,
             &task_id,
             &ts,
             "kb_citations",
-            &format!(
-                "{{\"citations\":{hits_array},\"count\":{hit_count},\"search_mode\":\"{}\",\"use_kb\":true}}",
-                escape_json(&search_mode)
-            ),
+            &citations_payload,
         ) {
             return;
         }
@@ -3116,7 +4633,7 @@ pub fn handle_stream_chat(
         } else {
             String::new()
         };
-        (overview_text, ctx_block)
+        (overview_text, ctx_block, signals)
     } else {
         if !write_sse_chunk(
             out,
@@ -3128,7 +4645,7 @@ pub fn handle_stream_chat(
         ) {
             return;
         }
-        (String::new(), String::new())
+        (String::new(), String::new(), KbSearchSignals::disabled())
     };
 
     let mut full_reply = String::new();
@@ -3180,7 +4697,10 @@ pub fn handle_stream_chat(
             let mut msg_items: Vec<String> = Vec::with_capacity(history.len() + 2);
             let mut sys_sections: Vec<String> = Vec::new();
             if use_kb {
-                sys_sections.push(KB_GROUNDING_SYSTEM_PROMPT.to_string());
+                sys_sections.push(build_kb_grounding_system_prompt(None));
+                if let Some(refusal) = kb_abstention_instruction(&kb_signals) {
+                    sys_sections.push(refusal.to_string());
+                }
             }
             if let Some(sys_prefix) =
                 format_memory_system_prefix(pinned_system.as_deref(), &updated_summary)
@@ -3714,9 +5234,151 @@ mod tests {
         assert!(args.starts_with(r#"{"user_role":"engineer","#));
         assert!(args.contains(r#""query":"pump cavitation""#));
         assert!(args.contains(r#""top_k":6"#));
+        assert!(args.contains(r#""min_cosine":0.15"#));
+        assert!(args.contains(r#""min_bm25":1.5"#));
+        assert!(args.contains(r#""rrf_k":60"#));
+        assert!(args.contains(r#""enable_rerank":true"#));
         assert!(args.contains(r#""department":"operations""#));
         assert!(args.contains(r#""document_ids":["doc-1","doc\"2"]"#));
         assert!(!args.contains("admin"));
+    }
+
+    #[test]
+    fn build_chat_rag_args_injects_cuda_bge_m3_profile_bindings() {
+        let cuda_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config/profiles/cuda-24gb.yaml");
+        let cuda = lc_router::load_hardware_profile(&cuda_path).expect("cuda-24gb profile loads");
+        let bindings = WorkerProfileBindings::from_profile(&cuda);
+        let raw_ov = build_kb_overview_args(Role::Engineer, Some("ops"));
+        let injected_ov = build_chat_rag_args(&raw_ov, Role::Engineer, &bindings);
+        assert!(injected_ov.starts_with(r#"{"user_role":"engineer","#));
+        assert!(injected_ov.contains(r#""profile_embed_model":"BAAI/bge-m3""#));
+        assert!(injected_ov.contains(r#""profile_embed_base_url":"http://ocr-gpu:8002""#));
+        assert!(injected_ov.contains(r#""profile_embed_api":"openai""#));
+        assert!(!injected_ov.contains("nomic-embed-text"));
+
+        let raw_search = build_kb_search_args(Role::Admin, "PSV-101", 10, None, &[]);
+        let injected_search = build_chat_rag_args(&raw_search, Role::Admin, &bindings);
+        assert!(injected_search.starts_with(r#"{"user_role":"admin","#));
+        assert!(injected_search.contains(r#""profile_embed_model":"BAAI/bge-m3""#));
+        assert!(injected_search.contains(r#""min_cosine":0.15"#));
+        assert!(injected_search.contains(r#""min_bm25":1.5"#));
+        assert!(injected_search.contains(r#""rrf_k":60"#));
+        assert!(injected_search.contains(r#""enable_rerank":true"#));
+    }
+
+    #[test]
+    fn extract_kb_search_signals_and_abstention_enforce_refusal() {
+        let unavailable = extract_kb_search_signals(false, r#"{"error":"boom"}"#);
+        assert_eq!(unavailable.search_mode, "unavailable");
+        assert!(unavailable.low_confidence);
+        assert_eq!(
+            unavailable.abstention_reason.as_deref(),
+            Some("search_unavailable")
+        );
+        assert_eq!(
+            kb_abstention_instruction(&unavailable),
+            Some(KB_ABSTENTION_INSTRUCTION)
+        );
+        let unavail_payload = format_kb_citations_payload("[]", 0, &unavailable);
+        assert!(unavail_payload.contains(r#""citations":[]"#));
+        assert!(unavail_payload.contains(r#""count":0"#));
+        assert!(unavail_payload.contains(r#""search_mode":"unavailable""#));
+        assert!(unavail_payload.contains(r#""use_kb":true"#));
+        assert!(unavail_payload.contains(r#""low_confidence":true"#));
+        assert!(unavail_payload.contains(r#""abstention_reason":"search_unavailable""#));
+        assert!(unavail_payload.contains(r#""skipped_dim_mismatch":0"#));
+        assert!(unavail_payload.contains(r#""skipped_model_mismatch":0"#));
+
+        let low_conf_json = r#"{"search_mode":"fts5_hybrid","low_confidence":true,"abstention_reason":"below_confidence_threshold","skipped_dim_mismatch":4,"skipped_model_mismatch":7}"#;
+        let low_conf = extract_kb_search_signals(true, low_conf_json);
+        assert_eq!(low_conf.search_mode, "fts5_hybrid");
+        assert!(low_conf.low_confidence);
+        assert_eq!(
+            low_conf.abstention_reason.as_deref(),
+            Some("below_confidence_threshold")
+        );
+        assert_eq!(low_conf.skipped_dim_mismatch, 4);
+        assert_eq!(low_conf.skipped_model_mismatch, 7);
+        assert_eq!(
+            kb_abstention_instruction(&low_conf),
+            Some(KB_ABSTENTION_INSTRUCTION)
+        );
+        let low_payload = format_kb_citations_payload("[{\"chunk_id\":\"c1\"}]", 1, &low_conf);
+        assert!(low_payload.contains(r#""skipped_dim_mismatch":4"#));
+        assert!(low_payload.contains(r#""skipped_model_mismatch":7"#));
+        assert!(low_payload.contains(r#""abstention_reason":"below_confidence_threshold""#));
+
+        let ok_json = r#"{"search_mode":"fts5_hybrid","low_confidence":false,"abstention_reason":null,"skipped_dim_mismatch":1,"skipped_model_mismatch":2}"#;
+        let ok_sig = extract_kb_search_signals(true, ok_json);
+        assert!(!ok_sig.low_confidence);
+        assert!(ok_sig.abstention_reason.is_none());
+        assert_eq!(ok_sig.skipped_dim_mismatch, 1);
+        assert_eq!(ok_sig.skipped_model_mismatch, 2);
+        assert!(kb_abstention_instruction(&ok_sig).is_none());
+        let ok_payload = format_kb_citations_payload("[{\"chunk_id\":\"c1\"}]", 1, &ok_sig);
+        assert!(ok_payload.contains(r#""abstention_reason":null"#));
+
+        let unavail_mode_only = KbSearchSignals {
+            search_mode: "unavailable".to_string(),
+            low_confidence: false,
+            abstention_reason: None,
+            skipped_dim_mismatch: 0,
+            skipped_model_mismatch: 0,
+        };
+        assert_eq!(
+            kb_abstention_instruction(&unavail_mode_only),
+            Some(KB_ABSTENTION_INSTRUCTION)
+        );
+    }
+
+    #[test]
+    fn kb_grounding_system_prompt_is_domain_neutral_and_configurable() {
+        assert!(!KB_GROUNDING_SYSTEM_PROMPT
+            .to_ascii_lowercase()
+            .contains("insurance"));
+        let default_prompt = build_kb_grounding_system_prompt(None);
+        assert!(!default_prompt.to_ascii_lowercase().contains("insurance"));
+        assert!(default_prompt.contains("Cite specific filenames and page numbers"));
+        assert!(default_prompt.contains("[KB_OVERVIEW]"));
+        assert!(default_prompt.contains("[KB_CONTEXT]"));
+
+        let custom_prompt = build_kb_grounding_system_prompt(Some("MRPL Refinery Operations"));
+        assert!(custom_prompt.contains("Active KB domain: MRPL Refinery Operations."));
+    }
+
+    #[test]
+    fn format_kb_context_block_includes_ocr_and_rag_provenance_when_present() {
+        let hits = r#"[{"filename":"pid_101.pdf","page_no":2,"department":"ops","classification":"restricted","chunk_id":"c-09","ocr_engine":"glm-ocr:q8_0","ocr_quality":0.93,"route_tier":"tier_2_ocr","tile_id":"tile-r1-c2","section_path":"Unit-4/PSV-101","blob_sha256":"abc123def456","content":"Set pressure 14.5 bar."}]"#;
+        let block = format_kb_context_block(hits, 2000);
+        assert!(block.contains("ocr_engine=glm-ocr:q8_0"));
+        assert!(block.contains("ocr_quality=0.93"));
+        assert!(block.contains("route_tier=tier_2_ocr"));
+        assert!(block.contains("tile_id=tile-r1-c2"));
+        assert!(block.contains("section_path=Unit-4/PSV-101"));
+        assert!(block.contains("blob_sha256=abc123def456"));
+        assert!(block.contains("Set pressure 14.5 bar."));
+    }
+
+    #[test]
+    fn kb_health_requires_auth_and_normalizes_schema() {
+        let (state, _token) = test_state_and_token(Role::Reviewer);
+        let req = make_req("GET", "/api/kb/health", None, "");
+        let resp = route_request(&state, &req);
+        assert_eq!(resp.status, 401);
+
+        let full = r#"{"total_docs":12,"embedded_docs":10,"degraded_bm25_docs":2,"embedding_models":["BAAI/bge-m3","nomic-embed-text"],"embedding_dims":[1024,768],"model_drift_detected":true,"extra":"ignored"}"#;
+        let norm = normalize_kb_health_json(full);
+        assert_eq!(
+            norm,
+            r#"{"total_docs":12,"embedded_docs":10,"degraded_bm25_docs":2,"embedding_models":["BAAI/bge-m3","nomic-embed-text"],"embedding_dims":[1024,768],"model_drift_detected":true}"#
+        );
+
+        let minimal = normalize_kb_health_json("{}");
+        assert_eq!(
+            minimal,
+            r#"{"total_docs":0,"embedded_docs":0,"degraded_bm25_docs":0,"embedding_models":[],"embedding_dims":[],"model_drift_detected":false}"#
+        );
     }
 
     #[test]
@@ -3813,5 +5475,327 @@ mod tests {
         assert_eq!(url_decode("hello%20world"), "hello world");
         assert_eq!(url_decode("a%2Fb"), "a/b");
         assert_eq!(url_decode("bad%ZZ%2"), "bad%ZZ%2");
+    }
+
+    #[test]
+    fn policy_tool_for_worker_maps_mutating_rag_and_ocr_actions() {
+        assert_eq!(policy_tool_for_worker("rag", "index_doc"), "kb.write");
+        assert_eq!(policy_tool_for_worker("rag", "index_file"), "kb.write");
+        assert_eq!(policy_tool_for_worker("rag", "ingest_folder"), "kb.write");
+        assert_eq!(
+            policy_tool_for_worker("rag", "backfill_embeddings"),
+            "kb.write"
+        );
+        assert_eq!(policy_tool_for_worker("rag", "delete_doc"), "kb.delete");
+        assert_eq!(policy_tool_for_worker("rag", "clear_kb"), "kb.clear");
+        assert_eq!(policy_tool_for_worker("rag", "hybrid_search"), "kb.search");
+        assert_eq!(
+            policy_tool_for_worker("ocr", "submit_page_correction"),
+            "ocr.correct_page"
+        );
+        assert_eq!(policy_tool_for_worker("ocr", "get_ocr_doc"), "ocr.inspect");
+        assert_eq!(
+            policy_tool_for_worker("ocr", "list_review_queue"),
+            "ocr.inspect"
+        );
+        assert_eq!(
+            policy_tool_for_worker("ocr", "plan_pid_tiles"),
+            "pid.tile_image"
+        );
+        assert_eq!(
+            policy_tool_for_worker("ocr", "build_pid_tiles"),
+            "pid.tile_image"
+        );
+        assert_eq!(
+            policy_tool_for_worker("ocr", "extract_document"),
+            "pdf.ocr_page"
+        );
+    }
+
+    #[test]
+    fn inject_worker_args_sets_role_and_profile_models_for_ocr_and_rag() {
+        let metal_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config/profiles/metal-24gb.yaml");
+        let metal = lc_router::load_hardware_profile(&metal_path).unwrap();
+        let bindings = WorkerProfileBindings::from_profile(&metal);
+
+        let ocr_args = inject_worker_args(
+            "ocr",
+            r#"{"user_role":"admin","profile_ocr_model":"spoof","task":"text"}"#,
+            Role::Engineer,
+            &bindings,
+        );
+        assert!(ocr_args.starts_with(r#"{"user_role":"engineer","#));
+        assert!(ocr_args.contains(r#""profile_ocr_model":"glm-ocr:q8_0""#));
+        assert!(ocr_args.contains(r#""profile_vlm_model":"qwen3.5:9b""#));
+        assert!(!ocr_args.contains("spoof"));
+        assert!(ocr_args.contains(r#""task":"text""#));
+
+        let rag_args = inject_worker_args(
+            "rag",
+            r#"{"role":"admin","profile_embed_model":"bad","query":"PSV-101"}"#,
+            Role::Engineer,
+            &bindings,
+        );
+        assert!(rag_args.starts_with(r#"{"user_role":"engineer","#));
+        assert!(rag_args.contains(r#""profile_embed_model":"nomic-embed-text""#));
+        assert!(rag_args.contains(r#""profile_embed_base_url":"http://127.0.0.1:11434""#));
+        assert!(rag_args.contains(r#""profile_embed_api":"ollama""#));
+        assert!(!rag_args.contains("bad"));
+
+        let deliv_args = inject_worker_args(
+            "deliverables",
+            r#"{"role":"admin","title":"SOP"}"#,
+            Role::Engineer,
+            &bindings,
+        );
+        assert!(deliv_args.starts_with(r#"{"user_role":"engineer","#));
+        assert!(!deliv_args.contains("admin"));
+    }
+
+    #[test]
+    fn decision_ask_returns_409_on_workers_run_and_ingest_folder() {
+        let (state, eng_tok) = test_state_and_token(Role::Engineer);
+
+        // Mutating RAG action via /api/workers/run without approval -> 409
+        let rag_req = make_req(
+            "POST",
+            "/api/workers/run",
+            Some(&eng_tok),
+            r#"{"worker":"rag","action":"index_doc","args":{"text":"hello"}}"#,
+        );
+        let rag_resp = route_request(&state, &rag_req);
+        assert_eq!(rag_resp.status, 409);
+        assert!(rag_resp.body.contains("\"error\":\"approval_required\""));
+        assert!(rag_resp.body.contains("\"tool\":\"kb.write\""));
+
+        // Deliverable creation without approval -> 409
+        let deliv_req = make_req(
+            "POST",
+            "/api/workers/run",
+            Some(&eng_tok),
+            r#"{"worker":"deliverables","action":"create_docx","args":{}}"#,
+        );
+        let deliv_resp = route_request(&state, &deliv_req);
+        assert_eq!(deliv_resp.status, 409);
+        assert!(deliv_resp.body.contains("\"tool\":\"docx.create_from_template\""));
+
+        // OCR correction via /api/workers/run without approval -> 409
+        let corr_req = make_req(
+            "POST",
+            "/api/workers/run",
+            Some(&eng_tok),
+            r#"{"worker":"ocr","action":"submit_page_correction","args":{"ocr_doc_id":"d1","page_no":1,"text":"ok"}}"#,
+        );
+        let corr_resp = route_request(&state, &corr_req);
+        assert_eq!(corr_resp.status, 409);
+        assert!(corr_resp.body.contains("\"tool\":\"ocr.correct_page\""));
+
+        // /api/kb/ingest-folder runs lc_policy::evaluate and returns 409 without approval
+        let ingest_req = make_req(
+            "POST",
+            "/api/kb/ingest-folder",
+            Some(&eng_tok),
+            r#"{"folder_path":"/tmp/docs"}"#,
+        );
+        let ingest_resp = route_request(&state, &ingest_req);
+        assert_eq!(ingest_resp.status, 409);
+        assert!(ingest_resp.body.contains("\"error\":\"approval_required\""));
+        assert!(ingest_resp.body.contains("\"tool\":\"kb.write\""));
+    }
+
+    #[test]
+    fn ocr_telemetry_extracted_for_audit() {
+        let resp = r#"{"status":"ok","result":{"engine":"qwen3.5:9b","quality":0.87,"escalated":true,"retries":2,"latency_ms":412}}"#;
+        let tel = format_ocr_telemetry_fields(resp);
+        assert!(tel.contains(r#""engine":"qwen3.5:9b""#));
+        assert!(tel.contains(r#""quality":0.87"#));
+        assert!(tel.contains(r#""escalated":true"#));
+        assert!(tel.contains(r#""retries":2"#));
+        assert!(tel.contains(r#""latency_ms":412"#));
+    }
+
+    #[test]
+    fn parse_http_request_rejects_body_above_70_mib_with_413_status() {
+        let oversized = MAX_HTTP_BODY_BYTES + 1;
+        let raw = format!(
+            "POST /api/ocr/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {oversized}\r\n\r\n"
+        );
+        let mut cursor = std::io::Cursor::new(raw.into_bytes());
+        let err = parse_http_request(&mut cursor).expect_err("must reject >70 MiB body");
+        assert_eq!(http_error_status(&err), 413);
+    }
+
+    #[test]
+    fn ocr_routes_rbac_and_validation() {
+        let (state, rev_tok) = test_state_and_token(Role::Reviewer);
+        let secret = b"test-secret-for-kb-routes-unit-tests".to_vec();
+        let eng_tok = issue_jwt(
+            &JwtClaims::new("eng", Role::Engineer, current_unix_s() + 3600),
+            &secret,
+        )
+        .unwrap();
+
+        // Unauthenticated -> 401
+        assert_eq!(
+            route_request(&state, &make_req("POST", "/api/ocr/jobs", None, "{}")).status,
+            401
+        );
+        assert_eq!(
+            route_request(&state, &make_req("GET", "/api/ocr/jobs/j1", None, "")).status,
+            401
+        );
+
+        // Reviewer blocked on mutations (403)
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req(
+                    "POST",
+                    "/api/ocr/jobs",
+                    Some(&rev_tok),
+                    r#"{"image_b64":"aGVsbG8="}"#
+                )
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req(
+                    "POST",
+                    "/api/ocr/docs/d1/pages/1/correct",
+                    Some(&rev_tok),
+                    r#"{"text":"fixed"}"#
+                )
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req("POST", "/api/ocr/docs/d1/index", Some(&rev_tok), "{}")
+            )
+            .status,
+            403
+        );
+
+        // Engineer missing payload -> 400; missing job -> 404; invalid page_no -> 400
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req("POST", "/api/ocr/jobs", Some(&eng_tok), "{}")
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req("GET", "/api/ocr/jobs/nonexistent", Some(&eng_tok), "")
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            route_request(
+                &state,
+                &make_req(
+                    "POST",
+                    "/api/ocr/docs/d1/pages/0/correct",
+                    Some(&eng_tok),
+                    r#"{"text":"fixed"}"#
+                )
+            )
+            .status,
+            400
+        );
+
+        // Single-active-heavy slot returns 409 when busy
+        state
+            .lock()
+            .unwrap()
+            .ocr_heavy_in_flight
+            .store(true, Ordering::SeqCst);
+        let busy_resp = route_request(
+            &state,
+            &make_req(
+                "POST",
+                "/api/ocr/jobs",
+                Some(&eng_tok),
+                r#"{"image_b64":"aGVsbG8="}"#,
+            ),
+        );
+        assert_eq!(busy_resp.status, 409);
+        assert!(busy_resp.body.contains("\"error\":\"heavy_model_busy\""));
+        state
+            .lock()
+            .unwrap()
+            .ocr_heavy_in_flight
+            .store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn ocr_create_job_returns_202_and_releases_heavy_slot() {
+        let (state, eng_tok) = test_state_and_token(Role::Engineer);
+        let create_resp = route_request(
+            &state,
+            &make_req(
+                "POST",
+                "/api/ocr/jobs",
+                Some(&eng_tok),
+                r#"{"filename":"bad.png","image_b64":"aGVsbG8="}"#,
+            ),
+        );
+        assert_eq!(create_resp.status, 202, "unexpected response: {}", create_resp.body);
+        assert!(create_resp.body.contains("\"status\":\"queued\""));
+        let job_id = extract_json_string(&create_resp.body, "job_id").expect("job_id present");
+
+        // Poll until job exits queued/running (bad magic bytes fail fast in Python).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut final_body = String::new();
+        while Instant::now() < deadline {
+            let poll = route_request(
+                &state,
+                &make_req("GET", &format!("/api/ocr/jobs/{job_id}"), Some(&eng_tok), ""),
+            );
+            assert_eq!(poll.status, 200);
+            final_body = poll.body;
+            let st = extract_json_string(&final_body, "status").unwrap_or_default();
+            if !matches!(st.as_str(), "queued" | "running") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let st = extract_json_string(&final_body, "status").unwrap_or_default();
+        assert!(
+            !matches!(st.as_str(), "queued" | "running"),
+            "OCR job did not complete in time: {final_body}"
+        );
+        assert!(
+            !state.lock().unwrap().ocr_heavy_in_flight.load(Ordering::SeqCst),
+            "heavy slot must be released after job completes"
+        );
+    }
+
+    #[test]
+    fn worker_subprocess_timeout_kills_slow_child() {
+        let rpc = r#"{"trace_id":"t-timeout","task_id":"k-timeout","worker":"sandbox","action":"run_code","args":{"code":"import time\ntime.sleep(5)"}}"#;
+        let t0 = Instant::now();
+        let err = spawn_python_worker_command_with_options(
+            rpc,
+            Duration::from_millis(250),
+            MAX_WORKER_STDOUT_BYTES,
+            None,
+        )
+        .expect_err("slow python worker must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "timeout should kill child promptly, took {:?}",
+            t0.elapsed()
+        );
     }
 }

@@ -11,8 +11,8 @@ import {
   SearchIcon,
   ShieldIcon,
 } from "../components/Icons";
-import { getAuditEvents, getComplianceReport, getHealth } from "../services/api";
-import type { AuditEvent, AuditResponse, HealthResponse, Session } from "../types/api";
+import { getAuditEvents, getComplianceReport, getHealth, type AuditEventWithTimestamp, type AuditResponseWithHealth, type HealthResponseWithAudit } from "../services/api";
+import type { Session } from "../types/api";
 
 interface AuditPageProps {
   session: Session;
@@ -21,7 +21,7 @@ interface AuditPageProps {
 type DecisionFilter = "all" | "ok" | "error" | "logged";
 
 interface ParsedRow {
-  event: AuditEvent;
+  event: AuditEventWithTimestamp;
   index: number;
   seq: string;
   eventType: string;
@@ -36,6 +36,17 @@ interface ParsedRow {
   payload: Record<string, unknown>;
 }
 
+function formatAuditTimestamp(evt: AuditEventWithTimestamp): string {
+  if (typeof evt.timestamp_ms === "number" && Number.isFinite(evt.timestamp_ms) && evt.timestamp_ms > 0) {
+    try {
+      return new Date(evt.timestamp_ms).toISOString();
+    } catch {
+      return String(evt.timestamp_ms);
+    }
+  }
+  return evt.timestamp ? String(evt.timestamp) : "";
+}
+
 function downloadFile(content: string, filename: string, mime: string) {
   const url = URL.createObjectURL(new Blob([content], { type: mime }));
   const a = document.createElement("a");
@@ -47,7 +58,7 @@ function downloadFile(content: string, filename: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
-function parseRow(evt: AuditEvent, idx: number): ParsedRow {
+function parseRow(evt: AuditEventWithTimestamp, idx: number): ParsedRow {
   let payload: Record<string, unknown> = {};
   if (typeof evt.payload === "string") {
     try { payload = JSON.parse(evt.payload) as Record<string, unknown>; } catch { payload = {}; }
@@ -74,7 +85,7 @@ function parseRow(evt: AuditEvent, idx: number): ParsedRow {
     bucket,
     eventHash: String(evt.event_hash || evt.hash || ""),
     prevHash: String(evt.prev_hash || ""),
-    timestamp: evt.timestamp ? String(evt.timestamp) : "",
+    timestamp: formatAuditTimestamp(evt),
     payload,
   };
 }
@@ -134,8 +145,8 @@ function renderJsonNode(value: unknown, indent = 0): ReactNode {
 }
 
 export function AuditPage({ session }: AuditPageProps) {
-  const [data, setData] = useState<AuditResponse | null>(null);
-  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [data, setData] = useState<AuditResponseWithHealth | null>(null);
+  const [health, setHealth] = useState<HealthResponseWithAudit | null>(null);
   const [report, setReport] = useState<{ report: Record<string, unknown>; report_sha256: string } | null>(null);
   const [reportRaw, setReportRaw] = useState(false);
   const [query, setQuery] = useState("");
@@ -235,6 +246,13 @@ export function AuditPage({ session }: AuditPageProps) {
       {error && (
         <div role="alert" className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-[12px] text-[#991b1b]">
           {error}
+        </div>
+      )}
+
+      {(data?.audit_write_error || health?.audit_write_error) && (
+        <div role="alert" className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-[12px] text-[#991b1b]">
+          <strong className="font-semibold">Audit persistence error: </strong>
+          {data?.audit_write_error || health?.audit_write_error}
         </div>
       )}
 

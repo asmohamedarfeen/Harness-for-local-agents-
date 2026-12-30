@@ -35,17 +35,23 @@ Offline verification checklist and benchmark recording template for NVIDIA CUDA 
 
 ## 3. Benchmark Results Template
 
+Run the offline golden OCR & RAG evaluation harness before recording results:
+
+```bash
+python testing/eval/golden_ocr_eval.py --mode offline
+```
+
 Record measured results on target hardware under offline conditions (repeat 3 runs and record median):
 
-| Profile / GPU | Model / Role | `TTFT` (ms) | Decode (`tokens/sec`) | VRAM Swap Latency (ms) | RAG `recall@5` | `external_calls` | Status |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `cuda-8gb` (RTX 4060 8 GB) | `qwen3.5:9b` (`planner`/`coder`, `num_ctx=12288`) | `_TBD_` | `_TBD_` | `_TBD_` | `—` | `0` | Pending |
-| `cuda-8gb` (RTX 4060 8 GB) | `qwen3.5:4b` (`fast`, `think=false`) | `_TBD_` | `_TBD_` | `_TBD_` | `—` | `0` | Pending |
-| `cuda-8gb` (RTX 4060 8 GB) | `glm-ocr:q8_0` (`ocr`) + `nomic-embed-text` | `_TBD_` | `—` | `_TBD_` | `_TBD_` | `0` | Pending |
-| `cuda-48gb` (L40S / A6000 48 GB) | `Qwen/Qwen3-32B-AWQ` (`vLLM V1`, APC on) | `_TBD_` | `_TBD_` | `0` (resident) | `—` | `0` | Pending |
-| `cuda-48gb` (L40S / A6000 48 GB) | `Qwen/Qwen2.5-VL-7B-Instruct-AWQ` + `BAAI/bge-m3` | `_TBD_` | `_TBD_` | `0` (resident) | `_TBD_` | `0` | Pending |
-| `cuda-80gb` (A100 / H100 80 GB) | `Qwen/Qwen3-32B-FP8` (`vLLM V1`, APC on) | `_TBD_` | `_TBD_` | `0` (resident) | `—` | `0` | Pending |
-| `cuda-80gb` (A100 / H100 80 GB) | `Qwen/Qwen2.5-VL-7B-Instruct-FP8` + `BAAI/bge-m3` | `_TBD_` | `_TBD_` | `0` (resident) | `_TBD_` | `0` | Pending |
+| Profile / GPU | Model / Role | `TTFT` (ms) | Decode (`tokens/sec`) | VRAM Swap Latency (ms) | `CER` | `WER` | Tag Recall | Table Retention | RAG `recall@5` | Abstention Acc. | `external_calls` | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `cuda-8gb` (RTX 4060 8 GB) | `qwen3.5:9b` (`planner`/`coder`, `num_ctx=12288`) | `_TBD_` | `_TBD_` | `_TBD_` | `—` | `—` | `—` | `—` | `—` | `—` | `0` | Pending |
+| `cuda-8gb` (RTX 4060 8 GB) | `qwen3.5:4b` (`fast`, `think=false`) | `_TBD_` | `_TBD_` | `_TBD_` | `—` | `—` | `—` | `—` | `—` | `—` | `0` | Pending |
+| `cuda-8gb` (RTX 4060 8 GB) | `glm-ocr:q8_0` (`ocr`) + `nomic-embed-text` | `_TBD_` | `—` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `0` | Pending |
+| `cuda-48gb` (L40S / A6000 48 GB) | `Qwen/Qwen3-32B-AWQ` (`vLLM V1`, APC on) | `_TBD_` | `_TBD_` | `0` (resident) | `—` | `—` | `—` | `—` | `—` | `—` | `0` | Pending |
+| `cuda-48gb` (L40S / A6000 48 GB) | `Qwen/Qwen2.5-VL-7B-Instruct-AWQ` + `BAAI/bge-m3` | `_TBD_` | `_TBD_` | `0` (resident) | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `0` | Pending |
+| `cuda-80gb` (A100 / H100 80 GB) | `Qwen/Qwen3-32B-FP8` (`vLLM V1`, APC on) | `_TBD_` | `_TBD_` | `0` (resident) | `—` | `—` | `—` | `—` | `—` | `—` | `0` | Pending |
+| `cuda-80gb` (A100 / H100 80 GB) | `Qwen/Qwen2.5-VL-7B-Instruct-FP8` + `BAAI/bge-m3` | `_TBD_` | `_TBD_` | `0` (resident) | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `_TBD_` | `0` | Pending |
 
 ---
 

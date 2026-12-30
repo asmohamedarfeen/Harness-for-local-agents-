@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -21,7 +22,13 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SERVER_BINARY = REPO_ROOT / "rust_daemon" / "target" / "debug" / "lc-server"
+SERVER_BINARY = (
+    REPO_ROOT
+    / "rust_daemon"
+    / "target"
+    / "debug"
+    / ("lc-server.exe" if sys.platform == "win32" else "lc-server")
+)
 ADMIN_USER = "admin"
 ADMIN_PASSWORD = "TestAdminPass#123"
 BOB_USER = "bob"
@@ -261,6 +268,139 @@ class ApiContractsTestCase(unittest.TestCase):
         after_hashes = [e.get("event_hash") for e in audit_after.get("events", [])]
         self.assertTrue(all(isinstance(h, str) and len(h) == 64 for h in before_hashes))
         self.assertEqual(after_hashes[: len(before_hashes)], before_hashes)
+
+    def _login(self, username: str, password: str) -> str:
+        status, payload = self._request(
+            "POST",
+            "/api/auth/login",
+            body={"username": username, "password": password},
+        )
+        self.assertEqual(status, 200, f"login failed for {username}: {payload}")
+        token = payload.get("token")
+        self.assertTrue(isinstance(token, str) and len(token) > 10)
+        return str(token)
+
+    def test_ocr_routes_policy_413_and_zero_egress(self) -> None:
+        """Verifies /api/ocr/* contracts, reviewer RBAC, 413 cap, 409 policy ask, and zero egress."""
+        admin_token = self._login(ADMIN_USER, ADMIN_PASSWORD)
+
+        # Create a reviewer user to verify read-only RBAC boundaries.
+        status, created_rev = self._request(
+            "POST",
+            "/api/auth/users",
+            body={
+                "username": "rev_contract",
+                "password": "TestReviewerPass#789",
+                "role": "reviewer",
+            },
+            token=admin_token,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created_rev.get("role"), "reviewer")
+        reviewer_token = self._login("rev_contract", "TestReviewerPass#789")
+
+        # 1. GET /api/health responsive (200) and GET /api/network/status confirms external_calls == 0.
+        status, health = self._request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(health.get("status"), "ok")
+        self.assertEqual(health.get("external_calls"), 0)
+
+        status, net_status = self._request("GET", "/api/network/status", token=admin_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(net_status.get("external_calls"), 0)
+
+        # 2. POST /api/ocr/jobs: 403 for reviewer, 202 Accepted for admin + GET /api/ocr/jobs/:id.
+        import base64
+
+        tiny_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
+        status, rev_job = self._request(
+            "POST",
+            "/api/ocr/jobs",
+            body={"image_b64": tiny_png_b64, "filename": "sample.png"},
+            token=reviewer_token,
+        )
+        self.assertEqual(status, 403, f"expected 403 for reviewer job create, got {status}: {rev_job}")
+
+        status, created_job = self._request(
+            "POST",
+            "/api/ocr/jobs",
+            body={"image_b64": tiny_png_b64, "filename": "sample.png"},
+            token=admin_token,
+        )
+        self.assertEqual(status, 202, f"expected 202 for admin job create, got {status}: {created_job}")
+        job_id = created_job.get("job_id")
+        self.assertTrue(isinstance(job_id, str) and job_id.startswith("ocr-job-"))
+
+        status, fetched_job = self._request(
+            "GET",
+            f"/api/ocr/jobs/{job_id}",
+            token=admin_token,
+        )
+        self.assertEqual(status, 200, f"expected 200 for GET /api/ocr/jobs/{job_id}: {fetched_job}")
+        self.assertEqual(fetched_job.get("job_id"), job_id)
+        self.assertIn(
+            fetched_job.get("status"),
+            {"queued", "running", "completed", "needs_review", "failed"},
+        )
+
+        # 3. GET /api/ocr/review-queue reachable (200) and returns items list.
+        status, queue_resp = self._request("GET", "/api/ocr/review-queue", token=admin_token)
+        self.assertEqual(status, 200, f"expected 200 for review-queue: {queue_resp}")
+        self.assertIsInstance(queue_resp.get("items"), list)
+
+        # 4. POST /api/ocr/docs/:id/pages/:page_no/correct returns 403 for reviewer.
+        status, corr_resp = self._request(
+            "POST",
+            "/api/ocr/docs/d1/pages/1/correct",
+            body={"text": "Valve HCVAA-101 verified OK."},
+            token=reviewer_token,
+        )
+        self.assertEqual(status, 403, f"expected 403 for reviewer correction: {corr_resp}")
+
+        # 5. 409 Conflict (approval_required) on mutating rag.index_doc without approved: true.
+        status, ask_resp = self._request(
+            "POST",
+            "/api/workers/run",
+            body={
+                "worker": "rag",
+                "action": "index_doc",
+                "args": {
+                    "document_id": "contract-doc-1",
+                    "filename": "note.txt",
+                    "text": "Sample unapproved index attempt.",
+                },
+            },
+            token=admin_token,
+        )
+        self.assertEqual(status, 409, f"expected 409 approval_required, got {status}: {ask_resp}")
+        self.assertEqual(ask_resp.get("error"), "approval_required")
+
+        # 6. 413 Payload Too Large when Content-Length > 70 MiB (no need to send full payload).
+        oversized = 70 * 1024 * 1024 + 1024
+        raw_req = (
+            f"POST /api/ocr/jobs HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {admin_token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {oversized}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(raw_req)
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+        self.assertIn("413", raw_resp.splitlines()[0] if raw_resp else "")
+        self.assertIn("Payload Too Large", raw_resp)
+
+        # 7. Final sovereignty check: external_calls remains 0.
+        status, net_after = self._request("GET", "/api/network/status", token=admin_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(net_after.get("external_calls"), 0)
 
 
 if __name__ == "__main__":
