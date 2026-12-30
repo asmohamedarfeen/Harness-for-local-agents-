@@ -104,7 +104,8 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any]:
         )
 
     raw_qa = result.get("qa_verified")
-    qa_verified = bool(raw_qa) if isinstance(raw_qa, bool) else True
+    default_qa = False if worker == "ocr" else True
+    qa_verified = raw_qa if isinstance(raw_qa, bool) else default_qa
 
     response: dict[str, Any] = {
         "trace_id": trace_id,

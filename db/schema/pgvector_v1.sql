@@ -1,5 +1,8 @@
 -- LocalCodex Production Schema (PostgreSQL 16 + pgvector)
--- Target embedding model: nomic-embed-text (768 dimensions)
+-- Embedding dimension parity by hardware profile:
+--   - Ollama profiles (metal-24gb, cuda-8gb): nomic-embed-text -> vector(768) (default below)
+--   - CUDA vLLM/ONNX profiles (cuda-24gb/48gb/80gb): BAAI/bge-m3 -> vector(1024)
+-- See db/README.md for the ALTER/migration step to switch to 1024 dimensions.
 
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -85,6 +88,8 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     page_no INT NOT NULL DEFAULT 1,
     content TEXT NOT NULL,
     tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    embedding_model TEXT NOT NULL DEFAULT 'nomic-embed-text',
+    embedding_dim INT NOT NULL DEFAULT 768,
     embedding vector(768),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

@@ -148,15 +148,15 @@ class OcrServiceTests(unittest.TestCase):
 
         self.assertEqual(
             dispatch_ocr_action("route_page", {"has_selectable_text": True, "avg_confidence": 0.95}),
-            {"engine": "digital", "escalate_vlm": False},
+            {"engine": "digital", "escalate_vlm": False, "qa_verified": True},
         )
         self.assertEqual(
             dispatch_ocr_action("route_page", {"has_selectable_text": False, "avg_confidence": 0.85}),
-            {"engine": "ocr", "escalate_vlm": False},
+            {"engine": "ocr", "escalate_vlm": False, "qa_verified": True},
         )
         self.assertEqual(
             dispatch_ocr_action("route_page", {"has_selectable_text": False, "avg_confidence": 0.65}),
-            {"engine": "vlm", "escalate_vlm": True},
+            {"engine": "vlm", "escalate_vlm": True, "qa_verified": True},
         )
 
         magic_res = dispatch_ocr_action(

@@ -14,7 +14,7 @@ from backend.rag.repository import RagRepository
 from backend.rag.schemas import KbIngestRequest, KbSearchHit, KbSearchQuery
 from backend.rag.store import STOPWORDS
 
-EQUIPMENT_TAG_PATTERN = re.compile(r"\b[A-Z]{2,4}-\d{2,4}[A-Z]?\b")
+from backend.shared.ocr_constants import EQUIPMENT_TAG_PATTERN
 _TOKEN_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 

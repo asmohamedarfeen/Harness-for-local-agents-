@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+
+from backend import worker_runner
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -154,6 +157,57 @@ class TestWorkerRpcRunner(unittest.TestCase):
         self.assertEqual(resp["status"], "error")
         self.assertFalse(resp["qa_verified"])
         self.assertIn("Unsupported worker", resp["error"])
+
+    def test_ocr_missing_qa_verified_fails_closed(self) -> None:
+        with patch.dict(
+            worker_runner._DISPATCHERS,
+            {"ocr": lambda _action, _args: {"pages": []}},
+        ):
+            resp = worker_runner.handle_request(
+                {
+                    "trace_id": "tr-ocr-qa-1",
+                    "task_id": "task-ocr-qa-1",
+                    "worker": "ocr",
+                    "action": "mock_action",
+                    "args": {},
+                }
+            )
+        self.assertEqual(resp["status"], "ok")
+        self.assertFalse(resp["qa_verified"])
+
+    def test_ocr_explicit_qa_verified_true_passes(self) -> None:
+        with patch.dict(
+            worker_runner._DISPATCHERS,
+            {"ocr": lambda _action, _args: {"qa_verified": True, "pages": []}},
+        ):
+            resp = worker_runner.handle_request(
+                {
+                    "trace_id": "tr-ocr-qa-2",
+                    "task_id": "task-ocr-qa-2",
+                    "worker": "ocr",
+                    "action": "mock_action",
+                    "args": {},
+                }
+            )
+        self.assertEqual(resp["status"], "ok")
+        self.assertTrue(resp["qa_verified"])
+
+    def test_ocr_explicit_qa_verified_false_fails(self) -> None:
+        with patch.dict(
+            worker_runner._DISPATCHERS,
+            {"ocr": lambda _action, _args: {"qa_verified": False, "pages": []}},
+        ):
+            resp = worker_runner.handle_request(
+                {
+                    "trace_id": "tr-ocr-qa-3",
+                    "task_id": "task-ocr-qa-3",
+                    "worker": "ocr",
+                    "action": "mock_action",
+                    "args": {},
+                }
+            )
+        self.assertEqual(resp["status"], "ok")
+        self.assertFalse(resp["qa_verified"])
 
 
 if __name__ == "__main__":
