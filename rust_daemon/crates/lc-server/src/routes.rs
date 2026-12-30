@@ -3242,7 +3242,13 @@ fn handle_kb_ingest_folder_unlocked(
     }
 
     let folder_path = match extract_json_string(&req.body, "folder_path") {
-        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        Some(p) if !p.trim().is_empty() => {
+            let trimmed = p.trim();
+            trimmed
+                .strip_prefix(r"\\?\")
+                .unwrap_or(trimmed)
+                .to_string()
+        }
         _ => return HttpResponse::error_json(400, "missing or empty 'folder_path'"),
     };
     let recursive = extract_json_bool(&req.body, "recursive").unwrap_or(true);
@@ -3277,42 +3283,102 @@ fn handle_kb_ingest_folder_unlocked(
     let raw_args = format!("{{{}}}", parts.join(","));
     let args = inject_worker_args("rag", &raw_args, claims.role, &bindings);
     let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
-    let (ok, result_json, _artifact) =
-        run_python_worker(&trace_id, &task_id, "rag", "ingest_folder", &args);
+    let job_id = format!("kb-job-{seq}-{now_ms}");
+    let dept = extract_json_string(&req.body, "department")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "general".to_string());
+    let cls = extract_json_string(&req.body, "classification")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "internal".to_string());
+    let ingest_secs = std::env::var("LC_INGEST_MAX_RUNTIME_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(60, 7200))
+        .unwrap_or(3600);
+    let rpc_req = format!(
+        "{{\"trace_id\":\"{}\",\"task_id\":\"{}\",\"worker\":\"rag\",\"action\":\"ingest_folder\",\"args\":{}}}",
+        escape_json(&trace_id),
+        escape_json(&task_id),
+        args
+    );
 
-    let ctx = TraceContext::new(&trace_id, &task_id);
-    let audit_status = if ok { "OK" } else { "ERROR" };
-    if let Ok(mut guard) = state.lock() {
-        guard.egress.record_local_allowed();
-        guard.append_audit(
-            &ctx,
-            now_ms,
-            "kb_ingest_folder",
-            format!(
-                "{{\"actor\":\"{}\",\"role\":\"{}\",\"folder_path\":\"{}\",\"status\":\"{audit_status}\",\"policy_rule\":\"{}\"}}",
-                escape_json(&claims.sub),
-                role_to_str(claims.role),
-                escape_json(&folder_path),
-                escape_json(outcome.rule_id)
-            ),
-        );
-    }
+    let cancel_flag = match state.lock() {
+        Ok(mut guard) => {
+            let flag = guard.register_cancel_flag(&job_id);
+            let ctx = TraceContext::new(&trace_id, &task_id);
+            guard.append_audit(
+                &ctx,
+                now_ms,
+                "kb_ingest_folder_queued",
+                format!(
+                    "{{\"actor\":\"{}\",\"role\":\"{}\",\"job_id\":\"{}\",\"folder_path\":\"{}\",\"policy_rule\":\"{}\"}}",
+                    escape_json(&claims.sub),
+                    role_to_str(claims.role),
+                    escape_json(&job_id),
+                    escape_json(&folder_path),
+                    escape_json(outcome.rule_id)
+                ),
+            );
+            flag
+        }
+        Err(_) => return HttpResponse::error_json(500, "failed to acquire daemon state lock"),
+    };
 
-    if ok {
-        HttpResponse::json(200, result_json)
-    } else {
-        let lower = result_json.to_lowercase();
-        let status = if lower.contains("invalid")
-            || lower.contains("not found")
-            || lower.contains("does not exist")
-            || lower.contains("required")
-        {
-            400
-        } else {
-            500
+    let state_bg = Arc::clone(state);
+    let job_id_bg = job_id.clone();
+    let trace_id_bg = trace_id.clone();
+    let task_id_bg = task_id.clone();
+    let actor_bg = claims.sub.clone();
+    let role_str_bg = role_to_str(claims.role).to_string();
+    let folder_bg = folder_path.clone();
+    let rule_bg = outcome.rule_id.to_string();
+    std::thread::spawn(move || {
+        let (ok, _body) = match spawn_python_worker_command_with_options(
+            &rpc_req,
+            Duration::from_secs(ingest_secs),
+            MAX_WORKER_STDOUT_BYTES,
+            Some(&cancel_flag),
+        ) {
+            Ok((ok, body)) => (ok, body),
+            Err(err) => (false, format!("{{\"error\":\"{}\"}}", escape_json(&err))),
         };
-        HttpResponse::json(status, result_json)
-    }
+        let done_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(now_ms);
+        let ctx = TraceContext::new(&trace_id_bg, &task_id_bg);
+        let audit_status = if ok { "OK" } else { "ERROR" };
+        if let Ok(mut guard) = state_bg.lock() {
+            guard.remove_cancel_flag(&job_id_bg);
+            guard.egress.record_local_allowed();
+            guard.append_audit(
+                &ctx,
+                done_ms,
+                "kb_ingest_folder",
+                format!(
+                    "{{\"actor\":\"{}\",\"role\":\"{}\",\"job_id\":\"{}\",\"folder_path\":\"{}\",\"status\":\"{audit_status}\",\"policy_rule\":\"{}\"}}",
+                    escape_json(&actor_bg),
+                    escape_json(&role_str_bg),
+                    escape_json(&job_id_bg),
+                    escape_json(&folder_bg),
+                    escape_json(&rule_bg)
+                ),
+            );
+        }
+    });
+
+    HttpResponse::json(
+        202,
+        format!(
+            "{{\"job_id\":\"{}\",\"status\":\"queued\",\"source_path\":\"{}\",\"total_files\":0,\"processed_files\":0,\"indexed_files\":0,\"skipped_files\":0,\"failed_files\":0,\"errors\":[],\"department\":\"{}\",\"classification\":\"{}\",\"created_at\":{now_s},\"updated_at\":{now_s}}}",
+            escape_json(&job_id),
+            escape_json(&folder_path),
+            escape_json(&dept),
+            escape_json(&cls),
+        ),
+    )
 }
 
 fn handle_kb_list_jobs_unlocked(
