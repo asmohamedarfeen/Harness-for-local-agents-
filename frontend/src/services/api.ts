@@ -956,6 +956,29 @@ export function undoWorkspace(
   });
 }
 
+export interface KbDocumentWithMeta extends KbDocument {
+  embedding_dim?: number;
+  embedding_model?: string;
+}
+
+export interface RagHealthReport {
+  total_docs: number;
+  embedded_docs: number;
+  degraded_bm25_docs: number;
+  embedding_models: string[];
+  embedding_dims: number[];
+  model_drift_detected: boolean;
+}
+
+export interface KbCitationsEventPayload {
+  citations?: KbCitation[];
+  search_mode?: string;
+  low_confidence?: boolean;
+  abstention_reason?: string | null;
+  skipped_dim_mismatch?: number;
+  skipped_model_mismatch?: number;
+}
+
 export function listKbDocuments(
   token: string,
   params?: {
@@ -965,7 +988,7 @@ export function listKbDocuments(
     limit?: number;
     offset?: number;
   },
-): Promise<{ documents: KbDocument[]; count: number; total: number }> {
+): Promise<{ documents: KbDocumentWithMeta[]; count: number; total: number }> {
   const qs = new URLSearchParams();
   if (params?.department) qs.set("department", params.department);
   if (params?.classification) qs.set("classification", params.classification);
@@ -973,7 +996,7 @@ export function listKbDocuments(
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
   if (params?.offset !== undefined) qs.set("offset", String(params.offset));
   const query = qs.toString();
-  return request<{ documents: KbDocument[]; count: number; total: number }>(
+  return request<{ documents: KbDocumentWithMeta[]; count: number; total: number }>(
     `/api/kb/documents${query ? `?${query}` : ""}`,
     {
       method: "GET",
@@ -1098,6 +1121,30 @@ export function getKbStats(token: string): Promise<KbStats> {
     method: "GET",
     token,
   });
+}
+
+export function getKbHealth(token: string): Promise<RagHealthReport> {
+  return request<RagHealthReport>("/api/kb/health", {
+    method: "GET",
+    token,
+  });
+}
+
+export function backfillKbEmbeddings(
+  token: string,
+  opts?: { approved?: boolean; confirm_approval?: boolean },
+): Promise<WorkerResponse> {
+  return runWorker(
+    token,
+    {
+      worker: "rag",
+      action: "backfill_embeddings",
+      args: {},
+      approved: opts?.approved ?? true,
+      confirm_approval: opts?.confirm_approval,
+    },
+    { timeoutMs: 300_000 },
+  );
 }
 
 export function createOcrJob(

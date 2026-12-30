@@ -486,7 +486,8 @@ class RagServiceTests(unittest.TestCase):
                 "rrf_k": 60,
             },
         )
-        self.assertEqual(search_res["count"], 2)
+        # Orthogonal zero-cosine noise chunk c1 is excluded by default min_cosine=0.15 floor.
+        self.assertEqual(search_res["count"], 1)
         self.assertEqual(search_res["hits"][0]["chunk_id"], "c2")
 
         with self.assertRaises(ValueError):

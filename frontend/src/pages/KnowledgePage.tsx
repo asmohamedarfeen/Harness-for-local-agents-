@@ -23,8 +23,10 @@ import {
   UploadIcon,
 } from "../components/Icons";
 import {
+  backfillKbEmbeddings,
   clearKnowledgeBase,
   deleteKbDocument,
+  getKbHealth,
   getKbStats,
   ingestKbFolder,
   listKbDocuments,
@@ -32,11 +34,12 @@ import {
   MAX_CLIENT_UPLOAD_BYTES,
   pickKbFolder,
   runWorker,
+  type KbDocumentWithMeta,
+  type RagHealthReport,
 } from "../services/api";
 import type {
   ClassificationLevel,
   KbCitation,
-  KbDocument,
   KbIngestErrorBreakdown,
   KbIngestErrorEntry,
   KbIngestJob,
@@ -398,7 +401,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   const hadActiveJobRef = useRef(false);
 
   // Documents & server-side pagination / filters
-  const [docs, setDocs] = useState<KbDocument[]>([]);
+  const [docs, setDocs] = useState<KbDocumentWithMeta[]>([]);
   const [totalDocs, setTotalDocs] = useState(0);
   const [offset, setOffset] = useState(0);
   const [filterSearch, setFilterSearch] = useState("");
@@ -407,8 +410,11 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   const [filterClassification, setFilterClassification] = useState("");
   const [loadingDocs, setLoadingDocs] = useState(false);
 
-  // Server-side KB stats
+  // Server-side KB stats & RAG health surveillance
   const [kbStats, setKbStats] = useState<KbStats | null>(null);
+  const [ragHealth, setRagHealth] = useState<RagHealthReport | null>(null);
+  const [ragHealthError, setRagHealthError] = useState("");
+  const [backfilling, setBackfilling] = useState(false);
 
   // Bulk folder ingest & live jobs
   const [ingestOpen, setIngestOpen] = useState(true);
@@ -469,6 +475,18 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     }
   }, [session.token]);
 
+  const refreshHealth = useCallback(async () => {
+    try {
+      const h = await getKbHealth(session.token);
+      setRagHealth(h);
+      setRagHealthError("");
+    } catch (err) {
+      setRagHealthError(
+        err instanceof Error ? err.message : "Health check unavailable.",
+      );
+    }
+  }, [session.token]);
+
   const refreshDocs = useCallback(async () => {
     setLoadingDocs(true);
     try {
@@ -503,8 +521,8 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   }, [session.token]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([refreshDocs(), refreshStats(), refreshJobs()]);
-  }, [refreshDocs, refreshStats, refreshJobs]);
+    await Promise.all([refreshDocs(), refreshStats(), refreshHealth(), refreshJobs()]);
+  }, [refreshDocs, refreshStats, refreshHealth, refreshJobs]);
 
   useEffect(() => {
     void refreshDocs();
@@ -512,8 +530,9 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
 
   useEffect(() => {
     void refreshStats();
+    void refreshHealth();
     void refreshJobs();
-  }, [refreshStats, refreshJobs]);
+  }, [refreshStats, refreshHealth, refreshJobs]);
 
   const hasActiveJob = useMemo(
     () => jobs.some((job) => isJobActive(job.status)),
@@ -721,8 +740,61 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         await refreshDocs();
       }
       await refreshStats();
+      await refreshHealth();
     } catch (err) {
       setError(formatApiError(err, "Failed to delete document."));
+    }
+  }
+
+  async function handleBackfillEmbeddings() {
+    if (isReviewer || backfilling) return;
+    setError("");
+    setIndexNote("");
+    setBackfilling(true);
+    try {
+      const res = await backfillKbEmbeddings(session.token, { approved: true });
+      const payload = (res.result ?? {}) as Record<string, unknown>;
+      const embeddedCount =
+        typeof payload.embedded_docs === "number"
+          ? payload.embedded_docs
+          : typeof payload.updated_docs === "number"
+            ? payload.updated_docs
+            : typeof payload.backfilled === "number"
+              ? payload.backfilled
+              : undefined;
+      const chunksCount =
+        typeof payload.embedded_chunks === "number"
+          ? payload.embedded_chunks
+          : typeof payload.chunks_embedded === "number"
+            ? payload.chunks_embedded
+            : undefined;
+      const failedCount =
+        typeof payload.failed_docs === "number"
+          ? payload.failed_docs
+          : typeof payload.failed === "number"
+            ? payload.failed
+            : undefined;
+      const parts: string[] = [];
+      if (embeddedCount !== undefined) parts.push(`${embeddedCount} doc(s) embedded`);
+      if (chunksCount !== undefined) parts.push(`${chunksCount} chunk(s)`);
+      if (failedCount !== undefined && failedCount > 0) parts.push(`${failedCount} failed`);
+      const summary = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+      setIndexNote(`Embedding backfill completed${summary}.`);
+      await refreshAll();
+    } catch (err) {
+      const status =
+        err && typeof err === "object" && "status" in err
+          ? (err as { status?: number }).status
+          : undefined;
+      if (status === 403) {
+        setError("Permission denied (HTTP 403): Admin or engineer role is required to backfill embeddings.");
+      } else if (status === 409) {
+        setError(formatApiError(err, "Embedding backfill requires approval or conflicts with an active operation."));
+      } else {
+        setError(formatApiError(err, "Embedding backfill failed."));
+      }
+    } finally {
+      setBackfilling(false);
     }
   }
 
@@ -855,6 +927,82 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
           </div>
         </div>
       )}
+
+      {/* RAG Health Surveillance Strip */}
+      <section
+        aria-label="RAG health summary"
+        className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-[#e4e4e7] bg-white px-3.5 py-2 text-[11.5px]"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono-data text-[10.5px] font-semibold uppercase tracking-wide text-[#71717a]">
+            RAG Health
+          </span>
+          {ragHealth ? (
+            <>
+              <span className="font-mono-data inline-flex items-center gap-1 rounded border border-[#e4e4e7] bg-[#fafafa] px-2 py-0.5 text-[#27272a] tabular-nums">
+                <span className="text-[#71717a]">Embedded</span>
+                <strong className="font-semibold text-[#166534]">
+                  {ragHealth.embedded_docs}/{ragHealth.total_docs}
+                </strong>
+              </span>
+              <span
+                className={`font-mono-data inline-flex items-center gap-1 rounded border px-2 py-0.5 tabular-nums ${
+                  ragHealth.degraded_bm25_docs > 0
+                    ? "border-[#fde68a] bg-[#fffbeb] text-[#92400e]"
+                    : "border-[#e4e4e7] bg-[#fafafa] text-[#27272a]"
+                }`}
+              >
+                <span>BM25-degraded</span>
+                <strong className="font-semibold">{ragHealth.degraded_bm25_docs}</strong>
+              </span>
+              <span className="font-mono-data inline-flex items-center gap-1 rounded border border-[#e4e4e7] bg-[#fafafa] px-2 py-0.5 text-[#27272a]">
+                <span className="text-[#71717a]">Models</span>
+                <strong className="font-medium text-[#09090b]">
+                  {ragHealth.embedding_models.length > 0
+                    ? ragHealth.embedding_models.join(", ")
+                    : "none"}
+                </strong>
+              </span>
+              <span className="font-mono-data inline-flex items-center gap-1 rounded border border-[#e4e4e7] bg-[#fafafa] px-2 py-0.5 text-[#27272a]">
+                <span className="text-[#71717a]">Dims</span>
+                <strong className="font-medium text-[#09090b]">
+                  {ragHealth.embedding_dims.length > 0
+                    ? ragHealth.embedding_dims.map((d) => `${d}d`).join(", ")
+                    : "—"}
+                </strong>
+              </span>
+              {ragHealth.model_drift_detected && (
+                <Badge tone="yellow" size="sm" dot className="font-mono-data">
+                  Model drift detected
+                </Badge>
+              )}
+              {ragHealth.degraded_bm25_docs > 0 && (
+                <Badge tone="yellow" size="sm" dot className="font-mono-data">
+                  {ragHealth.degraded_bm25_docs} BM25-only
+                </Badge>
+              )}
+            </>
+          ) : ragHealthError ? (
+            <Badge tone="yellow" size="sm" dot className="font-mono-data">
+              Health unavailable
+            </Badge>
+          ) : (
+            <span className="font-mono-data text-[#a1a1aa]">Checking index health…</span>
+          )}
+        </div>
+        {!isReviewer && (
+          <button
+            type="button"
+            onClick={() => void handleBackfillEmbeddings()}
+            disabled={backfilling}
+            className="btn-press btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
+            title="Re-embed unembedded or mismatched documents with the active embedding model"
+          >
+            <RefreshIcon className={`h-3.5 w-3.5 ${backfilling ? "animate-spin" : ""}`} />
+            {backfilling ? "Backfilling…" : "Backfill Embeddings"}
+          </button>
+        )}
+      </section>
 
       {isReviewer && (
         <div className="rounded-md border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]">
@@ -1687,9 +1835,31 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
                         {doc.chunk_count}
                       </td>
                       <td className="whitespace-nowrap px-3.5 py-2.5">
-                        <Badge tone={doc.embedded ? "green" : "neutral"} dot>
-                          {doc.embedded ? "768d" : "BM25"}
-                        </Badge>
+                        {doc.embedded ? (
+                          <span
+                            title={
+                              doc.embedding_model
+                                ? `${doc.embedding_model}${
+                                    typeof doc.embedding_dim === "number" && doc.embedding_dim > 0
+                                      ? ` (${doc.embedding_dim}d)`
+                                      : ""
+                                  }`
+                                : typeof doc.embedding_dim === "number" && doc.embedding_dim > 0
+                                  ? `${doc.embedding_dim}d vector`
+                                  : "Vector embedded"
+                            }
+                          >
+                            <Badge tone="green" dot>
+                              {typeof doc.embedding_dim === "number" && doc.embedding_dim > 0
+                                ? `${doc.embedding_dim}d`
+                                : "Embedded"}
+                            </Badge>
+                          </span>
+                        ) : (
+                          <Badge tone="yellow" dot>
+                            BM25 only
+                          </Badge>
+                        )}
                       </td>
                       <td className="whitespace-nowrap px-3.5 py-2.5">
                         <button

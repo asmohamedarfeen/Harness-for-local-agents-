@@ -4,6 +4,25 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.0] - 2026-12-30
+
+### Added
+- **Zero-Silent-Fallback RAG & ML Optimizations:**
+  - Single-probe circuit breaker on `fetch_local_embeddings_batch` (`backend/rag/store.py`) eliminating the 99-call retry storm during Ollama/vLLM outages; legacy `/api/embeddings` fallback probes once first.
+  - Explicit `degraded_files` / `degraded_docs` / `ingest_status = "indexed_degraded_bm25"` tracking in `backend/rag/ingest_queue.py` whenever `embed=True` and embedding fails (`embedded == False`).
+  - Pure-stdlib deterministic ML cross-feature reranker (`rerank_hits` in `backend/rag/service.py`) combining normalized RRF, term coverage, exact tag boundary match, phrase/bigram proximity, and OCR quality weighting (`enable_rerank=True` default).
+  - Post-generation claim-to-citation verifier (`verify_citations` action in `backend/rag/service.py` + `kb.verify_citations` and `kb.overview` in `lc-agent/src/tools.rs`) returning `{verified, citation_validity_rate, invalid_citations, unsupported_claims}`.
+  - SQL-only `rag_health` action (`backend/rag/store.py` / `service.py`) exposed via unlocked `GET /api/kb/health` in `lc-server` (`routes.rs`) plus **RAG Health** strip and **Backfill Embeddings** button in `KnowledgePage.tsx`.
+  - Unit test suite `testing/backend/unit/test_rag_v43_antifallback.py` (21 tests).
+
+### Fixed
+- **Live Chat Silent Fallback (`rust_daemon/crates/lc-server/src/routes.rs`):** Wired `WorkerProfileBindings` through `inject_worker_args` for both `rag.kb_overview` and `rag.hybrid_search` in live chat (eliminating silent `768d` fallback on CUDA `1024d` `bge-m3`); emitted `low_confidence`, `abstention_reason`, `skipped_dim_mismatch`, and `skipped_model_mismatch` on SSE `kb_citations`; appended strict `KB_ABSTENTION_INSTRUCTION` refusal prompt when `low_confidence || search_mode == "unavailable"`; preserved full OCR/RAG provenance inside `format_kb_context_block`; passed calibrated `min_cosine=0.15`, `min_bm25=1.5`, `rrf_k=60`, `enable_rerank=true` in `build_kb_search_args`.
+- **Domain-Neutral Grounding Prompt:** Replaced hardcoded `"Insurance."` / `"Insurance & Legal."` text in `KB_GROUNDING_SYSTEM_PROMPT` with configurable `LC_KB_DOMAIN_LABEL` (default `"Local Knowledge Base"`).
+- **OCR Quarantine & Extraction Integrity:** `ingest_folder` now enforces OCR quarantine (`review_status in ("quarantined", "rejected")` held instead of silently indexed) and forwards profile OCR/VLM models; stdlib `FlateDecode` PDF fallback joins pages with `\f` and surfaces `extract_engine`; `unpack_vector` guards `math.isfinite`; `_chunk_multipage_text` preserves `tile_segments` on multi-page `\f` docs.
+- **Cosine Floor & Tightened Abstention:** `hybrid_search` excludes `sim < min_cosine` (0.15) noise from `vector_ids` and requires `best_cosine >= min_cosine` OR `best_bm25 >= min_bm25` (1.5) before clearing `low_confidence`.
+- **PgVector RBAC Pre-Filter:** `PgVectorStore` now filters `allowed_roles` inside SQL `WHERE` before `LIMIT` (eliminating post-filter starvation).
+- **Frontend Surveillance Blind Spots:** Removed hardcoded `"768d"` badge in `KnowledgePage.tsx` (displays real dim/model or `"BM25 only"`); removed duplicate RAG health JSX block caught during verification; surfaced `low_confidence`, `abstention_reason`, and mismatch badges in `WorkbenchPage.tsx`.
+
 ## [4.2.0] - 2026-12-30
 
 ### Added

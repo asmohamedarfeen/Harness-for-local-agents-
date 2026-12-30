@@ -88,6 +88,13 @@ export interface WorkbenchPageProps {
   onConversationsChanged?: () => void;
 }
 
+interface ExtendedChatTurn extends ChatTurn {
+  kbLowConfidence?: boolean;
+  kbAbstentionReason?: string | null;
+  kbSkippedDimMismatch?: number;
+  kbSkippedModelMismatch?: number;
+}
+
 interface AttachedImage {
   id: string;
   name: string;
@@ -396,7 +403,7 @@ export function WorkbenchPage({
   const [conversationId, setConversationId] = useState(
     () => readSavedConversationId() || newConversationId(),
   );
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [turns, setTurns] = useState<ExtendedChatTurn[]>([]);
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<TaskMode>("request_review");
   const [agentMode, setAgentMode] = useState(false);
@@ -494,7 +501,7 @@ export function WorkbenchPage({
     (detail: ConversationDetail, closeDrawer: boolean) => {
       setConversationId(detail.id);
       writeSavedConversationId(detail.id);
-      const restoredTurns: ChatTurn[] = (detail.messages ?? []).map((msg, idx) => {
+      const restoredTurns: ExtendedChatTurn[] = (detail.messages ?? []).map((msg, idx) => {
         const role: "user" | "assistant" = msg.role === "user" ? "user" : "assistant";
         const rawContent = typeof msg.content === "string" ? msg.content : "";
         const content =
@@ -1221,10 +1228,43 @@ export function WorkbenchPage({
           : [];
         const searchMode =
           typeof payload.search_mode === "string" ? payload.search_mode : undefined;
+        const lowConfidence = Boolean(payload.low_confidence);
+        const abstentionReason =
+          typeof payload.abstention_reason === "string" && payload.abstention_reason.trim()
+            ? payload.abstention_reason.trim()
+            : null;
+        const skippedDimMismatch =
+          typeof payload.skipped_dim_mismatch === "number" &&
+          Number.isFinite(payload.skipped_dim_mismatch)
+            ? payload.skipped_dim_mismatch
+            : 0;
+        const skippedModelMismatch =
+          typeof payload.skipped_model_mismatch === "number" &&
+          Number.isFinite(payload.skipped_model_mismatch)
+            ? payload.skipped_model_mismatch
+            : 0;
+        const hasWarning =
+          lowConfidence || skippedDimMismatch > 0 || skippedModelMismatch > 0;
+        const warningParts: string[] = [];
+        if (lowConfidence) warningParts.push("low confidence");
+        if (skippedModelMismatch > 0) {
+          warningParts.push(`${skippedModelMismatch} model mismatch`);
+        }
+        if (skippedDimMismatch > 0) {
+          warningParts.push(`${skippedDimMismatch} dim mismatch`);
+        }
         setTurns((prev) =>
           prev.map((t) =>
             t.id === assistantId
-              ? { ...t, kbCitations: citations, kbSearchMode: searchMode }
+              ? {
+                  ...t,
+                  kbCitations: citations,
+                  kbSearchMode: searchMode,
+                  kbLowConfidence: lowConfidence,
+                  kbAbstentionReason: abstentionReason,
+                  kbSkippedDimMismatch: skippedDimMismatch,
+                  kbSkippedModelMismatch: skippedModelMismatch,
+                }
               : t,
           ),
         );
@@ -1237,8 +1277,10 @@ export function WorkbenchPage({
             makeTraceEvent(
               atSec,
               "kb_citations",
-              `${citations.length} hits${searchMode ? ` · ${searchMode}` : ""}`,
-              citations.length > 0 ? "green" : "neutral",
+              `${citations.length} hits${searchMode ? ` · ${searchMode}` : ""}${
+                warningParts.length > 0 ? ` · ${warningParts.join(", ")}` : ""
+              }`,
+              hasWarning ? "yellow" : citations.length > 0 ? "green" : "neutral",
             ),
           ],
         }));
@@ -2370,14 +2412,21 @@ export function WorkbenchPage({
                           aria-hidden="true"
                         />
                       )}
-                      {turn.kbCitations &&
-                        turn.kbCitations.length > 0 &&
+                      {((turn.kbCitations && turn.kbCitations.length > 0) ||
+                        turn.kbLowConfidence ||
+                        (turn.kbSkippedModelMismatch ?? 0) > 0 ||
+                        (turn.kbSkippedDimMismatch ?? 0) > 0) &&
                         (() => {
+                          const allCitations = turn.kbCitations ?? [];
                           const { cited, retrieved } = partitionKbCitations(
-                            turn.kbCitations,
+                            allCitations,
                             turn.content,
                           );
                           const isRetrievedOpen = Boolean(expandedRetrieved[turn.id]);
+                          const skippedModel = turn.kbSkippedModelMismatch ?? 0;
+                          const skippedDim = turn.kbSkippedDimMismatch ?? 0;
+                          const showWarnings =
+                            Boolean(turn.kbLowConfidence) || skippedModel > 0 || skippedDim > 0;
                           const renderChip = (
                             cite: KbCitation,
                             citeIdx: number,
@@ -2416,41 +2465,97 @@ export function WorkbenchPage({
                               aria-label="Knowledge Base citations"
                               className="mt-3 space-y-2 border-t border-[#f4f4f5] pt-2.5"
                             >
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {cited.map((cite, citeIdx) =>
-                                  renderChip(cite, citeIdx, "bg-[#22c55e]", "cited"),
-                                )}
-                                {retrieved.length > 0 && (
-                                  <button
-                                    type="button"
-                                    aria-expanded={isRetrievedOpen}
-                                    onClick={() =>
-                                      setExpandedRetrieved((prev) => ({
-                                        ...prev,
-                                        [turn.id]: !prev[turn.id],
-                                      }))
-                                    }
-                                    className="btn-press inline-flex items-center gap-1.5 rounded-full border border-[#e4e4e7] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#71717a] transition-colors hover:border-[#d4d4d8] hover:bg-[#fafafa] hover:text-[#27272a]"
-                                  >
-                                    <span
-                                      aria-hidden="true"
-                                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#a1a1aa]"
-                                    />
-                                    <span>Retrieved ({retrieved.length}) for context</span>
-                                    {isRetrievedOpen ? (
-                                      <ChevronDownIcon className="h-3 w-3 shrink-0" />
-                                    ) : (
-                                      <ChevronRightIcon className="h-3 w-3 shrink-0" />
-                                    )}
-                                  </button>
-                                )}
-                              </div>
-                              {retrieved.length > 0 && isRetrievedOpen && (
+                              {showWarnings && (
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  {retrieved.map((cite, citeIdx) =>
-                                    renderChip(cite, citeIdx, "bg-[#a1a1aa]", "retrieved"),
+                                  {turn.kbLowConfidence && (
+                                    <span
+                                      title={
+                                        turn.kbAbstentionReason ||
+                                        "Insufficient KB evidence to ground this answer confidently."
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-full border border-[#fde68a] bg-[#fffbeb] px-2.5 py-0.5 text-[11px] font-medium text-[#92400e]"
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]"
+                                      />
+                                      <span>
+                                        Low confidence
+                                        {turn.kbAbstentionReason
+                                          ? ` · ${turn.kbAbstentionReason}`
+                                          : ""}
+                                      </span>
+                                    </span>
+                                  )}
+                                  {skippedModel > 0 && (
+                                    <span
+                                      title="Some vector embeddings were skipped due to embedding model mismatch."
+                                      className="font-mono-data inline-flex items-center gap-1.5 rounded-full border border-[#fde68a] bg-[#fffbeb] px-2.5 py-0.5 text-[11px] font-medium text-[#92400e]"
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]"
+                                      />
+                                      <span>
+                                        {skippedModel} skipped (model mismatch)
+                                      </span>
+                                    </span>
+                                  )}
+                                  {skippedDim > 0 && (
+                                    <span
+                                      title="Some vector embeddings were skipped due to vector dimension mismatch."
+                                      className="font-mono-data inline-flex items-center gap-1.5 rounded-full border border-[#fde68a] bg-[#fffbeb] px-2.5 py-0.5 text-[11px] font-medium text-[#92400e]"
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]"
+                                      />
+                                      <span>
+                                        {skippedDim} skipped (dim mismatch)
+                                      </span>
+                                    </span>
                                   )}
                                 </div>
+                              )}
+                              {allCitations.length > 0 && (
+                                <>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {cited.map((cite, citeIdx) =>
+                                      renderChip(cite, citeIdx, "bg-[#22c55e]", "cited"),
+                                    )}
+                                    {retrieved.length > 0 && (
+                                      <button
+                                        type="button"
+                                        aria-expanded={isRetrievedOpen}
+                                        onClick={() =>
+                                          setExpandedRetrieved((prev) => ({
+                                            ...prev,
+                                            [turn.id]: !prev[turn.id],
+                                          }))
+                                        }
+                                        className="btn-press inline-flex items-center gap-1.5 rounded-full border border-[#e4e4e7] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#71717a] transition-colors hover:border-[#d4d4d8] hover:bg-[#fafafa] hover:text-[#27272a]"
+                                      >
+                                        <span
+                                          aria-hidden="true"
+                                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#a1a1aa]"
+                                        />
+                                        <span>Retrieved ({retrieved.length}) for context</span>
+                                        {isRetrievedOpen ? (
+                                          <ChevronDownIcon className="h-3 w-3 shrink-0" />
+                                        ) : (
+                                          <ChevronRightIcon className="h-3 w-3 shrink-0" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {retrieved.length > 0 && isRetrievedOpen && (
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {retrieved.map((cite, citeIdx) =>
+                                        renderChip(cite, citeIdx, "bg-[#a1a1aa]", "retrieved"),
+                                      )}
+                                    </div>
+                                  )}
+                                </>
                               )}
                             </div>
                           );

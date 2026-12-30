@@ -444,6 +444,9 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
     if req.method == "GET" && req.path == "/api/kb/stats" {
         return handle_kb_stats_unlocked(state, req, now_s).with_cors_origin(cors_origin);
     }
+    if req.method == "GET" && req.path == "/api/kb/health" {
+        return handle_kb_health_unlocked(state, req, now_s).with_cors_origin(cors_origin);
+    }
     if req.method == "DELETE" && req.path == "/api/kb" {
         return handle_kb_clear_unlocked(state, req, now_s, now_ms).with_cors_origin(cors_origin);
     }
@@ -1851,12 +1854,128 @@ fn approval_required_response(tool_name: &str, rule_id: &str, reason: &str) -> H
     )
 }
 
+const DEFAULT_KB_DOMAIN_LABEL: &str = "Local Knowledge Base";
+
 const KB_GROUNDING_SYSTEM_PROMPT: &str = "\
-You are LocalCodex, a sharp enterprise analyst grounded in the user's local Knowledge Base.\n\
+You are LocalCodex, a sharp enterprise analyst grounded in the user's sovereign Knowledge Base.\n\
 ALWAYS read `[KB_OVERVIEW]` first to understand the entire corpus (total documents, chunks, folder categories, and sample filenames) before answering.\n\
 Never generalize the entire Knowledge Base from only 1–2 excerpt snippets. Synthesize across all relevant folder categories and excerpts.\n\
-If the user asks to describe, categorize, or acknowledge what the KB contains (even in one word), give the actual domain label (for example, 'Insurance.' or 'Insurance & Legal.') instead of replying 'Acknowledged.'\n\
+If the user asks to describe, categorize, or acknowledge what the KB contains (even in one word), give the actual domain label grounded in `[KB_OVERVIEW]` instead of replying 'Acknowledged.'\n\
 Cite specific filenames and page numbers when stating facts from `[KB_CONTEXT]`. Clearly distinguish corpus-level overview facts from excerpt-level facts. Never invent facts that are not supported by `[KB_OVERVIEW]` or `[KB_CONTEXT]`.";
+
+const KB_ABSTENTION_INSTRUCTION: &str = "CRITICAL: Retrieved knowledge base evidence is insufficient/unavailable. State clearly that the local knowledge base does not contain verified evidence to answer this question. Do NOT guess or fabricate facts.";
+
+/// Resolves the configured KB domain label from an explicit override, `LC_KB_DOMAIN_LABEL`, or default.
+fn resolve_kb_domain_label(override_label: Option<&str>) -> String {
+    override_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("LC_KB_DOMAIN_LABEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_KB_DOMAIN_LABEL.to_string())
+}
+
+/// Builds the domain-neutral KB grounding system prompt using the resolved domain label.
+fn build_kb_grounding_system_prompt(override_label: Option<&str>) -> String {
+    let label = resolve_kb_domain_label(override_label);
+    format!("Active KB domain: {label}.\n{KB_GROUNDING_SYSTEM_PROMPT}")
+}
+
+/// Signals extracted from a `rag.hybrid_search` response for grounding and SSE transparency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KbSearchSignals {
+    search_mode: String,
+    low_confidence: bool,
+    abstention_reason: Option<String>,
+    skipped_dim_mismatch: u64,
+    skipped_model_mismatch: u64,
+}
+
+impl KbSearchSignals {
+    fn disabled() -> Self {
+        Self {
+            search_mode: "disabled".to_string(),
+            low_confidence: false,
+            abstention_reason: None,
+            skipped_dim_mismatch: 0,
+            skipped_model_mismatch: 0,
+        }
+    }
+}
+
+/// Extracts retrieval confidence and embedding mismatch signals from `rag.hybrid_search` JSON.
+fn extract_kb_search_signals(kb_ok: bool, kb_result_json: &str) -> KbSearchSignals {
+    if !kb_ok {
+        return KbSearchSignals {
+            search_mode: "unavailable".to_string(),
+            low_confidence: true,
+            abstention_reason: Some("search_unavailable".to_string()),
+            skipped_dim_mismatch: 0,
+            skipped_model_mismatch: 0,
+        };
+    }
+    let search_mode = extract_json_string(kb_result_json, "search_mode")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "hybrid".to_string());
+    let low_confidence = extract_json_bool(kb_result_json, "low_confidence").unwrap_or(false);
+    let abstention_reason = extract_json_string(kb_result_json, "abstention_reason")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let skipped_dim_mismatch =
+        extract_json_u64(kb_result_json, "skipped_dim_mismatch").unwrap_or(0);
+    let skipped_model_mismatch =
+        extract_json_u64(kb_result_json, "skipped_model_mismatch").unwrap_or(0);
+    KbSearchSignals {
+        search_mode,
+        low_confidence,
+        abstention_reason,
+        skipped_dim_mismatch,
+        skipped_model_mismatch,
+    }
+}
+
+/// Formats the SSE `kb_citations` event payload while preserving all existing fields.
+fn format_kb_citations_payload(
+    hits_array: &str,
+    hit_count: usize,
+    signals: &KbSearchSignals,
+) -> String {
+    let abstention_json = match &signals.abstention_reason {
+        Some(reason) => format!("\"{}\"", escape_json(reason)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"citations\":{hits_array},\"count\":{hit_count},\"search_mode\":\"{}\",\"use_kb\":true,\"low_confidence\":{},\"abstention_reason\":{abstention_json},\"skipped_dim_mismatch\":{},\"skipped_model_mismatch\":{}}}",
+        escape_json(&signals.search_mode),
+        signals.low_confidence,
+        signals.skipped_dim_mismatch,
+        signals.skipped_model_mismatch
+    )
+}
+
+/// Returns the strict explicit refusal prompt when KB evidence is insufficient or unavailable.
+fn kb_abstention_instruction(signals: &KbSearchSignals) -> Option<&'static str> {
+    if signals.low_confidence || signals.search_mode == "unavailable" {
+        Some(KB_ABSTENTION_INSTRUCTION)
+    } else {
+        None
+    }
+}
+
+/// Injects trusted server role and resolved hardware profile bindings into RAG worker args.
+fn build_chat_rag_args(
+    raw_args_json: &str,
+    role: Role,
+    bindings: &WorkerProfileBindings,
+) -> String {
+    inject_worker_args("rag", raw_args_json, role, bindings)
+}
 
 /// Returns true when the prompt asks about the KB corpus as a whole rather than a narrow fact.
 fn is_kb_meta_query(prompt: &str) -> bool {
@@ -1903,6 +2022,10 @@ fn build_kb_search_args(
         format!("\"user_role\":\"{}\"", role_to_str(role)),
         format!("\"query\":\"{}\"", escape_json(query)),
         format!("\"top_k\":{top_k}"),
+        "\"min_cosine\":0.15".to_string(),
+        "\"min_bm25\":1.5".to_string(),
+        "\"rrf_k\":60".to_string(),
+        "\"enable_rerank\":true".to_string(),
     ];
     if let Some(dept) = department.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("\"department\":\"{}\"", escape_json(dept)));
@@ -1954,6 +2077,25 @@ fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
             .filter(|s| !s.is_empty());
         let chunk_id =
             extract_json_string(obj, "chunk_id").unwrap_or_else(|| "chunk".to_string());
+        let ocr_engine = extract_json_string(obj, "ocr_engine")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ocr_quality = extract_json_number_raw(obj, "ocr_quality")
+            .or_else(|| extract_json_string(obj, "ocr_quality"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let route_tier = extract_json_string(obj, "route_tier")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let tile_id = extract_json_string(obj, "tile_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let section_path = extract_json_string(obj, "section_path")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let blob_sha256 = extract_json_string(obj, "blob_sha256")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let content = extract_json_string(obj, "content")
             .or_else(|| extract_json_string(obj, "text"))
             .or_else(|| extract_json_string(obj, "snippet"))
@@ -1965,6 +2107,24 @@ fn format_kb_context_block(hits_json: &str, max_chars: usize) -> String {
         }
         if let Some(dt) = doc_type {
             meta_parts.push(dt);
+        }
+        if let Some(eng) = ocr_engine {
+            meta_parts.push(format!("ocr_engine={eng}"));
+        }
+        if let Some(qual) = ocr_quality {
+            meta_parts.push(format!("ocr_quality={qual}"));
+        }
+        if let Some(tier) = route_tier {
+            meta_parts.push(format!("route_tier={tier}"));
+        }
+        if let Some(tid) = tile_id {
+            meta_parts.push(format!("tile_id={tid}"));
+        }
+        if let Some(sec) = section_path {
+            meta_parts.push(format!("section_path={sec}"));
+        }
+        if let Some(sha) = blob_sha256 {
+            meta_parts.push(format!("blob_sha256={sha}"));
         }
         meta_parts.push(chunk_id);
         let header_line = format!("[{filename} · p.{page} | {}]", meta_parts.join(" | "));
@@ -3205,6 +3365,45 @@ fn handle_kb_stats_unlocked(
     }
 }
 
+fn normalize_kb_health_json(result_json: &str) -> String {
+    let total_docs = extract_json_u64(result_json, "total_docs").unwrap_or(0);
+    let embedded_docs = extract_json_u64(result_json, "embedded_docs").unwrap_or(0);
+    let degraded_bm25_docs = extract_json_u64(result_json, "degraded_bm25_docs").unwrap_or(0);
+    let embedding_models = extract_json_array_raw(result_json, "embedding_models")
+        .map(|a| compact_json_single_line(&a))
+        .unwrap_or_else(|| "[]".to_string());
+    let embedding_dims = extract_json_array_raw(result_json, "embedding_dims")
+        .map(|a| compact_json_single_line(&a))
+        .unwrap_or_else(|| "[]".to_string());
+    let model_drift_detected =
+        extract_json_bool(result_json, "model_drift_detected").unwrap_or(false);
+    format!(
+        "{{\"total_docs\":{total_docs},\"embedded_docs\":{embedded_docs},\"degraded_bm25_docs\":{degraded_bm25_docs},\"embedding_models\":{embedding_models},\"embedding_dims\":{embedding_dims},\"model_drift_detected\":{model_drift_detected}}}"
+    )
+}
+
+fn handle_kb_health_unlocked(
+    state: &Arc<Mutex<AppState>>,
+    req: &HttpRequest,
+    now_s: u64,
+) -> HttpResponse {
+    let (claims, seq, bindings) = match lock_auth_and_context(state, req, now_s) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let args = inject_worker_args("rag", "{}", claims.role, &bindings);
+    let (trace_id, task_id) = (format!("tr-kb-{seq}"), format!("task-kb-{seq}"));
+    let (ok, result_json, _artifact) =
+        run_python_worker(&trace_id, &task_id, "rag", "rag_health", &args);
+    record_local_egress(state);
+    if ok {
+        HttpResponse::json(200, normalize_kb_health_json(&result_json))
+    } else {
+        HttpResponse::json(500, result_json)
+    }
+}
+
 /// Panic-safe guard that releases the single-active-heavy OCR slot on exit.
 struct HeavySlotGuard {
     slot: Arc<AtomicBool>,
@@ -4067,6 +4266,7 @@ pub fn handle_stream_chat(
         pinned_facts_count,
         mem_report,
         claims,
+        worker_bindings,
     ) = {
         let mut guard = match state.lock() {
             Ok(g) => g,
@@ -4160,6 +4360,7 @@ pub fn handle_stream_chat(
         let pinned_facts_count = guard.memory_facts.len();
 
         let ctx = TraceContext::new(&trace_id, &task_id);
+        let worker_bindings = WorkerProfileBindings::from_profile(guard.router.profile());
         let audit_payload = format!(
             "{{\"actor\":\"{}\",\"role\":\"{}\",\"model_role\":\"{}\",\"model_id\":\"{}\",\"conversation_id\":\"{}\",\"stream\":true}}",
             escape_json(&claims.sub),
@@ -4189,6 +4390,7 @@ pub fn handle_stream_chat(
             pinned_facts_count,
             mem_report,
             claims,
+            worker_bindings,
         )
     };
 
@@ -4248,8 +4450,10 @@ pub fn handle_stream_chat(
         return;
     }
 
-    let (kb_overview, kb_context) = if use_kb {
-        let overview_args = build_kb_overview_args(claims.role, kb_department.as_deref());
+    let (kb_overview, kb_context, kb_signals) = if use_kb {
+        let raw_overview_args = build_kb_overview_args(claims.role, kb_department.as_deref());
+        let overview_args =
+            build_chat_rag_args(&raw_overview_args, claims.role, &worker_bindings);
         let (ov_ok, ov_result_json, _ov_artifact) =
             run_python_worker(&trace_id, &task_id, "rag", "kb_overview", &overview_args);
         let overview_text = if ov_ok {
@@ -4261,13 +4465,14 @@ pub fn handle_stream_chat(
         };
 
         let top_k = if is_kb_meta_query(&prompt) { 12 } else { 10 };
-        let kb_args = build_kb_search_args(
+        let raw_kb_args = build_kb_search_args(
             claims.role,
             &prompt,
             top_k,
             kb_department.as_deref(),
             &kb_document_ids,
         );
+        let kb_args = build_chat_rag_args(&raw_kb_args, claims.role, &worker_bindings);
         let (kb_ok, kb_result_json, _kb_artifact) =
             run_python_worker(&trace_id, &task_id, "rag", "hybrid_search", &kb_args);
         let hits_array = if kb_ok {
@@ -4278,22 +4483,15 @@ pub fn handle_stream_chat(
             "[]".to_string()
         };
         let hit_count = count_json_array_items(&hits_array);
-        let search_mode = if kb_ok {
-            extract_json_string(&kb_result_json, "search_mode")
-                .unwrap_or_else(|| "hybrid".to_string())
-        } else {
-            "unavailable".to_string()
-        };
+        let signals = extract_kb_search_signals(kb_ok, &kb_result_json);
+        let citations_payload = format_kb_citations_payload(&hits_array, hit_count, &signals);
         if !write_sse_chunk(
             out,
             &trace_id,
             &task_id,
             &ts,
             "kb_citations",
-            &format!(
-                "{{\"citations\":{hits_array},\"count\":{hit_count},\"search_mode\":\"{}\",\"use_kb\":true}}",
-                escape_json(&search_mode)
-            ),
+            &citations_payload,
         ) {
             return;
         }
@@ -4302,7 +4500,7 @@ pub fn handle_stream_chat(
         } else {
             String::new()
         };
-        (overview_text, ctx_block)
+        (overview_text, ctx_block, signals)
     } else {
         if !write_sse_chunk(
             out,
@@ -4314,7 +4512,7 @@ pub fn handle_stream_chat(
         ) {
             return;
         }
-        (String::new(), String::new())
+        (String::new(), String::new(), KbSearchSignals::disabled())
     };
 
     let mut full_reply = String::new();
@@ -4366,7 +4564,10 @@ pub fn handle_stream_chat(
             let mut msg_items: Vec<String> = Vec::with_capacity(history.len() + 2);
             let mut sys_sections: Vec<String> = Vec::new();
             if use_kb {
-                sys_sections.push(KB_GROUNDING_SYSTEM_PROMPT.to_string());
+                sys_sections.push(build_kb_grounding_system_prompt(None));
+                if let Some(refusal) = kb_abstention_instruction(&kb_signals) {
+                    sys_sections.push(refusal.to_string());
+                }
             }
             if let Some(sys_prefix) =
                 format_memory_system_prefix(pinned_system.as_deref(), &updated_summary)
@@ -4900,9 +5101,151 @@ mod tests {
         assert!(args.starts_with(r#"{"user_role":"engineer","#));
         assert!(args.contains(r#""query":"pump cavitation""#));
         assert!(args.contains(r#""top_k":6"#));
+        assert!(args.contains(r#""min_cosine":0.15"#));
+        assert!(args.contains(r#""min_bm25":1.5"#));
+        assert!(args.contains(r#""rrf_k":60"#));
+        assert!(args.contains(r#""enable_rerank":true"#));
         assert!(args.contains(r#""department":"operations""#));
         assert!(args.contains(r#""document_ids":["doc-1","doc\"2"]"#));
         assert!(!args.contains("admin"));
+    }
+
+    #[test]
+    fn build_chat_rag_args_injects_cuda_bge_m3_profile_bindings() {
+        let cuda_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config/profiles/cuda-24gb.yaml");
+        let cuda = lc_router::load_hardware_profile(&cuda_path).expect("cuda-24gb profile loads");
+        let bindings = WorkerProfileBindings::from_profile(&cuda);
+        let raw_ov = build_kb_overview_args(Role::Engineer, Some("ops"));
+        let injected_ov = build_chat_rag_args(&raw_ov, Role::Engineer, &bindings);
+        assert!(injected_ov.starts_with(r#"{"user_role":"engineer","#));
+        assert!(injected_ov.contains(r#""profile_embed_model":"BAAI/bge-m3""#));
+        assert!(injected_ov.contains(r#""profile_embed_base_url":"http://ocr-gpu:8002""#));
+        assert!(injected_ov.contains(r#""profile_embed_api":"openai""#));
+        assert!(!injected_ov.contains("nomic-embed-text"));
+
+        let raw_search = build_kb_search_args(Role::Admin, "PSV-101", 10, None, &[]);
+        let injected_search = build_chat_rag_args(&raw_search, Role::Admin, &bindings);
+        assert!(injected_search.starts_with(r#"{"user_role":"admin","#));
+        assert!(injected_search.contains(r#""profile_embed_model":"BAAI/bge-m3""#));
+        assert!(injected_search.contains(r#""min_cosine":0.15"#));
+        assert!(injected_search.contains(r#""min_bm25":1.5"#));
+        assert!(injected_search.contains(r#""rrf_k":60"#));
+        assert!(injected_search.contains(r#""enable_rerank":true"#));
+    }
+
+    #[test]
+    fn extract_kb_search_signals_and_abstention_enforce_refusal() {
+        let unavailable = extract_kb_search_signals(false, r#"{"error":"boom"}"#);
+        assert_eq!(unavailable.search_mode, "unavailable");
+        assert!(unavailable.low_confidence);
+        assert_eq!(
+            unavailable.abstention_reason.as_deref(),
+            Some("search_unavailable")
+        );
+        assert_eq!(
+            kb_abstention_instruction(&unavailable),
+            Some(KB_ABSTENTION_INSTRUCTION)
+        );
+        let unavail_payload = format_kb_citations_payload("[]", 0, &unavailable);
+        assert!(unavail_payload.contains(r#""citations":[]"#));
+        assert!(unavail_payload.contains(r#""count":0"#));
+        assert!(unavail_payload.contains(r#""search_mode":"unavailable""#));
+        assert!(unavail_payload.contains(r#""use_kb":true"#));
+        assert!(unavail_payload.contains(r#""low_confidence":true"#));
+        assert!(unavail_payload.contains(r#""abstention_reason":"search_unavailable""#));
+        assert!(unavail_payload.contains(r#""skipped_dim_mismatch":0"#));
+        assert!(unavail_payload.contains(r#""skipped_model_mismatch":0"#));
+
+        let low_conf_json = r#"{"search_mode":"fts5_hybrid","low_confidence":true,"abstention_reason":"below_confidence_threshold","skipped_dim_mismatch":4,"skipped_model_mismatch":7}"#;
+        let low_conf = extract_kb_search_signals(true, low_conf_json);
+        assert_eq!(low_conf.search_mode, "fts5_hybrid");
+        assert!(low_conf.low_confidence);
+        assert_eq!(
+            low_conf.abstention_reason.as_deref(),
+            Some("below_confidence_threshold")
+        );
+        assert_eq!(low_conf.skipped_dim_mismatch, 4);
+        assert_eq!(low_conf.skipped_model_mismatch, 7);
+        assert_eq!(
+            kb_abstention_instruction(&low_conf),
+            Some(KB_ABSTENTION_INSTRUCTION)
+        );
+        let low_payload = format_kb_citations_payload("[{\"chunk_id\":\"c1\"}]", 1, &low_conf);
+        assert!(low_payload.contains(r#""skipped_dim_mismatch":4"#));
+        assert!(low_payload.contains(r#""skipped_model_mismatch":7"#));
+        assert!(low_payload.contains(r#""abstention_reason":"below_confidence_threshold""#));
+
+        let ok_json = r#"{"search_mode":"fts5_hybrid","low_confidence":false,"abstention_reason":null,"skipped_dim_mismatch":1,"skipped_model_mismatch":2}"#;
+        let ok_sig = extract_kb_search_signals(true, ok_json);
+        assert!(!ok_sig.low_confidence);
+        assert!(ok_sig.abstention_reason.is_none());
+        assert_eq!(ok_sig.skipped_dim_mismatch, 1);
+        assert_eq!(ok_sig.skipped_model_mismatch, 2);
+        assert!(kb_abstention_instruction(&ok_sig).is_none());
+        let ok_payload = format_kb_citations_payload("[{\"chunk_id\":\"c1\"}]", 1, &ok_sig);
+        assert!(ok_payload.contains(r#""abstention_reason":null"#));
+
+        let unavail_mode_only = KbSearchSignals {
+            search_mode: "unavailable".to_string(),
+            low_confidence: false,
+            abstention_reason: None,
+            skipped_dim_mismatch: 0,
+            skipped_model_mismatch: 0,
+        };
+        assert_eq!(
+            kb_abstention_instruction(&unavail_mode_only),
+            Some(KB_ABSTENTION_INSTRUCTION)
+        );
+    }
+
+    #[test]
+    fn kb_grounding_system_prompt_is_domain_neutral_and_configurable() {
+        assert!(!KB_GROUNDING_SYSTEM_PROMPT
+            .to_ascii_lowercase()
+            .contains("insurance"));
+        let default_prompt = build_kb_grounding_system_prompt(None);
+        assert!(!default_prompt.to_ascii_lowercase().contains("insurance"));
+        assert!(default_prompt.contains("Cite specific filenames and page numbers"));
+        assert!(default_prompt.contains("[KB_OVERVIEW]"));
+        assert!(default_prompt.contains("[KB_CONTEXT]"));
+
+        let custom_prompt = build_kb_grounding_system_prompt(Some("MRPL Refinery Operations"));
+        assert!(custom_prompt.contains("Active KB domain: MRPL Refinery Operations."));
+    }
+
+    #[test]
+    fn format_kb_context_block_includes_ocr_and_rag_provenance_when_present() {
+        let hits = r#"[{"filename":"pid_101.pdf","page_no":2,"department":"ops","classification":"restricted","chunk_id":"c-09","ocr_engine":"glm-ocr:q8_0","ocr_quality":0.93,"route_tier":"tier_2_ocr","tile_id":"tile-r1-c2","section_path":"Unit-4/PSV-101","blob_sha256":"abc123def456","content":"Set pressure 14.5 bar."}]"#;
+        let block = format_kb_context_block(hits, 2000);
+        assert!(block.contains("ocr_engine=glm-ocr:q8_0"));
+        assert!(block.contains("ocr_quality=0.93"));
+        assert!(block.contains("route_tier=tier_2_ocr"));
+        assert!(block.contains("tile_id=tile-r1-c2"));
+        assert!(block.contains("section_path=Unit-4/PSV-101"));
+        assert!(block.contains("blob_sha256=abc123def456"));
+        assert!(block.contains("Set pressure 14.5 bar."));
+    }
+
+    #[test]
+    fn kb_health_requires_auth_and_normalizes_schema() {
+        let (state, _token) = test_state_and_token(Role::Reviewer);
+        let req = make_req("GET", "/api/kb/health", None, "");
+        let resp = route_request(&state, &req);
+        assert_eq!(resp.status, 401);
+
+        let full = r#"{"total_docs":12,"embedded_docs":10,"degraded_bm25_docs":2,"embedding_models":["BAAI/bge-m3","nomic-embed-text"],"embedding_dims":[1024,768],"model_drift_detected":true,"extra":"ignored"}"#;
+        let norm = normalize_kb_health_json(full);
+        assert_eq!(
+            norm,
+            r#"{"total_docs":12,"embedded_docs":10,"degraded_bm25_docs":2,"embedding_models":["BAAI/bge-m3","nomic-embed-text"],"embedding_dims":[1024,768],"model_drift_detected":true}"#
+        );
+
+        let minimal = normalize_kb_health_json("{}");
+        assert_eq!(
+            minimal,
+            r#"{"total_docs":0,"embedded_docs":0,"degraded_bm25_docs":0,"embedding_models":[],"embedding_dims":[],"model_drift_detected":false}"#
+        );
     }
 
     #[test]

@@ -275,13 +275,21 @@ def _extract_text_from_pdf_stream(stream_bytes: bytes) -> str:
     return "\n".join(lines)
 
 
+def get_extract_engine(meta: dict[str, Any] | None) -> str:
+    """Return the normalized extraction engine label from an extractor metadata dict."""
+    if not isinstance(meta, dict):
+        return "unknown"
+    engine = meta.get("extract_engine") or meta.get("engine") or meta.get("format")
+    return str(engine).strip() if engine else "unknown"
+
+
 def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
     """Extract selectable text from a PDF offline.
 
     Per PDF spec §7.5.2, accepts a ``%PDF`` header anywhere in the first 1024
     bytes. Tries ``pymupdf``, ``pypdf``, ``pdftotext``, and finally a
     pure-stdlib FlateDecode stream extractor, preserving ``\\f`` page breaks
-    where supported.
+    across all tiers.
     """
     offset = data.find(b"%PDF", 0, 1024)
     if offset < 0:
@@ -318,6 +326,8 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
                     return text, {
                         "format": "pdf",
                         "engine": "pymupdf",
+                        "extract_engine": "pymupdf",
+                        "degraded": False,
                         "pages": len(doc),
                     }
             finally:
@@ -350,6 +360,8 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
                     return text, {
                         "format": "pdf",
                         "engine": "pypdf",
+                        "extract_engine": "pypdf",
+                        "degraded": False,
                         "pages": len(reader.pages),
                     }
             except Exception as exc:
@@ -376,6 +388,8 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
                 return text, {
                     "format": "pdf",
                     "engine": "pdftotext",
+                    "extract_engine": "pdftotext",
+                    "degraded": True,
                     "pages": text.count("\f") + 1,
                 }
         except (OSError, subprocess.SubprocessError) as exc:
@@ -384,7 +398,7 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
             if tmp_path:
                 Path(tmp_path).unlink(missing_ok=True)
 
-    # 4. Pure-stdlib FlateDecode stream fallback
+    # 4. Pure-stdlib FlateDecode stream fallback (join pages with \f)
     parts: list[str] = []
     streams_read = 0
     for m in _PDF_STREAM_RE.finditer(pdf_bytes):
@@ -400,30 +414,41 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
             if extracted.strip():
                 parts.append(extracted.strip())
 
-    text = "\n\n".join(parts).strip()
+    text = "\f".join(parts).strip()
     if not text:
         raise ValueError(
             "No selectable text layer found in PDF (it may be scanned or image-only). "
             "Enable OCR fallback or use OCR Studio to extract scanned pages."
         )
-    return text, {"format": "pdf", "engine": "stdlib", "streams": streams_read}
+    return text, {
+        "format": "pdf",
+        "engine": "stdlib",
+        "extract_engine": "stdlib",
+        "degraded": True,
+        "pages": len(parts),
+        "streams": streams_read,
+    }
 
 
 def extract_text_from_bytes(filename: str, data: bytes) -> tuple[str, dict[str, Any]]:
     """Dispatch extraction by filename extension (100% offline stdlib)."""
     ext = Path(filename).suffix.lower()
     if ext in (".xlsx", ".xlsm"):
-        return extract_xlsx_text(data)
+        text, meta = extract_xlsx_text(data)
+        meta.setdefault("extract_engine", "ooxml_xlsx")
+        return text, meta
     if ext == ".xls":
         raise ValueError(
             "Legacy binary .xls is not supported offline. Re-save as .xlsx or .csv and re-upload."
         )
     if ext == ".docx":
-        return extract_docx_text(data)
+        text, meta = extract_docx_text(data)
+        meta.setdefault("extract_engine", "ooxml_docx")
+        return text, meta
     if ext == ".pdf":
         return extract_pdf_text(data)
 
     text = data.decode("utf-8", errors="replace").strip()
     if not text:
         raise ValueError(f"File '{filename}' is empty or contains no readable text.")
-    return text, {"format": ext.lstrip(".") or "txt"}
+    return text, {"format": ext.lstrip(".") or "txt", "extract_engine": "utf8_text"}

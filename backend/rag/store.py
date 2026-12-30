@@ -186,14 +186,25 @@ def pack_vector(vec: list[float]) -> bytes:
     return struct.pack(f"<{len(validated)}f", *validated)
 
 
-def unpack_vector(blob: bytes) -> list[float]:
-    """Unpack little-endian float32 bytes back into a list of floats."""
+def unpack_vector(blob: bytes) -> list[float] | None:
+    """Unpack little-endian float32 bytes back into a list of finite floats.
+
+    Returns ``[]`` for empty blobs and ``None`` (with stderr warning) if any
+    unpacked value is non-finite (NaN or Inf) to avoid polluting cosine rankings.
+    """
     if not blob:
         return []
     if len(blob) % 4 != 0:
         raise ValueError("Vector blob length must be a multiple of 4 bytes")
     count = len(blob) // 4
-    return list(struct.unpack(f"<{count}f", blob))
+    vals = struct.unpack(f"<{count}f", blob)
+    for v in vals:
+        if not math.isfinite(v):
+            sys.stderr.write(
+                "[rag.store] Rejected non-finite float (NaN/Inf) in unpack_vector\n"
+            )
+            return None
+    return list(vals)
 
 
 def fts5_available(conn: sqlite3.Connection) -> bool:
@@ -430,6 +441,56 @@ def _parse_valid_vector(raw: Any) -> list[float] | None:
         return None
 
 
+def _is_connection_refused_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates a refused connection (fail fast, no retry storm)."""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ConnectionRefusedError):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in {61, 111, 10061}:
+        return True
+    reason_text = str(getattr(exc, "reason", exc)).lower()
+    return "connection refused" in reason_text or "actively refused" in reason_text
+
+
+def _urlopen_json_with_retry_meta(
+    req: urllib.request.Request,
+    *,
+    timeout_s: float,
+    max_retries: int,
+    label: str,
+    fail_fast_on_refused: bool = False,
+) -> tuple[dict[str, Any] | None, int | None, BaseException | None]:
+    retries = max(0, int(max_retries))
+    last_http_status: int | None = None
+    last_exc: BaseException | None = None
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+                data = json.loads(resp.read().decode("utf-8"))
+            return (data if isinstance(data, dict) else None), 200, None
+        except urllib.error.HTTPError as exc:
+            last_http_status = exc.code
+            last_exc = exc
+            sys.stderr.write(
+                f"[rag.store] {label} attempt {attempt + 1}/{retries + 1} HTTP {exc.code}: {exc}\n"
+            )
+            if exc.code in {404, 405}:
+                return None, last_http_status, last_exc
+            if attempt < retries:
+                time.sleep(0.1 * (2 ** attempt))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last_exc = exc
+            sys.stderr.write(
+                f"[rag.store] {label} attempt {attempt + 1}/{retries + 1} failed: {exc}\n"
+            )
+            if fail_fast_on_refused and _is_connection_refused_error(exc):
+                return None, last_http_status, last_exc
+            if attempt < retries:
+                time.sleep(0.1 * (2 ** attempt))
+    return None, last_http_status, last_exc
+
+
 def _urlopen_json_with_retry(
     req: urllib.request.Request,
     *,
@@ -437,19 +498,10 @@ def _urlopen_json_with_retry(
     max_retries: int,
     label: str,
 ) -> dict[str, Any] | None:
-    retries = max(0, int(max_retries))
-    for attempt in range(retries + 1):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
-                data = json.loads(resp.read().decode("utf-8"))
-            return data if isinstance(data, dict) else None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            sys.stderr.write(
-                f"[rag.store] {label} attempt {attempt + 1}/{retries + 1} failed: {exc}\n"
-            )
-            if attempt < retries:
-                time.sleep(0.1 * (2 ** attempt))
-    return None
+    data, _, _ = _urlopen_json_with_retry_meta(
+        req, timeout_s=timeout_s, max_retries=max_retries, label=label
+    )
+    return data
 
 
 def _openai_embeddings_url(base_url: str) -> str:
@@ -539,7 +591,13 @@ def fetch_local_embeddings_batch(
 
     step = max(1, int(batch_size))
     results: list[list[float] | None] = []
+    circuit_open = False
     for start in range(0, len(texts), step):
+        remaining = len(texts) - start
+        if circuit_open:
+            results.extend([None] * min(step, remaining))
+            continue
+
         chunk = [str(t)[:4000] for t in texts[start : start + step]]
         if api == "openai":
             body = json.dumps({"model": resolved_model, "input": chunk}).encode("utf-8")
@@ -549,14 +607,24 @@ def fetch_local_embeddings_batch(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            data = _urlopen_json_with_retry(
+            data, status_code, last_exc = _urlopen_json_with_retry_meta(
                 req,
                 timeout_s=timeout_s,
                 max_retries=max_retries,
                 label="openai /v1/embeddings batch",
+                fail_fast_on_refused=True,
             )
+            if data is None:
+                circuit_open = True
+                sys.stderr.write(
+                    f"[rag.store] Embedding circuit breaker OPEN for {url} ({resolved_model}): "
+                    f"batch probe failed (status={status_code}, err={last_exc}); "
+                    f"skipping {remaining} chunk(s) to prevent retry storm\n"
+                )
+                results.extend([None] * len(chunk))
+                continue
             batch_vecs: list[list[float] | None] = [None] * len(chunk)
-            if data and isinstance(data.get("data"), list):
+            if isinstance(data.get("data"), list):
                 for item in data["data"]:
                     if not isinstance(item, dict):
                         continue
@@ -573,8 +641,12 @@ def fetch_local_embeddings_batch(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        data = _urlopen_json_with_retry(
-            req, timeout_s=timeout_s, max_retries=max_retries, label="ollama /api/embed batch"
+        data, status_code, last_exc = _urlopen_json_with_retry_meta(
+            req,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            label="ollama /api/embed batch",
+            fail_fast_on_refused=True,
         )
         batch_vecs_opt: list[list[float] | None] | None = None
         if data:
@@ -583,8 +655,40 @@ def fetch_local_embeddings_batch(
                 batch_vecs_opt = [_parse_valid_vector(item) for item in raw_list]
 
         if batch_vecs_opt is None:
-            batch_vecs_opt = [
-                fetch_local_embedding(
+            # Trip circuit breaker on transport/outage errors instead of 32x3 retry storm.
+            # Only fall back to legacy /api/embeddings when server responded with HTTP 404/405
+            # or returned a non-matching JSON shape, and probe chunk[0] once first.
+            can_probe_legacy = status_code in {404, 405} or data is not None
+            if not can_probe_legacy:
+                circuit_open = True
+                sys.stderr.write(
+                    f"[rag.store] Embedding circuit breaker OPEN for {url} ({resolved_model}): "
+                    f"batch probe failed (status={status_code}, err={last_exc}); "
+                    f"skipping {remaining} chunk(s) to prevent retry storm\n"
+                )
+                results.extend([None] * len(chunk))
+                continue
+
+            first_vec = fetch_local_embedding(
+                chunk[0],
+                base_url=url,
+                model_id=resolved_model,
+                embed_api=api,
+                timeout_s=timeout_s,
+                max_retries=0,
+            )
+            if first_vec is None:
+                circuit_open = True
+                sys.stderr.write(
+                    f"[rag.store] Embedding circuit breaker OPEN for {url} ({resolved_model}): "
+                    f"legacy /api/embeddings probe failed; skipping {remaining} chunk(s)\n"
+                )
+                results.extend([None] * len(chunk))
+                continue
+
+            batch_vecs_opt = [first_vec]
+            for t in chunk[1:]:
+                vec = fetch_local_embedding(
                     t,
                     base_url=url,
                     model_id=resolved_model,
@@ -592,8 +696,15 @@ def fetch_local_embeddings_batch(
                     timeout_s=timeout_s,
                     max_retries=max_retries,
                 )
-                for t in chunk
-            ]
+                if vec is None:
+                    circuit_open = True
+                    sys.stderr.write(
+                        f"[rag.store] Embedding circuit breaker OPEN mid-batch for {url} "
+                        f"({resolved_model}); skipping remaining chunk(s)\n"
+                    )
+                    batch_vecs_opt.extend([None] * (len(chunk) - len(batch_vecs_opt)))
+                    break
+                batch_vecs_opt.append(vec)
         results.extend(batch_vecs_opt)
     return results
 
@@ -1172,6 +1283,49 @@ def kb_stats(*, role: str = "admin", db_path: str | Path | None = None) -> dict[
     }
 
 
+def rag_health(*, role: str = "admin", db_path: str | Path | None = None) -> dict[str, Any]:
+    """Return embedding health and model-drift diagnostics via pure SQL queries."""
+    resolved = resolve_db_path(db_path)
+    where_sql, params = _build_doc_filter_sql(alias="d", role=role)
+    with _managed_conn(resolved) as conn:
+        doc_row = conn.execute(
+            "SELECT "
+            "COUNT(*), "
+            "COALESCE(SUM(CASE WHEN d.embedded = 1 THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN d.embedded = 0 THEN 1 ELSE 0 END), 0) "
+            f"FROM documents d WHERE {where_sql}",
+            params,
+        ).fetchone()
+        model_rows = conn.execute(
+            "SELECT DISTINCT COALESCE(NULLIF(TRIM(c.embedding_model), ''), 'unknown') AS model "
+            "FROM document_chunks c "
+            "JOIN documents d ON d.id = c.document_id "
+            f"WHERE {where_sql} AND c.embedding_dim > 0 "
+            "ORDER BY model ASC",
+            params,
+        ).fetchall()
+        dim_rows = conn.execute(
+            "SELECT DISTINCT c.embedding_dim AS dim "
+            "FROM document_chunks c "
+            "JOIN documents d ON d.id = c.document_id "
+            f"WHERE {where_sql} AND c.embedding_dim > 0 "
+            "ORDER BY dim ASC",
+            params,
+        ).fetchall()
+
+    embedding_models = [str(r[0]) for r in model_rows if r[0] is not None]
+    embedding_dims = [int(r[0]) for r in dim_rows if r[0] is not None]
+    model_drift_detected = len(embedding_models) > 1 or len(embedding_dims) > 1
+    return {
+        "total_docs": int(doc_row[0]) if doc_row is not None else 0,
+        "embedded_docs": int(doc_row[1]) if doc_row is not None else 0,
+        "degraded_bm25_docs": int(doc_row[2]) if doc_row is not None else 0,
+        "embedding_models": embedding_models,
+        "embedding_dims": embedding_dims,
+        "model_drift_detected": model_drift_detected,
+    }
+
+
 def _compute_common_parent(parents: list[str]) -> str | None:
     unique = sorted(set(parents))
     if len(unique) < 2:
@@ -1405,7 +1559,11 @@ def load_candidate_chunks(
                 vec = unpack_vector(bytes(blob))
             elif emb_raw:
                 parsed = json.loads(emb_raw)
-                vec = [float(x) for x in parsed] if isinstance(parsed, list) else None
+                if isinstance(parsed, list):
+                    cand = [float(x) for x in parsed]
+                    vec = cand if all(math.isfinite(x) for x in cand) else None
+                else:
+                    vec = None
         out.append(
             {
                 "chunk_id": str(r["chunk_id"]),
@@ -1418,7 +1576,11 @@ def load_candidate_chunks(
                 "content": str(r["content"]),
                 "tags": json.loads(r["tags_json"] or "[]"),
                 "embedding": vec,
-                "embedding_dim": int(r["embedding_dim"] or (len(vec) if vec else 0)),
+                "embedding_dim": (
+                    int(r["embedding_dim"] or len(vec))
+                    if (not include_embeddings or vec)
+                    else 0
+                ),
                 "embedding_model": str(r["embedding_model"]) if r["embedding_model"] else None,
                 "ocr_engine": str(r["ocr_engine"]) if r["ocr_engine"] else None,
                 "ocr_quality": float(r["ocr_quality"]) if r["ocr_quality"] is not None else None,

@@ -610,6 +610,238 @@ def _build_hit(
     return hit
 
 
+_CITATION_BRACKET_RE = re.compile(r"\[([^\[\]]+)\](?!\()")
+_CITATION_PAGE_RE = re.compile(
+    r"^(?P<ref>.+?)\s*(?:[\u00b7|,;])\s*(?:p\.?|page)\s*(?P<page>\d+)\s*$",
+    re.IGNORECASE,
+)
+_VERIFY_TAG_RE = re.compile(r"\b[A-Z]{2,5}-\d{2,4}[A-Z]?\b")
+_VERIFY_UNIT_CLAIM_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:"
+    r"barg|bara|bar|psig|psi|kpa|mpa|"
+    r"°\s*c|°\s*f|deg\s*c|deg\s*f|"
+    r"mm/s|m/s|nm3/h|m3/h|kg/h|t/h|lpm|gpm|tpd|"
+    r"kg|mg|tons|tonnes|ton|tonne|"
+    r"mw|kw|kv|hz|rpm|mm|cm|km|ml|nm3|m3|"
+    r"ppm|ppb|pct|%|hrs|hr|hours|hour|mins|min|sec|days|"
+    r"inr|usd|crore|lakh"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def rerank_hits(
+    query: str,
+    hits: list[dict[str, Any]],
+    *,
+    top_k: int | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministic pure-stdlib cross-feature reranker for top-N RRF hits.
+
+    Combines:
+    - Normalized RRF score (0.45)
+    - Exact non-stopword query term coverage ratio (0.25)
+    - Equipment-tag exact boundary match bonus (0.20)
+    - Exact phrase / bigram proximity bonus (0.10)
+    - OCR quality confidence weight (0.65 + 0.35 * ocr_quality when present, else 1.0)
+    Preserves deterministic original order on exact ties.
+    """
+    if len(hits) <= 1:
+        out = [dict(h) for h in hits]
+        if top_k is not None:
+            return out[: max(0, int(top_k))]
+        return out
+
+    q_lower = (query or "").strip().lower()
+    q_tokens_all = _tokenize(q_lower)
+    q_terms = [t for t in q_tokens_all if (len(t) > 1 or t.isdigit()) and t not in STOPWORDS]
+    q_term_set = set(q_terms)
+    q_tags = _extract_query_tags(query or "")
+    q_bigrams = (
+        {(q_terms[i], q_terms[i + 1]) for i in range(len(q_terms) - 1)}
+        if len(q_terms) >= 2
+        else set()
+    )
+    q_phrase = " ".join(q_terms) if len(q_terms) >= 2 else ""
+
+    max_rrf = max((float(h.get("score", 0.0) or 0.0) for h in hits), default=0.0)
+    scored: list[tuple[float, float, int, dict[str, Any]]] = []
+
+    for idx, hit in enumerate(hits):
+        orig_score = float(hit.get("score", 0.0) or 0.0)
+        norm_rrf = (orig_score / max_rrf) if max_rrf > 0.0 else 0.0
+        content = str(hit.get("content", ""))
+        content_lower = content.lower()
+        c_tokens = _tokenize(content_lower)
+        c_token_set = set(c_tokens)
+
+        term_cov = (len(q_term_set & c_token_set) / len(q_term_set)) if q_term_set else 0.0
+
+        if q_tags:
+            chunk_tags_upper = {
+                str(t).upper() for t in (hit.get("tags") or extract_equipment_tags(content))
+            }
+            matched_tags = sum(
+                1 for tag in q_tags if _tag_matches_content(tag, content, chunk_tags_upper)
+            )
+            tag_bonus = matched_tags / len(q_tags)
+        else:
+            tag_bonus = 0.0
+
+        phrase_prox = 0.0
+        if q_phrase:
+            collapsed_content = " ".join(c_tokens)
+            if q_phrase in collapsed_content:
+                phrase_prox = 1.0
+            elif q_bigrams:
+                c_bigrams = {(c_tokens[i], c_tokens[i + 1]) for i in range(len(c_tokens) - 1)}
+                phrase_prox = len(q_bigrams & c_bigrams) / len(q_bigrams)
+
+        base = 0.45 * norm_rrf + 0.25 * term_cov + 0.20 * tag_bonus + 0.10 * phrase_prox
+
+        q_raw = hit.get("ocr_quality")
+        if isinstance(q_raw, (int, float)) and not isinstance(q_raw, bool) and math.isfinite(float(q_raw)):
+            q_val = max(0.0, min(1.0, float(q_raw)))
+            quality_weight = 0.65 + 0.35 * q_val
+        else:
+            quality_weight = 1.0
+
+        rerank_score = round(base * quality_weight, 6)
+        enriched = dict(hit)
+        enriched["rrf_score"] = orig_score
+        enriched["rerank_score"] = rerank_score
+        scored.append((rerank_score, orig_score, idx, enriched))
+
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    reranked = [item[3] for item in scored]
+    if top_k is not None:
+        return reranked[: max(0, int(top_k))]
+    return reranked
+
+
+def _match_citation_hits(
+    citation_text: str,
+    hits: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Map an inline citation string like ``doc.pdf · p.4`` or ``doc_id`` to matching hits."""
+    clean = citation_text.strip()
+    if not clean:
+        return []
+    m = _CITATION_PAGE_RE.match(clean)
+    if m:
+        ref = m.group("ref").strip().lower()
+        page_no = int(m.group("page"))
+        matched: list[dict[str, Any]] = []
+        for h in hits:
+            fname = str(h.get("filename") or "").strip().lower()
+            doc_id = str(h.get("document_id") or "").strip().lower()
+            h_page = int(h.get("page_no", 1) or 1)
+            if h_page == page_no and (ref == fname or ref == doc_id or os.path.basename(fname) == ref):
+                matched.append(h)
+        return matched
+
+    ref_lower = clean.lower()
+    return [
+        h
+        for h in hits
+        if ref_lower
+        in {
+            str(h.get("document_id") or "").strip().lower(),
+            str(h.get("chunk_id") or "").strip().lower(),
+            str(h.get("filename") or "").strip().lower(),
+            os.path.basename(str(h.get("filename") or "").strip().lower()),
+        }
+    ]
+
+
+def _normalize_claim_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _claim_present_in_text(claim: str, hay_texts: list[str], *, is_tag: bool) -> bool:
+    if is_tag:
+        pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(claim)}(?![A-Za-z0-9])", re.IGNORECASE)
+        return any(pat.search(t) for t in hay_texts)
+    norm_claim_nospace = re.sub(r"\s+", "", claim.lower())
+    for t in hay_texts:
+        if norm_claim_nospace in re.sub(r"\s+", "", t.lower()):
+            return True
+    return False
+
+
+def verify_citations(
+    answer_text: str,
+    hits: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify inline ``[filename · p.N]`` / ``[doc_id]`` citations and factual claims against hits."""
+    text = str(answer_text or "")
+    hit_list = list(hits) if isinstance(hits, list) else []
+    all_hit_texts = [str(h.get("content") or "") for h in hit_list]
+
+    invalid_citations: list[str] = []
+    unsupported_claims: list[str] = []
+    seen_invalid: set[str] = set()
+    seen_unsupported: set[str] = set()
+    total_citations = 0
+    valid_citations = 0
+
+    segments = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+    for seg in segments:
+        seg_matched_hits: list[dict[str, Any]] = []
+        seg_had_citation = False
+        for cm in _CITATION_BRACKET_RE.finditer(seg):
+            raw_cite = cm.group(1).strip()
+            if not raw_cite:
+                continue
+            # Skip markdown/checkbox tokens like [x] or [ ]
+            if len(raw_cite) <= 1:
+                continue
+            seg_had_citation = True
+            total_citations += 1
+            matched = _match_citation_hits(raw_cite, hit_list)
+            if matched:
+                valid_citations += 1
+                seg_matched_hits.extend(matched)
+            else:
+                if raw_cite not in seen_invalid:
+                    seen_invalid.add(raw_cite)
+                    invalid_citations.append(raw_cite)
+
+        ref_texts = (
+            [str(h.get("content") or "") for h in seg_matched_hits]
+            if seg_had_citation
+            else all_hit_texts
+        )
+
+        # Strip bracketed citations before extracting factual claims.
+        claim_surface = _CITATION_BRACKET_RE.sub(" ", seg)
+        for tag in _VERIFY_TAG_RE.findall(claim_surface):
+            if not _claim_present_in_text(tag, ref_texts, is_tag=True):
+                if tag not in seen_unsupported:
+                    seen_unsupported.add(tag)
+                    unsupported_claims.append(tag)
+
+        for num_claim in _VERIFY_UNIT_CLAIM_RE.findall(claim_surface):
+            cleaned_claim = _normalize_claim_ws(num_claim)
+            if not _claim_present_in_text(cleaned_claim, ref_texts, is_tag=False):
+                if cleaned_claim not in seen_unsupported:
+                    seen_unsupported.add(cleaned_claim)
+                    unsupported_claims.append(cleaned_claim)
+
+    if total_citations > 0:
+        validity_rate = round(valid_citations / total_citations, 4)
+    else:
+        validity_rate = 0.0 if unsupported_claims else 1.0
+
+    verified = len(invalid_citations) == 0 and len(unsupported_claims) == 0
+    return {
+        "verified": verified,
+        "citation_validity_rate": validity_rate,
+        "invalid_citations": invalid_citations,
+        "unsupported_claims": unsupported_claims,
+    }
+
+
 def _chunk_multipage_text(
     text: str,
     document_id: str,
@@ -621,7 +853,7 @@ def _chunk_multipage_text(
     provenance: dict[str, Any] | None = None,
     tile_segments: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Split text on ``\\f`` form-feed page breaks so multi-page PDFs preserve ``page_no > 1``."""
+    """Split text on ``\\f`` form-feed page breaks preserving ``page_no > 1`` and ``tile_segments``."""
     if "\f" not in text:
         return chunk_document(
             text=text,
@@ -633,21 +865,70 @@ def _chunk_multipage_text(
             provenance=provenance,
             tile_segments=tile_segments,
         )
+
+    valid_segments = (
+        [seg for seg in tile_segments if isinstance(seg, dict)]
+        if isinstance(tile_segments, list)
+        else []
+    )
+    has_page_nos = any(seg.get("page_no") is not None for seg in valid_segments)
+    segments_by_page: dict[int, list[dict[str, Any]]] = {}
+    unnumbered_segments: list[dict[str, Any]] = []
+    if valid_segments:
+        if has_page_nos:
+            for seg in valid_segments:
+                raw_p = seg.get("page_no")
+                p_no = int(raw_p) if raw_p is not None else default_page_no
+                segments_by_page.setdefault(p_no, []).append(seg)
+        else:
+            unnumbered_segments = valid_segments
+
     all_chunks: list[dict[str, Any]] = []
+    emitted_seg_pages: set[int] = set()
+    used_unnumbered = False
+
     for offset, page_text in enumerate(text.split("\f")):
-        if not page_text.strip():
+        cur_page_no = default_page_no + offset
+        page_segs: list[dict[str, Any]] | None = None
+        if has_page_nos and cur_page_no in segments_by_page:
+            page_segs = segments_by_page[cur_page_no]
+            emitted_seg_pages.add(cur_page_no)
+        elif not has_page_nos and unnumbered_segments and not used_unnumbered:
+            page_segs = unnumbered_segments
+            used_unnumbered = True
+
+        if not page_text.strip() and not page_segs:
             continue
         all_chunks.extend(
             chunk_document(
                 text=page_text,
                 document_id=document_id,
-                page_no=default_page_no + offset,
+                page_no=cur_page_no,
                 max_chars=max_chars,
                 filename=filename,
                 overlap_chars=overlap_chars,
                 provenance=provenance,
+                tile_segments=page_segs,
             )
         )
+
+    # Emit any tile_segments targeting page numbers outside the \f split range.
+    if has_page_nos:
+        for p_no in sorted(segments_by_page):
+            if p_no in emitted_seg_pages:
+                continue
+            all_chunks.extend(
+                chunk_document(
+                    text="",
+                    document_id=document_id,
+                    page_no=p_no,
+                    max_chars=max_chars,
+                    filename=filename,
+                    overlap_chars=overlap_chars,
+                    provenance=provenance,
+                    tile_segments=segments_by_page[p_no],
+                )
+            )
     return all_chunks
 
 
@@ -668,6 +949,7 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
         list_documents,
         load_candidate_chunks,
         normalize_role,
+        rag_health,
         resolve_embedding_config,
         upsert_document,
     )
@@ -856,6 +1138,15 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if action == "stats":
         return kb_stats(role=raw_role, db_path=db_path)
 
+    if action == "rag_health":
+        return rag_health(role=raw_role, db_path=db_path)
+
+    if action == "verify_citations":
+        return verify_citations(
+            str(args.get("answer_text", "")),
+            args.get("hits") if isinstance(args.get("hits"), list) else [],
+        )
+
     if action == "kb_overview":
         return kb_overview(
             role=raw_role,
@@ -892,6 +1183,8 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
             profile_embed_model=embed_model,
             profile_embed_base_url=embed_base_url,
             profile_embed_api=embed_api,
+            profile_ocr_model=args.get("profile_ocr_model"),
+            profile_vlm_model=args.get("profile_vlm_model"),
             db_path=db_path,
         )
 
@@ -927,6 +1220,9 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
         top_k = int(args.get("top_k", 8))
         rrf_k = int(args.get("rrf_k", 60))
         min_score = float(args.get("min_score", 0.0))
+        min_cosine = float(args.get("min_cosine", 0.15))
+        min_bm25 = float(args.get("min_bm25", 1.5))
+        enable_rerank = bool(args.get("enable_rerank", True))
         supplied_chunks = args.get("chunks")
         used_fts = False
 
@@ -999,11 +1295,13 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
                     sim = cosine_similarity(q_vec, [float(v) for v in emb])
                     if math.isfinite(sim):
                         vec_scores[cid] = sim
+                # Enforce cosine relevance floor so negative/noise vectors never flood RRF.
                 vector_ids = [
                     cid
-                    for cid, _ in sorted(
+                    for cid, sim in sorted(
                         vec_scores.items(), key=lambda pair: (-pair[1], pair[0])
                     )
+                    if sim >= min_cosine
                 ]
 
         used_vec = bool(vector_ids)
@@ -1057,14 +1355,15 @@ def dispatch_rag_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
             _build_hit(cid, score, by_id[cid], lex_scores, vec_scores)
             for cid, score in selected
         ]
-        min_cosine = float(args.get("min_cosine", 0.20))
-        min_bm25 = float(args.get("min_bm25", 0.0))
+        if enable_rerank and len(hits) > 1:
+            hits = rerank_hits(query, hits, top_k=top_k)
+
         best_bm25 = max(lex_scores.values(), default=0.0)
         best_cosine = max(vec_scores.values(), default=0.0)
         if not hits:
             low_confidence = True
             abstention_reason: str | None = "no_matching_chunks"
-        elif best_bm25 <= min_bm25 and best_cosine < min_cosine:
+        elif best_cosine < min_cosine and best_bm25 < min_bm25:
             low_confidence = True
             abstention_reason = "below_confidence_threshold"
         else:

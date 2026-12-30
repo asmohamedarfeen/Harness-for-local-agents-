@@ -11,6 +11,7 @@ from typing import Any
 from backend.rag.store import (
     _allowed_classifications_for_role,
     normalize_classification,
+    normalize_role,
     role_can_access,
 )
 
@@ -212,9 +213,19 @@ class PgVectorStore:
         """Run RBAC-filtered cosine HNSW vector search with optional lexical filter."""
         if top_k <= 0:
             return []
-        allowed_cls = list(_allowed_classifications_for_role(role))
+        norm_role = normalize_role(role)
+        allowed_cls = list(_allowed_classifications_for_role(norm_role))
         clauses = ["d.classification = ANY(%s)"]
         params: list[Any] = [allowed_cls]
+
+        # Enforce allowed_roles inside SQL WHERE before LIMIT to prevent post-filter starvation.
+        if norm_role != "admin":
+            clauses.append(
+                "(CASE WHEN d.allowed_roles IS NOT NULL AND jsonb_typeof(d.allowed_roles) = 'array' "
+                "THEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(d.allowed_roles) AS ar(val) "
+                "WHERE LOWER(TRIM(ar.val)) = %s) ELSE FALSE END)"
+            )
+            params.append(norm_role)
 
         if department and department.strip():
             clauses.append("d.department = %s")
@@ -240,7 +251,7 @@ class PgVectorStore:
                 "ORDER BY c.embedding <=> %s::vector ASC "
                 "LIMIT %s"
             )
-            exec_params: list[Any] = [vec_lit, *params, vec_lit, max(top_k * 2, top_k)]
+            exec_params: list[Any] = [vec_lit, *params, vec_lit, int(top_k)]
         else:
             sql = (
                 "SELECT c.chunk_id, c.document_id, d.filename, c.page_no, c.content, "
@@ -252,7 +263,7 @@ class PgVectorStore:
                 "ORDER BY score DESC "
                 "LIMIT %s"
             )
-            exec_params = [query, *params, max(top_k * 2, top_k)]
+            exec_params = [query, *params, int(top_k)]
 
         with self._require_connection() as conn:
             with conn.cursor() as cur:
