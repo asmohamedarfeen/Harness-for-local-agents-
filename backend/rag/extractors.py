@@ -10,6 +10,7 @@ import logging
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -302,7 +303,8 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         except ValueError:
             raise
-        except Exception:
+        except Exception as exc:
+            sys.stderr.write(f"[rag.extractors] pymupdf open failed, falling back: {exc}\n")
             doc = None
         if doc is not None:
             try:
@@ -330,7 +332,8 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
     if PdfReader is not None:
         try:
             reader = PdfReader(io.BytesIO(pdf_bytes))
-        except Exception:
+        except Exception as exc:
+            sys.stderr.write(f"[rag.extractors] pypdf open failed, falling back: {exc}\n")
             reader = None
         if reader is not None:
             if reader.is_encrypted:
@@ -350,6 +353,7 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
                         "pages": len(reader.pages),
                     }
             except Exception as exc:
+                sys.stderr.write(f"[rag.extractors] pypdf text extraction failed: {exc}\n")
                 _LOGGER.debug("pypdf text extraction failed: %s", exc)
 
     # 3. pdftotext CLI
@@ -374,8 +378,8 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
                     "engine": "pdftotext",
                     "pages": text.count("\f") + 1,
                 }
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            sys.stderr.write(f"[rag.extractors] pdftotext fallback failed: {exc}\n")
         finally:
             if tmp_path:
                 Path(tmp_path).unlink(missing_ok=True)
@@ -388,9 +392,8 @@ def extract_pdf_text(data: bytes) -> tuple[str, dict[str, Any]]:
         candidate = raw_stream
         try:
             candidate = zlib.decompress(raw_stream)
-        except zlib.error:
-            # Try uncompressed stream content as-is.
-            pass
+        except zlib.error as exc:
+            sys.stderr.write(f"[rag.extractors] zlib stream decompress skipped: {exc}\n")
         if b"BT" in candidate and (b"Tj" in candidate or b"TJ" in candidate):
             streams_read += 1
             extracted = _extract_text_from_pdf_stream(candidate)

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -264,6 +265,151 @@ class OcrServiceTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 dispatch_ocr_action("extract_document", {"image_b64": png_b64})
         self.assertIn("non-loopback", str(ctx.exception))
+
+    def test_validate_upload_header_accepts_heic_and_webp(self) -> None:
+        heic_bytes = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"
+        heif_bytes = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00"
+        webp_bytes = b"RIFF\x24\x00\x00\x00WEBPVP8 "
+        self.assertEqual(validate_upload_header(heic_bytes, "photo.heic"), "image/heic")
+        self.assertEqual(validate_upload_header(heif_bytes, "photo.heif"), "image/heic")
+        self.assertEqual(validate_upload_header(webp_bytes, "scan.webp"), "image/webp")
+        with self.assertRaises(ValueError):
+            validate_upload_header(heic_bytes, "spoof.pdf")
+        with self.assertRaises(ValueError):
+            validate_upload_header(webp_bytes, "spoof.png")
+
+    def test_extract_document_and_inspect_pdf_validate_magic_bytes(self) -> None:
+        bad_b64 = base64.b64encode(b"not an image").decode("ascii")
+        with self.assertRaises(ValueError):
+            dispatch_ocr_action("extract_document", {"image_b64": bad_b64, "filename": "fake.png"})
+        with self.assertRaises(ValueError):
+            dispatch_ocr_action("inspect_pdf", {"pdf_b64": bad_b64, "filename": "fake.pdf"})
+
+    def test_keep_best_escalation_blocks_vlm_downgrade(self) -> None:
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        calls: list[str] = []
+
+        def fake_vision(
+            image_b64: str,
+            prompt: str,
+            model_id: str,
+            base_url: str | None = None,
+            timeout_s: int = 180,
+        ) -> dict[str, object]:
+            calls.append(model_id)
+            if model_id == "custom-ocr":
+                # Clean but slightly below 0.80 threshold (e.g. a couple replacement chars).
+                return {"response": "Valve HCVAA-101 PT-101 inspection report \ufffd\ufffd\ufffd", "eval_count": 10}
+            # VLM hallucinates badly -> lower quality score.
+            return {"response": "\ufffd\ufffd\x00\x01###$$$", "eval_count": 20}
+
+        with mock.patch("backend.ocr.service.call_local_ollama_vision", side_effect=fake_vision):
+            res = dispatch_ocr_action(
+                "extract_document",
+                {
+                    "image_b64": png_b64,
+                    "profile_ocr_model": "custom-ocr",
+                    "profile_vlm_model": "custom-vlm",
+                    "threshold": 0.90,
+                },
+            )
+
+        self.assertEqual(calls, ["custom-ocr", "custom-vlm"])
+        self.assertTrue(res["escalated"])
+        # Must keep higher-scoring cheap OCR output, NOT downgraded VLM text.
+        self.assertEqual(res["model"], "custom-ocr")
+        self.assertEqual(res["engine"], "glm-ocr")
+        self.assertIn("HCVAA-101", res["text"])
+        self.assertFalse(res["qa_verified"])
+        self.assertEqual(res["review_status"], "quarantined")
+        self.assertIn("latency_ms", res)
+        self.assertEqual(res["retries"], 0)
+
+    def test_extract_document_retries_transient_errors(self) -> None:
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        attempts = {"count": 0}
+
+        def flaky_vision(**kwargs: object) -> dict[str, object]:
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise urllib.error.URLError("temporary loopback reset")
+            return {"response": "Valve PT-101 OK after retry.", "eval_count": 8}
+
+        with (
+            mock.patch("backend.ocr.service.call_local_ollama_vision", side_effect=flaky_vision),
+            mock.patch("backend.ocr.service.time.sleep") as mock_sleep,
+        ):
+            res = dispatch_ocr_action(
+                "extract_document",
+                {"image_b64": png_b64, "max_retries": 2},
+            )
+
+        self.assertEqual(attempts["count"], 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual(res["retries"], 2)
+        self.assertTrue(res["qa_verified"])
+        self.assertEqual(res["review_status"], "auto_pass")
+
+    def test_inspect_pdf_native_text_skips_ollama_and_tracks_truncation(self) -> None:
+        pdf_b64 = base64.b64encode(b"%PDF-1.7\n").decode("ascii")
+        native_pages = [
+            "Page one digital text for pump PT-101 operating pressure normal.",
+            "Page two digital text for valve HCVAA-102 calibration record.",
+            "Page three digital text for tank TK-301 level transmitter check.",
+            "Page four digital text for compressor CP-401 seal gas pressure.",
+        ]
+        with (
+            mock.patch("backend.ocr.service._extract_native_pdf_text", return_value=native_pages),
+            mock.patch("backend.ocr.service.call_local_ollama_vision") as mock_ollama,
+        ):
+            all_res = dispatch_ocr_action("inspect_pdf", {"pdf_b64": pdf_b64})
+            capped_res = dispatch_ocr_action("inspect_pdf", {"pdf_b64": pdf_b64, "max_pages": 2})
+
+        mock_ollama.assert_not_called()
+        self.assertEqual(all_res["page_count"], 4)
+        self.assertEqual(all_res["total_pages"], 4)
+        self.assertFalse(all_res["truncated"])
+        self.assertTrue(all_res["qa_verified"])
+        self.assertEqual(all_res["pages"][0]["route_tier"], "digital")
+        self.assertIn("HCVAA-102", all_res["tags"])
+
+        self.assertEqual(capped_res["page_count"], 2)
+        self.assertEqual(capped_res["total_pages"], 4)
+        self.assertTrue(capped_res["truncated"])
+        self.assertTrue(capped_res["qa_verified"])
+
+    def test_dispatch_build_pid_tiles_action(self) -> None:
+        class _FakeImage:
+            size = (2048, 1024)
+
+            def __enter__(self) -> "_FakeImage":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def crop(self, box: tuple[int, int, int, int]) -> "_FakeImage":
+                return self
+
+            def save(self, path: Path, format: str = "PNG") -> None:
+                path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        fake_pil = types.ModuleType("PIL")
+        fake_pil_image = types.ModuleType("PIL.Image")
+        fake_pil_image.open = lambda _path: _FakeImage()  # type: ignore[attr-defined]
+        fake_pil.Image = fake_pil_image  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "pid.png"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+            with mock.patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_pil_image}):
+                res = dispatch_ocr_action(
+                    "build_pid_tiles",
+                    {"image_path": str(img_path), "tile_size": 1024, "overlap_ratio": 0.15},
+                )
+        self.assertTrue(res["qa_verified"])
+        self.assertGreaterEqual(res["count"], 2)
+        self.assertEqual(len(res["tiles"]), res["count"])
 
 
 class RagServiceTests(unittest.TestCase):

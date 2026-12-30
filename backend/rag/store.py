@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import struct
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -20,6 +22,11 @@ from backend.shared.utils import is_allowed_local_url
 _DEFAULT_DB_PATH = Path("data") / "localcodex.db"
 _DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 _DEFAULT_EMBED_MODEL = "nomic-embed-text"
+_DEFAULT_EMBED_API = "ollama"
+_BLOCKED_REVIEW_STATUSES: frozenset[str] = frozenset({"quarantined", "rejected"})
+
+_INITIALIZED_DBS: dict[str, tuple[int, int]] = {}
+_FTS5_SUPPORTED: bool | None = None
 
 _VALID_CLASSIFICATIONS: frozenset[str] = frozenset(
     {"public", "internal", "confidential", "restricted"}
@@ -51,11 +58,21 @@ _DOCUMENT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("allowed_roles_json", 'TEXT NOT NULL DEFAULT \'["admin","engineer","reviewer"]\''),
     ("source_path", "TEXT NOT NULL DEFAULT ''"),
     ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("ocr_doc_id", "TEXT"),
+    ("blob_sha256", "TEXT"),
 )
 
 _CHUNK_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("embedding_blob", "BLOB"),
     ("embedding_dim", "INTEGER NOT NULL DEFAULT 0"),
+    ("embedding_model", "TEXT"),
+    ("ocr_engine", "TEXT"),
+    ("ocr_quality", "REAL"),
+    ("route_tier", "TEXT"),
+    ("review_status", "TEXT"),
+    ("section_path", "TEXT"),
+    ("tile_id", "TEXT"),
+    ("bbox_json", "TEXT"),
 )
 
 
@@ -146,11 +163,27 @@ def _allowed_classifications_for_role(role: str) -> tuple[str, ...]:
     return ("public",)
 
 
+def _validate_vector(vec: list[float]) -> list[float]:
+    """Validate that a vector contains only finite floats and has positive L2 norm."""
+    out: list[float] = []
+    norm_sq = 0.0
+    for item in vec:
+        val = float(item)
+        if not math.isfinite(val):
+            raise ValueError("Vector contains non-finite value (NaN or Inf)")
+        out.append(val)
+        norm_sq += val * val
+    if norm_sq <= 0.0 or not math.isfinite(norm_sq):
+        raise ValueError("Vector must have positive finite L2 norm")
+    return out
+
+
 def pack_vector(vec: list[float]) -> bytes:
-    """Pack a list of floats into little-endian float32 bytes."""
+    """Pack a finite, non-zero-norm list of floats into little-endian float32 bytes."""
     if not vec:
         return b""
-    return struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))
+    validated = _validate_vector(vec)
+    return struct.pack(f"<{len(validated)}f", *validated)
 
 
 def unpack_vector(blob: bytes) -> list[float]:
@@ -164,15 +197,21 @@ def unpack_vector(blob: bytes) -> list[float]:
 
 
 def fts5_available(conn: sqlite3.Connection) -> bool:
-    """Safely probe whether this SQLite runtime supports FTS5 virtual tables."""
+    """Safely probe (and cache per process) whether this SQLite runtime supports FTS5."""
+    global _FTS5_SUPPORTED
+    if _FTS5_SUPPORTED is not None:
+        return _FTS5_SUPPORTED
     try:
         opts = conn.execute("PRAGMA compile_options").fetchall()
         if any(str(row[0]).upper() == "ENABLE_FTS5" for row in opts):
+            _FTS5_SUPPORTED = True
             return True
         conn.execute("CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(x)")
         conn.execute("DROP TABLE temp._fts5_probe")
+        _FTS5_SUPPORTED = True
         return True
     except sqlite3.OperationalError:
+        _FTS5_SUPPORTED = False
         return False
 
 
@@ -235,12 +274,33 @@ def _ensure_fts5(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def _db_file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return (int(st.st_ino), int(st.st_ctime_ns))
+
+
 def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(resolve_db_path(db_path)))
+    resolved = resolve_db_path(db_path)
+    resolved_key = str(resolved.resolve(strict=False))
+    sig_before = _db_file_sig(resolved)
+    needs_init = sig_before is None or _INITIALIZED_DBS.get(resolved_key) != sig_before
+
+    conn = sqlite3.connect(str(resolved))
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
+        if not needs_init:
+            return conn
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError as exc:
+            sys.stderr.write(f"[rag.store] WAL mode setup failed for {resolved}: {exc}\n")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS documents (
@@ -295,9 +355,20 @@ def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
             "CREATE INDEX IF NOT EXISTS idx_documents_classification ON documents(classification)"
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_ocr_doc_id ON documents(ocr_doc_id)"
+        )
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON document_chunks(document_id)"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_embedding_model_dim "
+            "ON document_chunks(embedding_model, embedding_dim)"
+        )
         _ensure_fts5(conn)
+        conn.commit()
+        sig_after = _db_file_sig(resolved)
+        if sig_after is not None:
+            _INITIALIZED_DBS[resolved_key] = sig_after
         return conn
     except Exception:
         conn.close()
@@ -321,49 +392,148 @@ def _embed_enabled() -> bool:
     return os.getenv("LC_RAG_EMBED", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+def resolve_embedding_config(args: dict[str, Any] | None = None) -> tuple[str, str, str]:
+    """Resolve ``(model_id, base_url, embed_api)`` from profile args, env, or defaults."""
+    cfg = args or {}
+    model = str(
+        cfg.get("profile_embed_model")
+        or cfg.get("embed_model")
+        or cfg.get("embedding_model")
+        or os.getenv("LC_EMBED_MODEL")
+        or _DEFAULT_EMBED_MODEL
+    ).strip() or _DEFAULT_EMBED_MODEL
+    base_url = str(
+        cfg.get("profile_embed_base_url")
+        or cfg.get("embed_base_url")
+        or os.getenv("LC_EMBED_BASE_URL")
+        or os.getenv("LC_OLLAMA_BASE_URL")
+        or _DEFAULT_OLLAMA_URL
+    ).strip().rstrip("/") or _DEFAULT_OLLAMA_URL
+    embed_api = str(
+        cfg.get("profile_embed_api")
+        or cfg.get("embed_api")
+        or os.getenv("LC_EMBED_API")
+        or _DEFAULT_EMBED_API
+    ).strip().lower()
+    if embed_api not in {"ollama", "openai"}:
+        embed_api = _DEFAULT_EMBED_API
+    return model, base_url, embed_api
+
+
+def _parse_valid_vector(raw: Any) -> list[float] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    try:
+        return _validate_vector(raw)
+    except (TypeError, ValueError) as exc:
+        sys.stderr.write(f"[rag.store] Rejected invalid embedding vector: {exc}\n")
+        return None
+
+
+def _urlopen_json_with_retry(
+    req: urllib.request.Request,
+    *,
+    timeout_s: float,
+    max_retries: int,
+    label: str,
+) -> dict[str, Any] | None:
+    retries = max(0, int(max_retries))
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+                data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            sys.stderr.write(
+                f"[rag.store] {label} attempt {attempt + 1}/{retries + 1} failed: {exc}\n"
+            )
+            if attempt < retries:
+                time.sleep(0.1 * (2 ** attempt))
+    return None
+
+
+def _openai_embeddings_url(base_url: str) -> str:
+    clean = base_url.rstrip("/")
+    if clean.endswith("/v1"):
+        return f"{clean}/embeddings"
+    return f"{clean}/v1/embeddings"
+
+
 def fetch_local_embedding(
     text: str,
     *,
     base_url: str | None = None,
-    model_id: str = _DEFAULT_EMBED_MODEL,
+    model_id: str | None = None,
+    embed_api: str | None = None,
     timeout_s: float = 25.0,
+    max_retries: int = 2,
 ) -> list[float] | None:
-    """Fetch a 768-dim embedding from loopback Ollama; return ``None`` if unavailable."""
-    url = (base_url or os.getenv("LC_OLLAMA_BASE_URL") or _DEFAULT_OLLAMA_URL).rstrip("/")
-    if not is_allowed_local_url(url):
+    """Fetch a single embedding from local Ollama or OpenAI-compatible ``/v1/embeddings``."""
+    resolved_model = (model_id or os.getenv("LC_EMBED_MODEL") or _DEFAULT_EMBED_MODEL).strip()
+    url = (
+        base_url
+        or os.getenv("LC_EMBED_BASE_URL")
+        or os.getenv("LC_OLLAMA_BASE_URL")
+        or _DEFAULT_OLLAMA_URL
+    ).rstrip("/")
+    api = (embed_api or os.getenv("LC_EMBED_API") or _DEFAULT_EMBED_API).strip().lower()
+    if not is_allowed_local_url(url) or not _embed_enabled():
         return None
-    if not _embed_enabled():
+
+    if api == "openai":
+        body = json.dumps({"model": resolved_model, "input": text[:4000]}).encode("utf-8")
+        req = urllib.request.Request(
+            _openai_embeddings_url(url),
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        data = _urlopen_json_with_retry(
+            req, timeout_s=timeout_s, max_retries=max_retries, label="openai /v1/embeddings"
+        )
+        if not data:
+            return None
+        items = data.get("data")
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            return _parse_valid_vector(items[0].get("embedding"))
         return None
-    body = json.dumps({"model": model_id, "prompt": text[:4000]}).encode("utf-8")
+
+    body = json.dumps({"model": resolved_model, "prompt": text[:4000]}).encode("utf-8")
     req = urllib.request.Request(
         f"{url}/api/embeddings",
         data=body,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
-            data = json.loads(resp.read().decode("utf-8"))
-        vec = data.get("embedding")
-        if isinstance(vec, list) and vec:
-            return [float(x) for x in vec]
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    data = _urlopen_json_with_retry(
+        req, timeout_s=timeout_s, max_retries=max_retries, label="ollama /api/embeddings"
+    )
+    if not data:
         return None
-    return None
+    return _parse_valid_vector(data.get("embedding"))
 
 
 def fetch_local_embeddings_batch(
     texts: list[str],
     *,
     base_url: str | None = None,
-    model_id: str = _DEFAULT_EMBED_MODEL,
+    model_id: str | None = None,
+    embed_api: str | None = None,
     timeout_s: float = 20.0,
     batch_size: int = 32,
+    max_retries: int = 2,
 ) -> list[list[float] | None]:
-    """Batch-fetch embeddings via loopback Ollama ``/api/embed`` with ``/api/embeddings`` fallback."""
+    """Batch-fetch embeddings via local Ollama ``/api/embed`` or OpenAI ``/v1/embeddings``."""
     if not texts:
         return []
-    url = (base_url or os.getenv("LC_OLLAMA_BASE_URL") or _DEFAULT_OLLAMA_URL).rstrip("/")
+    resolved_model = (model_id or os.getenv("LC_EMBED_MODEL") or _DEFAULT_EMBED_MODEL).strip()
+    url = (
+        base_url
+        or os.getenv("LC_EMBED_BASE_URL")
+        or os.getenv("LC_OLLAMA_BASE_URL")
+        or _DEFAULT_OLLAMA_URL
+    ).rstrip("/")
+    api = (embed_api or os.getenv("LC_EMBED_API") or _DEFAULT_EMBED_API).strip().lower()
     if not is_allowed_local_url(url) or not _embed_enabled():
         return [None] * len(texts)
 
@@ -371,40 +541,60 @@ def fetch_local_embeddings_batch(
     results: list[list[float] | None] = []
     for start in range(0, len(texts), step):
         chunk = [str(t)[:4000] for t in texts[start : start + step]]
-        body = json.dumps({"model": model_id, "input": chunk}).encode("utf-8")
+        if api == "openai":
+            body = json.dumps({"model": resolved_model, "input": chunk}).encode("utf-8")
+            req = urllib.request.Request(
+                _openai_embeddings_url(url),
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            data = _urlopen_json_with_retry(
+                req,
+                timeout_s=timeout_s,
+                max_retries=max_retries,
+                label="openai /v1/embeddings batch",
+            )
+            batch_vecs: list[list[float] | None] = [None] * len(chunk)
+            if data and isinstance(data.get("data"), list):
+                for item in data["data"]:
+                    if not isinstance(item, dict):
+                        continue
+                    idx = item.get("index")
+                    if isinstance(idx, int) and 0 <= idx < len(chunk):
+                        batch_vecs[idx] = _parse_valid_vector(item.get("embedding"))
+            results.extend(batch_vecs)
+            continue
+
+        body = json.dumps({"model": resolved_model, "input": chunk}).encode("utf-8")
         req = urllib.request.Request(
             f"{url}/api/embed",
             data=body,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        batch_vecs: list[list[float] | None] | None = None
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
-                data = json.loads(resp.read().decode("utf-8"))
+        data = _urlopen_json_with_retry(
+            req, timeout_s=timeout_s, max_retries=max_retries, label="ollama /api/embed batch"
+        )
+        batch_vecs_opt: list[list[float] | None] | None = None
+        if data:
             raw_list = data.get("embeddings")
             if isinstance(raw_list, list) and len(raw_list) == len(chunk):
-                parsed: list[list[float] | None] = []
-                for item in raw_list:
-                    if isinstance(item, list) and item:
-                        parsed.append([float(x) for x in item])
-                    else:
-                        parsed.append(None)
-                batch_vecs = parsed
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            batch_vecs = None
+                batch_vecs_opt = [_parse_valid_vector(item) for item in raw_list]
 
-        if batch_vecs is None:
-            batch_vecs = [
+        if batch_vecs_opt is None:
+            batch_vecs_opt = [
                 fetch_local_embedding(
                     t,
                     base_url=url,
-                    model_id=model_id,
+                    model_id=resolved_model,
+                    embed_api=api,
                     timeout_s=timeout_s,
+                    max_retries=max_retries,
                 )
                 for t in chunk
             ]
-        results.extend(batch_vecs)
+        results.extend(batch_vecs_opt)
     return results
 
 
@@ -419,10 +609,23 @@ def _build_doc_filter_sql(
     clauses: list[str] = []
     params: list[Any] = []
 
-    allowed_cls = _allowed_classifications_for_role(role)
+    norm_role = normalize_role(role)
+    allowed_cls = _allowed_classifications_for_role(norm_role)
     placeholders = ",".join("?" for _ in allowed_cls)
     clauses.append(f"{alias}.classification IN ({placeholders})")
     params.extend(allowed_cls)
+
+    # Enforce allowed_roles in SQL so LIMIT never lets restricted docs starve authorized users.
+    if norm_role != "admin":
+        clauses.append(
+            f"(CASE WHEN {alias}.allowed_roles_json IS NOT NULL "
+            f"AND json_valid({alias}.allowed_roles_json) = 1 "
+            f"THEN CASE WHEN json_type({alias}.allowed_roles_json) = 'array' "
+            f"THEN EXISTS (SELECT 1 FROM json_each({alias}.allowed_roles_json) "
+            "WHERE type = 'text' AND LOWER(TRIM(value)) = ?) "
+            "ELSE 0 END ELSE 0 END) = 1"
+        )
+        params.append(norm_role)
 
     if department is not None and department.strip():
         clauses.append(f"{alias}.department = ?")
@@ -445,6 +648,7 @@ def _build_doc_filter_sql(
 
 
 def _row_to_document(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "document_id": str(row["id"]),
         "filename": str(row["filename"]),
@@ -457,9 +661,22 @@ def _row_to_document(row: sqlite3.Row) -> dict[str, Any]:
         "classification": normalize_classification(row["classification"]),
         "allowed_roles": _parse_allowed_roles(row["allowed_roles_json"]),
         "source_path": str(row["source_path"] or ""),
+        "ocr_doc_id": str(row["ocr_doc_id"]) if "ocr_doc_id" in keys and row["ocr_doc_id"] else None,
+        "blob_sha256": str(row["blob_sha256"]) if "blob_sha256" in keys and row["blob_sha256"] else None,
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"] or row["created_at"]),
     }
+
+
+def _check_review_status_allowed(status: Any) -> str | None:
+    if status is None:
+        return None
+    norm = str(status).strip().lower()
+    if not norm:
+        return None
+    if norm in _BLOCKED_REVIEW_STATUSES:
+        raise ValueError(f"Refusing to index content with review_status={norm!r}")
+    return norm
 
 
 def upsert_document(
@@ -476,9 +693,39 @@ def upsert_document(
     source_path: str = "",
     skip_if_unchanged: bool = False,
     embeddings: list[list[float] | None] | None = None,
+    embedding_model: str | None = None,
+    embed_base_url: str | None = None,
+    embed_api: str | None = None,
+    ocr_doc_id: str | None = None,
+    blob_sha256: str | None = None,
+    chunk_provenance: dict[str, Any] | list[dict[str, Any]] | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Persist a document and its chunks with packed float32 embeddings and FTS5 sync."""
+    """Persist a document and its chunks with packed float32 embeddings, provenance, and FTS5 sync."""
+    # Hard-refuse quarantined or rejected pages/chunks before touching the database.
+    global_prov = chunk_provenance if isinstance(chunk_provenance, dict) else {}
+    _check_review_status_allowed(global_prov.get("review_status"))
+    prov_list = chunk_provenance if isinstance(chunk_provenance, list) else None
+    merged_prov: list[dict[str, Any]] = []
+    for idx, c in enumerate(chunks):
+        item_prov: dict[str, Any] = dict(global_prov)
+        if prov_list is not None and idx < len(prov_list) and isinstance(prov_list[idx], dict):
+            item_prov.update(prov_list[idx])
+        for key in (
+            "embedding_model",
+            "ocr_engine",
+            "ocr_quality",
+            "route_tier",
+            "review_status",
+            "section_path",
+            "tile_id",
+            "bbox_json",
+        ):
+            if key in c and c[key] is not None:
+                item_prov[key] = c[key]
+        _check_review_status_allowed(item_prov.get("review_status"))
+        merged_prov.append(item_prov)
+
     raw_bytes = raw_text.encode("utf-8")
     digest = hashlib.sha256(raw_bytes).hexdigest()
     now_s = int(time.time())
@@ -489,15 +736,30 @@ def upsert_document(
     roles_list = _parse_allowed_roles(allowed_roles)
     roles_json = json.dumps(roles_list)
     clean_source_path = str(source_path or "")
+    clean_ocr_doc_id = str(ocr_doc_id).strip() if ocr_doc_id else None
+    clean_blob_sha256 = str(blob_sha256).strip() if blob_sha256 else None
+    active_model = (
+        str(embedding_model).strip()
+        if embedding_model
+        else (os.getenv("LC_EMBED_MODEL") or _DEFAULT_EMBED_MODEL if embed else None)
+    )
 
     if skip_if_unchanged:
         with _managed_conn(db_path) as conn:
             existing = conn.execute(
                 "SELECT id, filename, size_bytes, sha256, chunk_count, embedded, "
                 "doc_type, department, classification, allowed_roles_json, source_path, "
-                "created_at, updated_at FROM documents WHERE id = ?",
+                "ocr_doc_id, blob_sha256, created_at, updated_at FROM documents WHERE id = ?",
                 (document_id,),
             ).fetchone()
+            stored_models: set[str] = set()
+            if existing is not None and embed and bool(existing["embedded"]):
+                model_rows = conn.execute(
+                    "SELECT DISTINCT embedding_model FROM document_chunks "
+                    "WHERE document_id = ? AND embedding_dim > 0",
+                    (document_id,),
+                ).fetchall()
+                stored_models = {str(r[0] or "") for r in model_rows}
         if existing is not None:
             same_meta = (
                 str(existing["sha256"]) == digest
@@ -505,7 +767,15 @@ def upsert_document(
                 and normalize_classification(existing["classification"]) == norm_classification
                 and str(existing["doc_type"]) == norm_doc_type
                 and json.dumps(_parse_allowed_roles(existing["allowed_roles_json"])) == roles_json
+                and (clean_ocr_doc_id is None or existing["ocr_doc_id"] == clean_ocr_doc_id)
+                and (clean_blob_sha256 is None or existing["blob_sha256"] == clean_blob_sha256)
             )
+            if same_meta and embed:
+                # Never skip unembedded docs or docs indexed with a different embedding model.
+                if not bool(existing["embedded"]):
+                    same_meta = False
+                elif active_model and stored_models != {active_model}:
+                    same_meta = False
             if same_meta:
                 meta = _row_to_document(existing)
                 meta["embedded_count"] = meta["chunk_count"] if meta["embedded"] else 0
@@ -517,22 +787,38 @@ def upsert_document(
             embeddings[i] if i < len(embeddings) else None for i in range(len(chunks))
         ]
     elif embed and chunks:
-        vecs = fetch_local_embeddings_batch([str(c.get("content", "")) for c in chunks])
+        vecs = fetch_local_embeddings_batch(
+            [str(c.get("content", "")) for c in chunks],
+            base_url=embed_base_url,
+            model_id=active_model,
+            embed_api=embed_api,
+        )
     else:
         vecs = [None] * len(chunks)
 
     embedded_count = 0
     rows: list[tuple[Any, ...]] = []
     fts_rows: list[tuple[str, str, str, str]] = []
-    for c, vec in zip(chunks, vecs):
+    for c, vec, prov in zip(chunks, vecs, merged_prov):
         content = str(c.get("content", ""))
         tags = list(c.get("tags", []))
         blob: bytes | None = None
         dim = 0
+        chunk_model: str | None = None
         if vec is not None and len(vec) > 0:
             blob = pack_vector(vec)
             dim = len(vec)
+            raw_cm = prov.get("embedding_model") or active_model
+            chunk_model = str(raw_cm).strip() if raw_cm else None
             embedded_count += 1
+        quality_raw = prov.get("ocr_quality")
+        ocr_quality = float(quality_raw) if quality_raw is not None else None
+        bbox_raw = prov.get("bbox_json")
+        bbox_json = (
+            bbox_raw
+            if isinstance(bbox_raw, str)
+            else (json.dumps(bbox_raw) if bbox_raw is not None else None)
+        )
         rows.append(
             (
                 str(c["chunk_id"]),
@@ -543,6 +829,14 @@ def upsert_document(
                 None,
                 blob,
                 dim,
+                chunk_model,
+                str(prov["ocr_engine"]) if prov.get("ocr_engine") is not None else None,
+                ocr_quality,
+                str(prov["route_tier"]) if prov.get("route_tier") is not None else None,
+                _check_review_status_allowed(prov.get("review_status")),
+                str(prov["section_path"]) if prov.get("section_path") is not None else None,
+                str(prov["tile_id"]) if prov.get("tile_id") is not None else None,
+                bbox_json,
             )
         )
         fts_rows.append(
@@ -557,6 +851,22 @@ def upsert_document(
     is_embedded = 1 if chunks and embedded_count == len(chunks) else 0
     with _managed_conn(db_path) as conn:
         has_fts = fts5_available(conn)
+        # Atomically purge stale documents/chunks sharing the same ocr_doc_id or document_id.
+        if clean_ocr_doc_id:
+            stale_ids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT id FROM documents WHERE ocr_doc_id = ? AND id != ?",
+                    (clean_ocr_doc_id, document_id),
+                ).fetchall()
+            ]
+            for stale_id in stale_ids:
+                if has_fts:
+                    conn.execute(
+                        "DELETE FROM document_chunks_fts WHERE document_id = ?", (stale_id,)
+                    )
+                conn.execute("DELETE FROM documents WHERE id = ?", (stale_id,))
+
         if has_fts:
             conn.execute("DELETE FROM document_chunks_fts WHERE document_id = ?", (document_id,))
         conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
@@ -565,9 +875,9 @@ def upsert_document(
             INSERT INTO documents (
                 id, filename, size_bytes, sha256, chunk_count, embedded,
                 doc_type, department, classification, allowed_roles_json,
-                source_path, created_at, updated_at
+                source_path, ocr_doc_id, blob_sha256, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 document_id,
@@ -581,6 +891,8 @@ def upsert_document(
                 norm_classification,
                 roles_json,
                 clean_source_path,
+                clean_ocr_doc_id,
+                clean_blob_sha256,
                 now_s,
                 now_s,
             ),
@@ -590,9 +902,11 @@ def upsert_document(
                 """
                 INSERT INTO document_chunks (
                     chunk_id, document_id, page_no, content, tags_json,
-                    embedding_json, embedding_blob, embedding_dim
+                    embedding_json, embedding_blob, embedding_dim,
+                    embedding_model, ocr_engine, ocr_quality, route_tier,
+                    review_status, section_path, tile_id, bbox_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -618,6 +932,9 @@ def upsert_document(
         "classification": norm_classification,
         "allowed_roles": roles_list,
         "source_path": clean_source_path,
+        "ocr_doc_id": clean_ocr_doc_id,
+        "blob_sha256": clean_blob_sha256,
+        "embedding_model": active_model,
         "created_at": now_s,
         "updated_at": now_s,
         "skipped": False,
@@ -633,7 +950,8 @@ def _sanitize_fts5_query(query: str) -> str:
     for tok in tokens:
         cleaned = tok.strip(".,;:!?\"'()[]{}_-/")
         key = cleaned.lower()
-        if len(key) <= 1 or key in STOPWORDS or key in seen:
+        # Preserve single-digit industrial unit/train IDs ("Train 1", "Unit 2", "Stage 3").
+        if (len(key) <= 1 and not key.isdigit()) or key in STOPWORDS or key in seen:
             continue
         seen.add(key)
         escaped = cleaned.replace('"', '""')
@@ -652,7 +970,7 @@ def fts_search(
     limit: int = 50,
     db_path: str | Path | None = None,
 ) -> list[tuple[str, float]]:
-    """Run RBAC-filtered FTS5 BM25 search and return ``(chunk_id, score)`` best-first."""
+    """Run RBAC-prefiltered FTS5 BM25 search and return ``(chunk_id, score)`` best-first."""
     if limit <= 0:
         return []
     match_expr = _sanitize_fts5_query(query)
@@ -674,13 +992,13 @@ def fts_search(
         "ORDER BY rank ASC "
         "LIMIT ?"
     )
-    fetch_limit = max(limit * 2, limit)
     with _managed_conn(db_path) as conn:
         if not fts5_available(conn):
             return []
         try:
-            rows = conn.execute(sql, [match_expr, *params, fetch_limit]).fetchall()
-        except sqlite3.OperationalError:
+            rows = conn.execute(sql, [match_expr, *params, int(limit)]).fetchall()
+        except sqlite3.OperationalError as exc:
+            sys.stderr.write(f"[rag.store] fts_search OperationalError: {exc}\n")
             return []
 
     results: list[tuple[str, float]] = []
@@ -689,7 +1007,6 @@ def fts_search(
         if not role_can_access(role, str(r["classification"]), allowed_roles):
             continue
         raw_rank = float(r["rank"]) if r["rank"] is not None else 0.0
-        # SQLite bm25() returns negative scores where more negative = better match.
         score = max(0.0, -raw_rank)
         results.append((str(r["chunk_id"]), score))
         if len(results) >= limit:
@@ -708,7 +1025,7 @@ def get_document(
         row = conn.execute(
             "SELECT id, filename, size_bytes, sha256, chunk_count, embedded, "
             "doc_type, department, classification, allowed_roles_json, source_path, "
-            "created_at, updated_at FROM documents WHERE id = ?",
+            "ocr_doc_id, blob_sha256, created_at, updated_at FROM documents WHERE id = ?",
             (document_id,),
         ).fetchone()
     if row is None:
@@ -731,8 +1048,10 @@ def get_chunk(
         row = conn.execute(
             """
             SELECT c.chunk_id, c.document_id, c.page_no, c.content, c.tags_json,
-                   c.embedding_dim, d.filename, d.sha256, d.doc_type, d.department,
-                   d.classification, d.allowed_roles_json
+                   c.embedding_dim, c.embedding_model, c.ocr_engine, c.ocr_quality,
+                   c.route_tier, c.review_status, c.section_path, c.tile_id, c.bbox_json,
+                   d.filename, d.sha256, d.ocr_doc_id, d.blob_sha256, d.doc_type,
+                   d.department, d.classification, d.allowed_roles_json
             FROM document_chunks c
             JOIN documents d ON d.id = c.document_id
             WHERE c.document_id = ? AND c.chunk_id = ?
@@ -749,10 +1068,20 @@ def get_chunk(
         "document_id": str(row["document_id"]),
         "filename": str(row["filename"]),
         "sha256": str(row["sha256"]),
+        "ocr_doc_id": str(row["ocr_doc_id"]) if row["ocr_doc_id"] else None,
+        "blob_sha256": str(row["blob_sha256"]) if row["blob_sha256"] else None,
         "page_no": int(row["page_no"]),
         "content": str(row["content"]),
         "tags": json.loads(row["tags_json"] or "[]"),
         "embedding_dim": int(row["embedding_dim"] or 0),
+        "embedding_model": str(row["embedding_model"]) if row["embedding_model"] else None,
+        "ocr_engine": str(row["ocr_engine"]) if row["ocr_engine"] else None,
+        "ocr_quality": float(row["ocr_quality"]) if row["ocr_quality"] is not None else None,
+        "route_tier": str(row["route_tier"]) if row["route_tier"] else None,
+        "review_status": str(row["review_status"]) if row["review_status"] else None,
+        "section_path": str(row["section_path"]) if row["section_path"] else None,
+        "tile_id": str(row["tile_id"]) if row["tile_id"] else None,
+        "bbox_json": str(row["bbox_json"]) if row["bbox_json"] else None,
         "doc_type": str(row["doc_type"] or "sop"),
         "department": str(row["department"] or "general"),
         "classification": normalize_classification(row["classification"]),
@@ -784,7 +1113,7 @@ def list_documents(
     sql = (
         "SELECT d.id, d.filename, d.size_bytes, d.sha256, d.chunk_count, d.embedded, "
         "d.doc_type, d.department, d.classification, d.allowed_roles_json, d.source_path, "
-        "d.created_at, d.updated_at "
+        "d.ocr_doc_id, d.blob_sha256, d.created_at, d.updated_at "
         f"FROM documents d WHERE {where_sql} "
         "ORDER BY d.created_at DESC"
     )
@@ -810,21 +1139,34 @@ def count_documents(
     department: str | None = None,
     db_path: str | Path | None = None,
 ) -> int:
-    """Count documents visible to the given role (optionally within a department)."""
-    return len(list_documents(role=role, department=department, db_path=db_path))
+    """Count documents visible to the given role using SQL aggregation."""
+    where_sql, params = _build_doc_filter_sql(
+        alias="d",
+        role=role,
+        department=department,
+    )
+    with _managed_conn(db_path) as conn:
+        row = conn.execute(f"SELECT COUNT(*) FROM documents d WHERE {where_sql}", params).fetchone()
+    return int(row[0]) if row is not None else 0
 
 
 def kb_stats(*, role: str = "admin", db_path: str | Path | None = None) -> dict[str, Any]:
-    """Return high-level KB metrics scoped to the given role."""
+    """Return high-level KB metrics scoped to the given role via SQL aggregation."""
     resolved = resolve_db_path(db_path)
-    docs = list_documents(role=role, db_path=resolved)
+    where_sql, params = _build_doc_filter_sql(alias="d", role=role)
     with _managed_conn(resolved) as conn:
         has_fts = fts5_available(conn)
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(d.chunk_count), 0), "
+            "COALESCE(SUM(CASE WHEN d.embedded = 1 THEN 1 ELSE 0 END), 0) "
+            f"FROM documents d WHERE {where_sql}",
+            params,
+        ).fetchone()
     db_bytes = resolved.stat().st_size if resolved.exists() else 0
     return {
-        "documents": len(docs),
-        "chunks": sum(int(d["chunk_count"]) for d in docs),
-        "embedded_documents": sum(1 for d in docs if d["embedded"]),
+        "documents": int(row[0]) if row is not None else 0,
+        "chunks": int(row[1]) if row is not None else 0,
+        "embedded_documents": int(row[2]) if row is not None else 0,
         "fts5_enabled": has_fts,
         "db_bytes": db_bytes,
     }
@@ -1022,7 +1364,7 @@ def load_candidate_chunks(
     include_embeddings: bool = True,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Load RBAC-filtered chunks joined with document metadata.
+    """Load RBAC-filtered chunks joined with document metadata and OCR provenance.
 
     Filters in SQL and checks ``role_can_access`` before unpacking float32 vectors.
     """
@@ -1032,11 +1374,17 @@ def load_candidate_chunks(
         department=department,
         document_ids=document_ids,
     )
-    emb_cols = "c.embedding_blob, c.embedding_json, c.embedding_dim" if include_embeddings else "NULL AS embedding_blob, NULL AS embedding_json, c.embedding_dim"
+    emb_cols = (
+        "c.embedding_blob, c.embedding_json, c.embedding_dim, c.embedding_model"
+        if include_embeddings
+        else "NULL AS embedding_blob, NULL AS embedding_json, c.embedding_dim, c.embedding_model"
+    )
     sql = (
         f"SELECT c.chunk_id, c.document_id, c.page_no, c.content, c.tags_json, {emb_cols}, "
-        "d.filename, d.sha256, d.doc_type, d.department, d.classification, d.allowed_roles_json, "
-        "d.source_path "
+        "c.ocr_engine, c.ocr_quality, c.route_tier, c.review_status, "
+        "c.section_path, c.tile_id, c.bbox_json, "
+        "d.filename, d.sha256, d.ocr_doc_id, d.blob_sha256, d.doc_type, d.department, "
+        "d.classification, d.allowed_roles_json, d.source_path "
         "FROM document_chunks c "
         "JOIN documents d ON d.id = c.document_id "
         f"WHERE {where_sql}"
@@ -1064,11 +1412,21 @@ def load_candidate_chunks(
                 "document_id": str(r["document_id"]),
                 "filename": str(r["filename"]),
                 "sha256": str(r["sha256"]),
+                "ocr_doc_id": str(r["ocr_doc_id"]) if r["ocr_doc_id"] else None,
+                "blob_sha256": str(r["blob_sha256"]) if r["blob_sha256"] else None,
                 "page_no": int(r["page_no"]),
                 "content": str(r["content"]),
                 "tags": json.loads(r["tags_json"] or "[]"),
                 "embedding": vec,
                 "embedding_dim": int(r["embedding_dim"] or (len(vec) if vec else 0)),
+                "embedding_model": str(r["embedding_model"]) if r["embedding_model"] else None,
+                "ocr_engine": str(r["ocr_engine"]) if r["ocr_engine"] else None,
+                "ocr_quality": float(r["ocr_quality"]) if r["ocr_quality"] is not None else None,
+                "route_tier": str(r["route_tier"]) if r["route_tier"] else None,
+                "review_status": str(r["review_status"]) if r["review_status"] else None,
+                "section_path": str(r["section_path"]) if r["section_path"] else None,
+                "tile_id": str(r["tile_id"]) if r["tile_id"] else None,
+                "bbox_json": str(r["bbox_json"]) if r["bbox_json"] else None,
                 "doc_type": str(r["doc_type"] or "sop"),
                 "department": str(r["department"] or "general"),
                 "classification": normalize_classification(r["classification"]),
@@ -1077,6 +1435,99 @@ def load_candidate_chunks(
             }
         )
     return out
+
+
+def backfill_document_embeddings(
+    *,
+    model_id: str,
+    base_url: str | None = None,
+    embed_api: str | None = None,
+    department: str | None = None,
+    limit: int = 100,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Re-embed documents where ``embedded = 0`` or chunk ``embedding_model`` differs."""
+    clean_model = (model_id or _DEFAULT_EMBED_MODEL).strip()
+    clauses: list[str] = [
+        "(d.embedded = 0 OR EXISTS ("
+        "SELECT 1 FROM document_chunks c WHERE c.document_id = d.id "
+        "AND (c.embedding_dim = 0 OR c.embedding_model IS NULL OR c.embedding_model != ?)"
+        "))"
+    ]
+    params: list[Any] = [clean_model]
+    if department is not None and department.strip():
+        clauses.append("d.department = ?")
+        params.append(department.strip().lower())
+    params.append(max(1, int(limit)))
+
+    sql = f"SELECT d.id FROM documents d WHERE {' AND '.join(clauses)} ORDER BY d.created_at ASC LIMIT ?"
+    with _managed_conn(db_path) as conn:
+        doc_ids = [str(r[0]) for r in conn.execute(sql, params).fetchall()]
+
+    backfilled_docs = 0
+    skipped_docs = 0
+    failed_docs = 0
+    errors: list[dict[str, str]] = []
+
+    for doc_id in doc_ids:
+        with _managed_conn(db_path) as conn:
+            chunk_rows = conn.execute(
+                "SELECT chunk_id, content FROM document_chunks WHERE document_id = ? ORDER BY page_no ASC, chunk_id ASC",
+                (doc_id,),
+            ).fetchall()
+        if not chunk_rows:
+            skipped_docs += 1
+            continue
+        texts = [str(r["content"]) for r in chunk_rows]
+        vecs = fetch_local_embeddings_batch(
+            texts,
+            base_url=base_url,
+            model_id=clean_model,
+            embed_api=embed_api,
+        )
+        valid_updates: list[tuple[bytes, int, str, str]] = []
+        for row, vec in zip(chunk_rows, vecs):
+            if vec is None:
+                continue
+            try:
+                blob = pack_vector(vec)
+            except ValueError as exc:
+                sys.stderr.write(f"[rag.store] backfill pack_vector failed for {row['chunk_id']}: {exc}\n")
+                continue
+            valid_updates.append((blob, len(vec), clean_model, str(row["chunk_id"])))
+
+        if len(valid_updates) != len(chunk_rows):
+            failed_docs += 1
+            errors.append(
+                {
+                    "document_id": doc_id,
+                    "error": f"Embedded {len(valid_updates)}/{len(chunk_rows)} chunks",
+                }
+            )
+        if valid_updates:
+            with _managed_conn(db_path) as conn:
+                conn.executemany(
+                    "UPDATE document_chunks SET embedding_blob = ?, embedding_json = NULL, "
+                    "embedding_dim = ?, embedding_model = ? WHERE chunk_id = ?",
+                    valid_updates,
+                )
+                is_full = 1 if len(valid_updates) == len(chunk_rows) else 0
+                conn.execute(
+                    "UPDATE documents SET embedded = ?, updated_at = ? WHERE id = ?",
+                    (is_full, int(time.time()), doc_id),
+                )
+            if len(valid_updates) == len(chunk_rows):
+                backfilled_docs += 1
+
+    return {
+        "total_candidates": len(doc_ids),
+        "backfilled_docs": backfilled_docs,
+        "skipped_docs": skipped_docs,
+        "failed_docs": failed_docs,
+        "embedding_model": clean_model,
+        "embed_api": (embed_api or _DEFAULT_EMBED_API).strip().lower(),
+        "errors": errors,
+    }
 
 
 def load_all_chunks(*, db_path: str | Path | None = None) -> list[dict[str, Any]]:

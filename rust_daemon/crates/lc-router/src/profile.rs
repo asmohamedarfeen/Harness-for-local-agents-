@@ -23,8 +23,10 @@ pub enum ModelRole {
     Planner,
     Coder,
     Vision,
+    Ocr,
     Fast,
     Embedder,
+    Heavy,
 }
 
 impl ModelRole {
@@ -34,16 +36,22 @@ impl ModelRole {
             Self::Planner => "planner",
             Self::Coder => "coder",
             Self::Vision => "vision",
+            Self::Ocr => "ocr",
             Self::Fast => "fast",
             Self::Embedder => "embedder",
+            Self::Heavy => "heavy",
         }
     }
 
     /// Returns `true` for heavy VRAM-resident roles subject to swap locks.
     ///
-    /// `Planner`, `Coder`, and `Vision` are heavy; `Fast` and `Embedder` are exempt.
+    /// `Planner`, `Coder`, `Vision`, and `Heavy` are heavy by default; `Ocr`, `Fast`, and
+    /// `Embedder` are exempt unless overridden via `is_heavy: true` in the profile YAML.
     pub fn is_heavy(&self) -> bool {
-        matches!(self, Self::Planner | Self::Coder | Self::Vision)
+        matches!(
+            self,
+            Self::Planner | Self::Coder | Self::Vision | Self::Heavy
+        )
     }
 
     fn from_key(key: &str) -> Option<Self> {
@@ -51,8 +59,10 @@ impl ModelRole {
             "planner" => Some(Self::Planner),
             "coder" => Some(Self::Coder),
             "vision" => Some(Self::Vision),
+            "ocr" => Some(Self::Ocr),
             "fast" => Some(Self::Fast),
             "embedder" => Some(Self::Embedder),
+            "heavy" => Some(Self::Heavy),
             _ => None,
         }
     }
@@ -561,5 +571,49 @@ models:
         assert_eq!(embedder.think, None);
         assert_eq!(embedder.is_heavy, None);
         assert!(!embedder.effective_is_heavy());
+    }
+
+    #[test]
+    fn parses_ocr_and_heavy_roles_with_effective_is_heavy() {
+        assert_eq!(ModelRole::Ocr.as_str(), "ocr");
+        assert_eq!(ModelRole::Heavy.as_str(), "heavy");
+        assert!(!ModelRole::Ocr.is_heavy());
+        assert!(ModelRole::Heavy.is_heavy());
+        assert_eq!(ModelRole::from_key("ocr"), Some(ModelRole::Ocr));
+        assert_eq!(ModelRole::from_key("heavy"), Some(ModelRole::Heavy));
+
+        let yaml = r#"
+profile_id: metal-24gb
+hardware:
+  backend: metal
+  memory_gb: 24
+  swap_policy: single_active_heavy
+  max_concurrency: 1
+  prefix_caching: true
+models:
+  ocr:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: glm-ocr:q8_0
+    supports_vision: true
+    supports_tools: false
+    is_heavy: false
+  heavy:
+    provider: ollama
+    base_url: http://127.0.0.1:11434
+    model_id: gemma4:26b
+    supports_vision: true
+    supports_tools: true
+    is_heavy: true
+"#;
+
+        let profile = parse_hardware_profile(yaml).expect("profile with ocr and heavy should parse");
+        let ocr = profile.model_for(ModelRole::Ocr).expect("ocr role present");
+        assert_eq!(ocr.model_id, "glm-ocr:q8_0");
+        assert!(!ocr.effective_is_heavy());
+
+        let heavy = profile.model_for(ModelRole::Heavy).expect("heavy role present");
+        assert_eq!(heavy.model_id, "gemma4:26b");
+        assert!(heavy.effective_is_heavy());
     }
 }

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -22,9 +23,11 @@ from backend.rag.store import (
     get_ingest_job,
     list_ingest_jobs,
     normalize_role,
+    resolve_embedding_config,
     update_ingest_job,
     upsert_document,
 )
+from backend.shared.ocr_constants import MAX_INDEXED_TEXT_CHARS, MAX_UPLOAD_BYTES
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -61,8 +64,7 @@ SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 
-MAX_FILE_BYTES = 50 * 1024 * 1024
-MAX_INDEXED_TEXT_CHARS = 200_000
+MAX_FILE_BYTES = MAX_UPLOAD_BYTES
 MAX_ERRORS = 100
 MIN_PDF_TEXT_CHARS = 50
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
@@ -147,12 +149,21 @@ def _split_pages(text: str) -> list[tuple[int, str]]:
     return pages
 
 
-def _extract_via_ocr(file_path: Path, raw_bytes: bytes, ext: str) -> list[tuple[int, str]]:
-    """Run local OCR fallback via ``backend.ocr.service.dispatch_ocr_action``."""
+def _extract_via_ocr_with_meta(
+    file_path: Path, raw_bytes: bytes, ext: str
+) -> tuple[list[tuple[int, str]], dict[str, Any]]:
+    """Run local OCR fallback via ``backend.ocr.service.dispatch_ocr_action`` (all pages)."""
     from backend.ocr.service import dispatch_ocr_action
 
     if ext == ".pdf":
-        ocr_result = dispatch_ocr_action("inspect_pdf", {"file_path": str(file_path)})
+        ocr_result = dispatch_ocr_action(
+            "inspect_pdf",
+            {"file_path": str(file_path), "max_pages": 0},
+        )
+        ocr_meta = {
+            "truncated": bool(ocr_result.get("truncated", False)),
+            "total_pages": ocr_result.get("total_pages"),
+        }
         pages_raw = ocr_result.get("pages")
         if isinstance(pages_raw, list) and pages_raw:
             out: list[tuple[int, str]] = []
@@ -164,14 +175,24 @@ def _extract_via_ocr(file_path: Path, raw_bytes: bytes, ext: str) -> list[tuple[
                 if page_text:
                     out.append((page_no, page_text))
             if out:
-                return out
+                return out, ocr_meta
         fallback_text = str(ocr_result.get("text", "")).strip()
-        return [(1, fallback_text)] if fallback_text else []
+        return ([(1, fallback_text)] if fallback_text else []), ocr_meta
 
     image_b64 = base64.b64encode(raw_bytes).decode("ascii")
     ocr_result = dispatch_ocr_action("extract_document", {"image_b64": image_b64})
     text = str(ocr_result.get("text", "")).strip()
-    return [(1, text)] if text else []
+    ocr_meta = {
+        "truncated": bool(ocr_result.get("truncated", False)),
+        "total_pages": 1,
+    }
+    return ([(1, text)] if text else []), ocr_meta
+
+
+def _extract_via_ocr(file_path: Path, raw_bytes: bytes, ext: str) -> list[tuple[int, str]]:
+    """Run local OCR fallback via ``backend.ocr.service.dispatch_ocr_action``."""
+    pages, _ = _extract_via_ocr_with_meta(file_path, raw_bytes, ext)
+    return pages
 
 
 def classify_ingest_error(message: str) -> tuple[str, str, str]:
@@ -324,6 +345,9 @@ def ingest_folder(
     ocr_fallback: bool = True,
     max_files: int = 500,
     user_role: str = "admin",
+    profile_embed_model: str | None = None,
+    profile_embed_base_url: str | None = None,
+    profile_embed_api: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Scan a local folder, extract/OCR pages, chunk, embed, and upsert into the RAG store."""
@@ -342,6 +366,13 @@ def ingest_folder(
     root = raw_path.resolve()
     files = _discover_files(root, recursive=recursive, max_files=max_files)
     total_files = len(files)
+    embed_model, embed_base_url, embed_api = resolve_embedding_config(
+        {
+            "profile_embed_model": profile_embed_model,
+            "profile_embed_base_url": profile_embed_base_url,
+            "profile_embed_api": profile_embed_api,
+        }
+    )
 
     job_id = f"job-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
     create_ingest_job(
@@ -360,7 +391,9 @@ def ingest_folder(
     indexed_files = 0
     skipped_files = 0
     failed_files = 0
+    truncated_files = 0
     errors: list[dict[str, str]] = []
+    warnings: list[str] = []
     update_every = 1 if total_files <= 10 else 5
 
     for idx, (rel_path, file_path) in enumerate(files, start=1):
@@ -375,15 +408,18 @@ def ingest_folder(
                 )
 
             raw_bytes = file_path.read_bytes()
+            blob_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             ext = file_path.suffix.lower()
             pages: list[tuple[int, str]] = []
+            ocr_truncated = False
             extract_error: Exception | None = None
 
             if ext in IMAGE_EXTENSIONS:
                 if not ocr_fallback:
                     raise ValueError(f"OCR fallback disabled for image file '{rel_path}'")
                 try:
-                    pages = _extract_via_ocr(file_path, raw_bytes, ext)
+                    pages, ocr_meta = _extract_via_ocr_with_meta(file_path, raw_bytes, ext)
+                    ocr_truncated = bool(ocr_meta.get("truncated", False))
                 except Exception as exc:
                     raise RuntimeError(f"OCR extraction unavailable/failed: {exc}") from exc
                 if not pages:
@@ -405,7 +441,8 @@ def ingest_folder(
                 if ext == ".pdf" and (extract_error is not None or len(extracted_text.strip()) < MIN_PDF_TEXT_CHARS):
                     if ocr_fallback:
                         try:
-                            pages = _extract_via_ocr(file_path, raw_bytes, ext)
+                            pages, ocr_meta = _extract_via_ocr_with_meta(file_path, raw_bytes, ext)
+                            ocr_truncated = bool(ocr_meta.get("truncated", False))
                         except Exception as ocr_exc:
                             msg = f"PDF text extraction insufficient and OCR failed: {ocr_exc}"
                             raise RuntimeError(msg) from ocr_exc
@@ -424,12 +461,16 @@ def ingest_folder(
             doc_id = _build_document_id(rel_path)
             combined_parts: list[str] = []
             total_chars = 0
+            text_truncated = False
             all_chunks: list[dict[str, Any]] = []
 
             for page_no, page_text in pages:
                 remaining = MAX_INDEXED_TEXT_CHARS - total_chars
                 if remaining <= 0:
+                    text_truncated = True
                     break
+                if len(page_text) > remaining:
+                    text_truncated = True
                 bounded_text = page_text[:remaining]
                 total_chars += len(bounded_text)
                 combined_parts.append(bounded_text)
@@ -438,12 +479,29 @@ def ingest_folder(
                     doc_id,
                     page_no=page_no,
                     max_chars=900,
+                    filename=file_path.name,
                 )
                 all_chunks.extend(page_chunks)
 
+            if ocr_truncated or text_truncated:
+                truncated_files += 1
+                reason_bits: list[str] = []
+                if ocr_truncated:
+                    reason_bits.append("OCR page limit reached")
+                if text_truncated:
+                    reason_bits.append(f"text exceeded {MAX_INDEXED_TEXT_CHARS} chars")
+                warn_msg = f"Truncated '{rel_path}': {', '.join(reason_bits)}"
+                warnings.append(warn_msg)
+                sys.stderr.write(f"[rag.ingest_queue] {warn_msg}\n")
+
             combined_text = "\f".join(combined_parts)
             embeddings = (
-                fetch_local_embeddings_batch([str(c.get("content", "")) for c in all_chunks])
+                fetch_local_embeddings_batch(
+                    [str(c.get("content", "")) for c in all_chunks],
+                    base_url=embed_base_url,
+                    model_id=embed_model,
+                    embed_api=embed_api,
+                )
                 if embed and all_chunks
                 else None
             )
@@ -455,6 +513,10 @@ def ingest_folder(
                 all_chunks,
                 embed=embed,
                 embeddings=embeddings,
+                embedding_model=embed_model,
+                embed_base_url=embed_base_url,
+                embed_api=embed_api,
+                blob_sha256=blob_sha256,
                 doc_type=doc_type,
                 department=department,
                 classification=classification,
@@ -506,9 +568,17 @@ def ingest_folder(
         "indexed_files": indexed_files,
         "skipped_files": skipped_files,
         "failed_files": failed_files,
+        "truncated_files": truncated_files,
         "error_count": len(errors),
+        "warning_count": len(warnings),
     }
-    return {**job, "summary": summary}
+    return {
+        **job,
+        "truncated": truncated_files > 0,
+        "truncated_files": truncated_files,
+        "warnings": warnings,
+        "summary": summary,
+    }
 
 
 def list_jobs(limit: int = 25, db_path: str | Path | None = None) -> dict[str, Any]:

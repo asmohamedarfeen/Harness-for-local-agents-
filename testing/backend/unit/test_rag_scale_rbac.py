@@ -351,7 +351,9 @@ class RagScaleAndRbacTests(unittest.TestCase):
                 chunk_rows.append((cid, f"doc-{d:03d}", (c // 4) + 1, content, json.dumps(tags), None, None, 0))
                 fts_rows.append((cid, f"doc-{d:03d}", content, " ".join(tags)))
         conn.executemany(
-            "INSERT INTO document_chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO document_chunks "
+            "(chunk_id, document_id, page_no, content, tags_json, embedding_json, embedding_blob, embedding_dim) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             chunk_rows,
         )
         conn.executemany(

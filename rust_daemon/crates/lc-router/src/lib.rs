@@ -37,15 +37,17 @@ mod tests {
     }
 
     #[test]
-    fn test_load_all_four_real_profiles() {
+    fn test_load_all_five_real_profiles() {
         let cases = [
-            ("metal-24gb", "metal", SwapPolicy::SingleActiveHeavy, 1, true),
-            ("cuda-24gb", "cuda", SwapPolicy::SingleActiveHeavy, 2, true),
-            ("cuda-48gb", "cuda", SwapPolicy::ConcurrentResident, 12, true),
-            ("cuda-80gb", "cuda", SwapPolicy::ConcurrentResident, 32, true),
+            ("metal-24gb", "metal", SwapPolicy::SingleActiveHeavy, 1, true, 7, false, true),
+            ("cuda-8gb", "cuda", SwapPolicy::SingleActiveHeavy, 1, true, 6, true, false),
+            ("cuda-24gb", "cuda", SwapPolicy::SingleActiveHeavy, 2, true, 6, true, false),
+            ("cuda-48gb", "cuda", SwapPolicy::ConcurrentResident, 12, true, 6, true, false),
+            ("cuda-80gb", "cuda", SwapPolicy::ConcurrentResident, 32, true, 6, true, false),
         ];
 
-        for (id, backend, policy, concurrency, caching) in cases {
+        for (id, backend, policy, concurrency, caching, expected_count, ocr_heavy, has_heavy) in cases
+        {
             let profile = load_hardware_profile(&profile_path(id))
                 .unwrap_or_else(|e| panic!("failed to load {id}.yaml: {e}"));
             assert_eq!(profile.profile_id, id);
@@ -53,12 +55,29 @@ mod tests {
             assert_eq!(profile.swap_policy, policy);
             assert_eq!(profile.max_concurrency, concurrency);
             assert_eq!(profile.prefix_caching, caching);
-            assert_eq!(profile.models.len(), 5);
+            assert_eq!(
+                profile.models.len(),
+                expected_count,
+                "unexpected model count in {id}.yaml"
+            );
             assert!(profile.model_for(ModelRole::Planner).is_some());
             assert!(profile.model_for(ModelRole::Coder).is_some());
             assert!(profile.model_for(ModelRole::Vision).is_some());
+            let ocr = profile
+                .model_for(ModelRole::Ocr)
+                .unwrap_or_else(|| panic!("{id}.yaml missing ocr role"));
+            assert_eq!(
+                ocr.effective_is_heavy(),
+                ocr_heavy,
+                "unexpected ocr.effective_is_heavy in {id}.yaml"
+            );
             assert!(profile.model_for(ModelRole::Fast).is_some());
             assert!(profile.model_for(ModelRole::Embedder).is_some());
+            assert_eq!(
+                profile.model_for(ModelRole::Heavy).is_some(),
+                has_heavy,
+                "unexpected heavy role presence in {id}.yaml"
+            );
         }
 
         let metal = load_hardware_profile(&profile_path("metal-24gb")).unwrap();
@@ -67,6 +86,14 @@ mod tests {
         assert!(vision.supports_tools);
         assert_eq!(vision.vram_gb, Some(7.6));
         assert_eq!(vision.context_limit, Some(16384));
+        assert_eq!(
+            metal.model_for(ModelRole::Ocr).unwrap().model_id,
+            "glm-ocr:q8_0"
+        );
+        assert_eq!(
+            metal.model_for(ModelRole::Heavy).unwrap().model_id,
+            "gemma4:26b"
+        );
         assert_eq!(
             metal.model_for(ModelRole::Planner).unwrap().tool_grammar.as_deref(),
             Some("gbnf")

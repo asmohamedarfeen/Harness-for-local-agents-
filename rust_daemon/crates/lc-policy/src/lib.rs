@@ -116,6 +116,7 @@ const ALLOW_READ_SAFE_TOOLS: &[&str] = &[
     "fs.read",
     "fs.search",
     "kb.search",
+    "ocr.inspect",
     "tools.load",
     "skill.read",
     "pdf.inspect",
@@ -124,6 +125,7 @@ const ALLOW_READ_SAFE_TOOLS: &[&str] = &[
     "vision.analyze_tile",
 ];
 const EXPORT_TOOLS: &[&str] = &["docx.create_from_template", "xlsx.build_workbook"];
+const MUTATING_KB_OCR_TOOLS: &[&str] = &["kb.write", "kb.delete", "kb.clear", "ocr.correct_page"];
 
 fn is_read_safe(tool_name: &str) -> bool {
     ALLOW_READ_SAFE_TOOLS.contains(&tool_name)
@@ -131,6 +133,10 @@ fn is_read_safe(tool_name: &str) -> bool {
 
 fn is_export_tool(tool_name: &str) -> bool {
     EXPORT_TOOLS.contains(&tool_name)
+}
+
+fn is_mutating_kb_ocr_tool(tool_name: &str) -> bool {
+    MUTATING_KB_OCR_TOOLS.contains(&tool_name)
 }
 
 fn contains_network_tool(command_lower: &str) -> bool {
@@ -277,6 +283,15 @@ pub fn evaluate(role: Role, mode: PermissionMode, request: &ToolRequest) -> Poli
             stage: PolicyStage::Ask,
             rule_id: "ask_overwrite_deliverable",
             reason: "Confirm before creating or overwriting deliverables.",
+        };
+    }
+
+    if is_mutating_kb_ocr_tool(tool) {
+        return PolicyOutcome {
+            decision: Decision::Ask,
+            stage: PolicyStage::Ask,
+            rule_id: "ask_kb_ocr_mutations",
+            reason: "Human approval required before mutating knowledge base or OCR records.",
         };
     }
 
@@ -510,5 +525,29 @@ mod tests {
         let sa = evaluate(Role::Engineer, PermissionMode::SandboxAuto, &req);
         assert_eq!(sa.decision, Decision::Ask);
         assert_eq!(sa.rule_id, "unknown_tool_fail_closed");
+    }
+
+    #[test]
+    fn test_kb_ocr_mutations_ask_for_engineer_admin_and_deny_for_reviewer_or_plan() {
+        for tool in MUTATING_KB_OCR_TOOLS {
+            let req = ToolRequest::new(*tool, "");
+            for role in [Role::Admin, Role::Engineer] {
+                let ask = evaluate(role, PermissionMode::RequestReview, &req);
+                assert_eq!(ask.decision, Decision::Ask, "expected ask for {tool}");
+                assert_eq!(ask.stage, PolicyStage::Ask);
+                assert_eq!(ask.rule_id, "ask_kb_ocr_mutations");
+
+                let plan = evaluate(role, PermissionMode::Plan, &req);
+                assert_eq!(plan.decision, Decision::Deny, "expected deny in plan for {tool}");
+            }
+            let rev = evaluate(Role::Reviewer, PermissionMode::Reviewer, &req);
+            assert_eq!(rev.decision, Decision::Deny, "expected deny for reviewer on {tool}");
+        }
+
+        let inspect = ToolRequest::new("ocr.inspect", "");
+        assert_eq!(
+            evaluate(Role::Reviewer, PermissionMode::Reviewer, &inspect).decision,
+            Decision::Allow
+        );
     }
 }

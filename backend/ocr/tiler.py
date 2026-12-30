@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(slots=True)
@@ -100,6 +101,20 @@ def compute_overlapping_tiles(
                 )
             )
     return tiles
+
+
+def tile_coord_metadata(tile: TileBox) -> dict[str, Any]:
+    """Return JSON-serializable coordinate and bounding-box metadata for a tile."""
+    return {
+        "tile_id": tile.tile_id,
+        "x": tile.x,
+        "y": tile.y,
+        "width": tile.width,
+        "height": tile.height,
+        "row": tile.row,
+        "col": tile.col,
+        "bbox": [tile.x, tile.y, tile.x + tile.width, tile.y + tile.height],
+    }
 
 
 def deduplicate_tags(detections: list[TagDetection]) -> list[dict]:
