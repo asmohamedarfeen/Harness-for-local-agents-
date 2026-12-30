@@ -4,6 +4,33 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.0] - 2026-12-30
+
+### Added
+- **Sovereign Production OCR Pipeline & Human Review Loop:**
+  - `backend/ocr/repository.py` (`SqliteOcrRepository`): WAL-mode SQLite schema (`ocr_blobs`, `ocr_documents`, `ocr_pages`, `ocr_jobs`) with content-addressed SHA-256 original blob storage under `data/ocr_blobs/`, deduplication, quarantine queue, and RBAC-gated `submit_page_correction` (`admin`/`engineer` only; re-validates quality/tags before approval).
+  - `backend/shared/ocr_constants.py`: single source of truth for unified MRPL 5-letter equipment tag regex (`\b[A-Z]{2,5}-\d{2,4}[A-Z]?\b`), `MAX_UPLOAD_BYTES` (50 MB), `MAX_INDEXED_TEXT_CHARS` (200k), `DEFAULT_OCR_DPI` (250), `DEFAULT_QUALITY_THRESHOLD` (0.80), `DEFAULT_MAX_TILES` (24), and `CLASSIFICATION_TIERS`.
+  - Bounded async Rust OCR job runner & 6 unlocked `/api/ocr/*` routes in `lc-server` (`POST /api/ocr/jobs` `202`, `GET /api/ocr/jobs/:id`, `GET /api/ocr/docs/:id`, `GET /api/ocr/review-queue`, `POST /api/ocr/docs/:id/pages/:page_no/correct`, `POST /api/ocr/docs/:id/index`) reusing `cancel_flags` and enforcing `single_active_heavy` slot guards.
+  - `ModelRole::Ocr` and `ModelRole::Heavy` in `lc-router` with explicit `ocr`/`is_heavy` entries across all 5 hardware profiles (`metal-24gb`, `cuda-8gb`, `cuda-24gb`, `cuda-48gb`, `cuda-80gb`), plus `embedding_model`/`embedding_dim` parity notes in `db/schema/pgvector_v1.sql` and `db/README.md`.
+  - Offline **Human Review Queue** tab, async OCR job polling/cancel, truncation warning banners, **Index With Provenance**, and `MAX_CLIENT_UPLOAD_BYTES` (50 MB) checks in `OcrPage.tsx` and `KnowledgePage.tsx`.
+  - Pure-stdlib offline golden eval harness (`testing/eval/golden_ocr_eval.py` + `fixtures/synthetic_mrpl_eval.json` + `README.md`) measuring CER, WER, tag recall/precision, table header retention, `recall@5`, abstention accuracy, escalation rate, and `external_calls == 0`, plus `testing/backend/unit/test_ocr_pipeline_e2e.py`, `test_ocr_repository.py`, `test_rag_senior_hardening.py`, and `test_ocr_constants.py`.
+- **Senior RAG Production Hardening (`backend/rag/`):**
+  - Table-aware contextual chunking (no mid-row splits, repeated Markdown table headers + separator rows, consecutive heading preservation via `section_path`, prose overlap, `\f` multi-page `index_file` preservation, tile-segment attribution).
+  - Embedding space isolation (`embedding_model` + `embedding_dim` filtering in `hybrid_search`), `math.isfinite`/zero-norm vector guards, `backfill_embeddings` action, OpenAI-compatible `/v1/embeddings` support alongside Ollama `/api/embed` retry/backoff, and `skip_if_unchanged` re-embedding for `embedded=0` or drifted models.
+  - SQLite WAL mode, cached FTS5 availability check, SQL `COUNT`/`SUM` stats, fail-closed RBAC pre-filtering before `LIMIT`, single-digit refinery unit IDs (`"Train 1"`, `"Unit 2"`), case-insensitive word-boundary tag boost (`PSV-10` != `PSV-101`), calibrated `low_confidence` abstention, hard refusal of `quarantined`/`rejected` pages, and atomic stale-chunk purge on re-OCR/correction.
+- **Vision & Multi-Agent Plan Docs:**
+  - `docs/plans/2026-12-30-production-ocr-pipeline-vision-and-design.md`
+  - `docs/plans/2026-12-30-production-ocr-pipeline-plan.md`
+
+### Fixed
+- **Rust Daemon Global Deadlock & Body Cap (`lc-server`):** Unlocked `state.lock()` around `spawn_python_worker_command` with threaded stdin, bounded stdout/stderr, subprocess timeout (`504`), and `cancel_flag` kill (`409`); raised HTTP body limit from 12 MiB to **70 MiB** returning `413 Payload Too Large`.
+- **Fail-Closed OCR QA & Keep-Best Escalation:** `backend/worker_runner.py` now defaults `qa_verified = False` when `worker == "ocr"` omits it; `_extract_image_with_escalation` retries transient errors (`max_retries=2`) and prevents lower-scoring VLM output from overwriting better cheap OCR; native-text PDF extraction runs first before OCR; `max_pages=0` processes all pages with explicit `truncated` flag.
+- **Audit & Egress Integrity:** Fixed `AuditPage.tsx` reading `timestamp_ms` (fallback `timestamp`); surfaced `AppState::audit_write_error` instead of silent `eprintln!`; recorded `egress.record_local_allowed()` and OCR telemetry in `audit_events`; fixed Windows `.exe` binary path in `testing/backend/api/test_api_contracts.py`.
+
+### Security
+- Enforced HEIC/WebP/PDF/PNG/JPEG/TIFF magic-byte validation automatically in `extract_document` and `inspect_pdf`.
+- Injected server JWT `user_role` into all workers (`ocr`, `rag`, `deliverables`, `sandbox`) and profile-resolved models into `ocr` and `rag`; mapped mutating KB/OCR actions (`kb.write`, `kb.delete`, `kb.clear`, `ocr.correct_page`) to `Decision::Ask` (`409 approval_required` unless explicitly confirmed) for `admin`/`engineer` and `Decision::Deny` for `reviewer`/`plan`; added `classification_tiers` in `config/policy.yaml`.
+
 ## [4.1.0] - 2026-12-27
 
 ### Added

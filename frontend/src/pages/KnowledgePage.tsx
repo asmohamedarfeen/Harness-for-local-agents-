@@ -29,6 +29,7 @@ import {
   ingestKbFolder,
   listKbDocuments,
   listKbJobs,
+  MAX_CLIENT_UPLOAD_BYTES,
   pickKbFolder,
   runWorker,
 } from "../services/api";
@@ -51,7 +52,20 @@ interface KnowledgePageProps {
 
 const PAGE_SIZE = 25;
 const POLL_INTERVAL_MS = 2500;
+const MAX_TEXT_CHARS = 200_000;
 const BINARY_DOC_RE = /\.(pdf|xlsx|xlsm|xls|docx)$/i;
+
+function formatApiError(err: unknown, fallback: string): string {
+  const status =
+    err && typeof err === "object" && "status" in err
+      ? (err as { status?: number }).status
+      : undefined;
+  const msg = err instanceof Error ? err.message : fallback;
+  if (status === 409 || /approval_required/i.test(msg)) {
+    return `Approval required (HTTP 409): ${msg}. Confirm the action to proceed.`;
+  }
+  return msg || fallback;
+}
 
 const DEPARTMENTS = [
   "general",
@@ -431,6 +445,8 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   const [confirmClearKb, setConfirmClearKb] = useState(false);
   const [clearingKb, setClearingKb] = useState(false);
   const [error, setError] = useState("");
+  const [refreshError, setRefreshError] = useState("");
+  const [truncationWarnings, setTruncationWarnings] = useState<string[]>([]);
 
   // Debounce document table search input
   useEffect(() => {
@@ -445,8 +461,11 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     try {
       const s = await getKbStats(session.token);
       setKbStats(s);
-    } catch {
-      // Keep UI functional even if stats endpoint fails transiently
+      setRefreshError((prev) => (prev.startsWith("Stats refresh failed:") ? "" : prev));
+    } catch (err) {
+      setRefreshError(
+        `Stats refresh failed: ${formatApiError(err, "Unable to load knowledge base stats.")}`,
+      );
     }
   }, [session.token]);
 
@@ -465,7 +484,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
       setDocs(list);
       setTotalDocs(total);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load documents.");
+      setError(formatApiError(err, "Failed to load documents."));
     } finally {
       setLoadingDocs(false);
     }
@@ -475,8 +494,11 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     try {
       const res = await listKbJobs(session.token, 10);
       setJobs(Array.isArray(res.jobs) ? res.jobs : []);
-    } catch {
-      // Ignore transient job polling errors
+      setRefreshError((prev) => (prev.startsWith("Jobs refresh failed:") ? "" : prev));
+    } catch (err) {
+      setRefreshError(
+        `Jobs refresh failed: ${formatApiError(err, "Unable to load ingest jobs.")}`,
+      );
     }
   }, [session.token]);
 
@@ -559,6 +581,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         recursive,
         embed: true,
         ocr_fallback: ocrFallback,
+        approved: true,
       });
       setFolderPath("");
       setIndexNote(
@@ -573,7 +596,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         void refreshJobs();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to start bulk folder ingest.");
+      setError(formatApiError(err, "Failed to start bulk folder ingest."));
     } finally {
       setSubmittingIngest(false);
     }
@@ -585,18 +608,23 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     if (!list.length) return;
     setError("");
     setIndexNote("");
+    setTruncationWarnings([]);
     setIndexing(true);
     let count = 0;
+    const truncated: string[] = [];
     try {
       for (const file of list) {
-        if (file.size > 10 * 1024 * 1024) {
-          throw new Error(`"${file.name}" exceeds the 10 MB local limit.`);
+        if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+          throw new Error(
+            `"${file.name}" (${formatBytes(file.size)}) exceeds the ${Math.round(MAX_CLIENT_UPLOAD_BYTES / (1024 * 1024))} MB local limit.`,
+          );
         }
         if (BINARY_DOC_RE.test(file.name)) {
           const content_b64 = await readFileAsBase64(file);
           await runWorker(session.token, {
             worker: "rag",
             action: "index_file",
+            approved: true,
             args: {
               document_id: file.name,
               filename: file.name,
@@ -612,11 +640,17 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         } else {
           const text = await file.text();
           if (!text.trim()) continue;
+          if (text.length > MAX_TEXT_CHARS) {
+            truncated.push(
+              `${file.name} (${text.length.toLocaleString()} chars truncated to ${MAX_TEXT_CHARS.toLocaleString()} chars)`,
+            );
+          }
           await runWorker(session.token, {
             worker: "rag",
             action: "index_doc",
+            approved: true,
             args: {
-              text: text.slice(0, 200_000),
+              text: text.slice(0, MAX_TEXT_CHARS),
               document_id: file.name,
               filename: file.name,
               page_no: 1,
@@ -629,6 +663,9 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
           count++;
         }
       }
+      if (truncated.length > 0) {
+        setTruncationWarnings(truncated);
+      }
       setResults(null);
       if (offset !== 0) {
         setOffset(0);
@@ -640,7 +677,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
         setIndexNote(`Indexed ${count} ${count === 1 ? "doc" : "docs"} (${ingestDept} · ${ingestClass})`);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to index document.");
+      setError(formatApiError(err, "Failed to index document."));
     } finally {
       setIndexing(false);
     }
@@ -675,7 +712,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
   async function removeDoc(docId: string) {
     if (isReviewer) return;
     try {
-      await deleteKbDocument(session.token, docId);
+      await deleteKbDocument(session.token, docId, true);
       setConfirmDeleteId(null);
       setResults(null);
       if (docs.length === 1 && offset > 0) {
@@ -685,7 +722,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
       }
       await refreshStats();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete document.");
+      setError(formatApiError(err, "Failed to delete document."));
     }
   }
 
@@ -714,7 +751,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
     setIndexNote("");
     setClearingKb(true);
     try {
-      const res = await clearKnowledgeBase(session.token, true);
+      const res = await clearKnowledgeBase(session.token, true, true);
       setConfirmClearKb(false);
       setResults(null);
       setExpandedJobErrors({});
@@ -725,7 +762,7 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
       );
       await refreshAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to clear knowledge base.");
+      setError(formatApiError(err, "Failed to clear knowledge base."));
     } finally {
       setClearingKb(false);
     }
@@ -834,6 +871,45 @@ export function KnowledgePage({ session, onAskWorkbench }: KnowledgePageProps) {
             type="button"
             onClick={() => setError("")}
             aria-label="Dismiss error"
+            className="shrink-0 hover:opacity-70"
+          >
+            <CloseIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+      {refreshError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-md border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]"
+        >
+          <span>{refreshError}</span>
+          <button
+            type="button"
+            onClick={() => setRefreshError("")}
+            aria-label="Dismiss refresh warning"
+            className="shrink-0 hover:opacity-70"
+          >
+            <CloseIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+      {truncationWarnings.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 rounded-md border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]"
+        >
+          <div className="space-y-0.5">
+            <strong className="font-semibold">Text truncated before indexing ({MAX_TEXT_CHARS.toLocaleString()} char limit):</strong>
+            <ul className="list-disc pl-4">
+              {truncationWarnings.map((w) => (
+                <li key={w} className="font-mono-data text-[11.5px]">{w}</li>
+              ))}
+            </ul>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTruncationWarnings([])}
+            aria-label="Dismiss truncation warning"
             className="shrink-0 hover:opacity-70"
           >
             <CloseIcon className="h-3.5 w-3.5" />

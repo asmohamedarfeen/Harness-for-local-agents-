@@ -34,3 +34,7 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `4f83881` | 2026-12-25 | `feature/memory-management` | `2.4.0` | feat(memory): full-stack persistent memory, 3-tier compactor & drawer (v2.4.0) |
 | `a6f7479` | 2026-12-27 | `main` | `4.0.0` | feat(kb): add native folder picker and agent-mode upgrades |
 | `pending` | 2026-12-27 | `main` | `4.1.0` | feat(kb): PDF recovery, KB intelligence, analytics, retry engine & docs |
+| `4dc52e0` | 2026-12-30 | `feature/production-ocr-pipeline` | `4.1.0` | docs(plans): add production ocr vision, 10-pipeline audit, and 4-wave swarm plan |
+| `127f586` | 2026-12-30 | `feature/production-ocr-pipeline` | `4.1.0` | feat(ocr-foundation): wave 1 profiles, policy tiers, shared constants, fail-closed qa_verified |
+| `6287f0d` | 2026-12-30 | `feature/production-ocr-pipeline` | `4.1.0` | feat(ocr-rag-daemon): wave 2 blob store, keep-best vlm, senior rag hardening, unlocked daemon |
+| `pending` | 2026-12-30 | `feature/production-ocr-pipeline` | `4.2.0` | release(v4.2.0): wave 3 review UI, E2E/golden eval harness, and sovereignty gate |

@@ -36,6 +36,115 @@ import type {
 
 const STORAGE_KEY_API = "localcodex.apiBaseUrl";
 
+export const MAX_CLIENT_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+
+export interface OcrPageRecord {
+  ocr_doc_id?: string;
+  page_no: number;
+  route_tier?: string;
+  engine?: string;
+  model_id?: string;
+  quality?: number;
+  qa_passed?: boolean;
+  escalated?: boolean;
+  retries?: number;
+  latency_ms?: number;
+  tokens_out?: number;
+  text_markdown?: string;
+  text?: string;
+  tags?: string[];
+  tags_json?: string;
+  tile_refs?: unknown[];
+  tile_refs_json?: string;
+  review_status?: "auto_pass" | "quarantined" | "approved" | "rejected" | string;
+  reviewed_by?: string | null;
+  reviewed_at?: number | string | null;
+  [key: string]: unknown;
+}
+
+export interface OcrJobRecord {
+  job_id: string;
+  ocr_doc_id: string;
+  status:
+    | "queued"
+    | "running"
+    | "completed"
+    | "needs_review"
+    | "failed"
+    | "cancelled"
+    | string;
+  filename?: string;
+  total_pages: number;
+  processed_pages: number;
+  quarantined_pages: number;
+  failed_pages: number;
+  truncated?: boolean;
+  error?: string | null;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+  result?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
+export interface OcrDocumentRecord {
+  ocr_doc_id?: string;
+  blob_sha256?: string;
+  filename?: string;
+  page_count?: number;
+  total_pages?: number;
+  status?: string;
+  department?: string;
+  classification?: string;
+  allowed_roles?: string[];
+  created_by?: string;
+  created_at?: number | string;
+  updated_at?: number | string;
+  truncated?: boolean;
+  error_json?: string | null;
+  document?: Record<string, unknown>;
+  pages?: OcrPageRecord[];
+  [key: string]: unknown;
+}
+
+export interface OcrReviewItem {
+  ocr_doc_id: string;
+  page_no: number;
+  filename?: string;
+  department?: string;
+  classification?: string;
+  route_tier?: string;
+  engine?: string;
+  model_id?: string;
+  quality?: number;
+  qa_passed?: boolean;
+  escalated?: boolean;
+  retries?: number;
+  text_markdown?: string;
+  text?: string;
+  tags?: string[];
+  tags_json?: string;
+  review_status?: string;
+  review_reason?: string;
+  reason?: string;
+  reviewed_by?: string | null;
+  reviewed_at?: number | string | null;
+  [key: string]: unknown;
+}
+
+export type AuditEventWithTimestamp = AuditResponse["events"][number] & {
+  timestamp_ms?: number;
+};
+
+export interface AuditResponseWithHealth extends Omit<AuditResponse, "events"> {
+  events: AuditEventWithTimestamp[];
+  audit_write_error?: string | null;
+}
+
+export interface HealthResponseWithAudit extends HealthResponse {
+  audit_write_error?: string | null;
+}
+
 function detectDefaultBaseUrl(): string {
   if (typeof window !== "undefined") {
     const win = window as unknown as { LOCALCODEX_API_URL?: string };
@@ -99,6 +208,7 @@ interface RequestOptions {
   body?: unknown;
   rawText?: boolean;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 let onUnauthorized: (() => void) | null = null;
@@ -114,7 +224,14 @@ function handleUnauthorizedIfNeeded(status: number, hadToken: boolean): void {
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const { method = "GET", token = null, body = null, rawText = false, signal } = opts;
+  const {
+    method = "GET",
+    token = null,
+    body = null,
+    rawText = false,
+    signal,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  } = opts;
   const headers: Record<string, string> = {};
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -123,12 +240,50 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     headers["Content-Type"] = "application/json";
   }
 
-  const response = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers,
-    body: body !== null && body !== undefined ? JSON.stringify(body) : undefined,
-    signal,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onAbort = () => controller.abort();
+
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers,
+      body: body !== null && body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error(
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s`,
+      ) as Error & { status?: number };
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
@@ -140,8 +295,9 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
             detail?: string;
             error?: string;
             message?: string;
+            reason?: string;
           };
-          detail = parsed.detail || parsed.error || parsed.message || detail;
+          detail = parsed.detail || parsed.error || parsed.message || parsed.reason || detail;
         } catch {
           detail = text.slice(0, 240);
         }
@@ -161,8 +317,8 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   return (await response.json()) as T;
 }
 
-export function getHealth(): Promise<HealthResponse> {
-  return request<HealthResponse>("/api/health");
+export function getHealth(): Promise<HealthResponseWithAudit> {
+  return request<HealthResponseWithAudit>("/api/health");
 }
 
 export function login(
@@ -274,8 +430,8 @@ export async function getTaskEvents(
   return events;
 }
 
-export function getAuditEvents(token: string): Promise<AuditResponse> {
-  return request<AuditResponse>("/api/audit/events", { method: "GET", token });
+export function getAuditEvents(token: string): Promise<AuditResponseWithHealth> {
+  return request<AuditResponseWithHealth>("/api/audit/events", { method: "GET", token });
 }
 
 export function getComplianceReport(
@@ -286,16 +442,25 @@ export function getComplianceReport(
 
 export function runWorker(
   token: string,
-  payload: WorkerPayload,
+  payload: WorkerPayload & { approved?: boolean; confirm_approval?: boolean },
+  opts?: { timeoutMs?: number },
 ): Promise<WorkerResponse> {
+  const body: Record<string, unknown> = {
+    worker: payload.worker,
+    action: payload.action,
+    args: payload.args,
+  };
+  if (payload.approved !== undefined) {
+    body.approved = payload.approved;
+  }
+  if (payload.confirm_approval !== undefined) {
+    body.confirm_approval = payload.confirm_approval;
+  }
   return request<WorkerResponse>("/api/workers/run", {
     method: "POST",
     token,
-    body: {
-      worker: payload.worker,
-      action: payload.action,
-      args: payload.args,
-    },
+    body,
+    timeoutMs: opts?.timeoutMs,
   });
 }
 
@@ -820,12 +985,15 @@ export function listKbDocuments(
 export function deleteKbDocument(
   token: string,
   documentId: string,
+  approved = true,
 ): Promise<{ document_id: string; deleted: boolean }> {
+  const qs = approved ? "?approved=true" : "";
   return request<{ document_id: string; deleted: boolean }>(
-    `/api/kb/documents/${encodeURIComponent(documentId)}`,
+    `/api/kb/documents/${encodeURIComponent(documentId)}${qs}`,
     {
       method: "DELETE",
       token,
+      body: approved ? { approved: true } : undefined,
     },
   );
 }
@@ -833,16 +1001,21 @@ export function deleteKbDocument(
 export function clearKnowledgeBase(
   token: string,
   includeJobs = true,
+  approved = true,
 ): Promise<{
   cleared: boolean;
   deleted_documents: number;
   deleted_chunks: number;
   deleted_jobs: number;
 }> {
-  const qs = includeJobs ? "" : "?include_jobs=false";
-  return request(`/api/kb${qs}`, {
+  const params = new URLSearchParams();
+  if (!includeJobs) params.set("include_jobs", "false");
+  if (approved) params.set("approved", "true");
+  const qs = params.toString();
+  return request(`/api/kb${qs ? `?${qs}` : ""}`, {
     method: "DELETE",
     token,
+    body: approved ? { approved: true } : undefined,
   });
 }
 
@@ -892,12 +1065,15 @@ export function ingestKbFolder(
     embed?: boolean;
     ocr_fallback?: boolean;
     max_files?: number;
+    approved?: boolean;
+    confirm_approval?: boolean;
   },
 ): Promise<KbIngestJob> {
   return request<KbIngestJob>("/api/kb/ingest-folder", {
     method: "POST",
     token,
     body: payload,
+    timeoutMs: 300_000,
   });
 }
 
@@ -922,4 +1098,125 @@ export function getKbStats(token: string): Promise<KbStats> {
     method: "GET",
     token,
   });
+}
+
+export function createOcrJob(
+  token: string,
+  payload: {
+    pdf_b64?: string;
+    image_b64?: string;
+    filename?: string;
+    task?: string;
+    dpi?: number;
+    max_pages?: number;
+    ocr_doc_id?: string;
+    department?: string;
+    classification?: string;
+    allowed_roles?: string[];
+  },
+): Promise<{ job_id: string; ocr_doc_id: string; status: string }> {
+  return request<{ job_id: string; ocr_doc_id: string; status: string }>(
+    "/api/ocr/jobs",
+    {
+      method: "POST",
+      token,
+      body: payload,
+      timeoutMs: 120_000,
+    },
+  );
+}
+
+export function getOcrJob(
+  token: string,
+  jobId: string,
+): Promise<OcrJobRecord> {
+  return request<OcrJobRecord>(
+    `/api/ocr/jobs/${encodeURIComponent(jobId)}`,
+    {
+      method: "GET",
+      token,
+    },
+  );
+}
+
+export function getOcrDoc(
+  token: string,
+  ocrDocId: string,
+): Promise<OcrDocumentRecord> {
+  return request<OcrDocumentRecord>(
+    `/api/ocr/docs/${encodeURIComponent(ocrDocId)}`,
+    {
+      method: "GET",
+      token,
+    },
+  );
+}
+
+export function getOcrReviewQueue(
+  token: string,
+  params?: { department?: string; status?: string; limit?: number },
+): Promise<{
+  items?: OcrReviewItem[];
+  queue?: OcrReviewItem[];
+  pages?: OcrReviewItem[];
+  count?: number;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.department) qs.set("department", params.department);
+  if (params?.status) qs.set("status", params.status);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  return request(
+    `/api/ocr/review-queue${query ? `?${query}` : ""}`,
+    {
+      method: "GET",
+      token,
+    },
+  );
+}
+
+export function correctOcrPage(
+  token: string,
+  ocrDocId: string,
+  pageNo: number,
+  text: string,
+  approved = true,
+): Promise<Record<string, unknown>> {
+  return request<Record<string, unknown>>(
+    `/api/ocr/docs/${encodeURIComponent(ocrDocId)}/pages/${encodeURIComponent(String(pageNo))}/correct`,
+    {
+      method: "POST",
+      token,
+      body: {
+        text,
+        text_markdown: text,
+        approved,
+      },
+    },
+  );
+}
+
+export function indexOcrDoc(
+  token: string,
+  ocrDocId: string,
+  opts?: {
+    department?: string;
+    classification?: string;
+    embed?: boolean;
+    approved?: boolean;
+  },
+): Promise<Record<string, unknown>> {
+  return request<Record<string, unknown>>(
+    `/api/ocr/docs/${encodeURIComponent(ocrDocId)}/index`,
+    {
+      method: "POST",
+      token,
+      body: {
+        department: opts?.department,
+        classification: opts?.classification,
+        embed: opts?.embed ?? true,
+        approved: opts?.approved ?? true,
+      },
+    },
+  );
 }
