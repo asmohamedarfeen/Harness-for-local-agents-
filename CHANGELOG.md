@@ -4,6 +4,13 @@ All notable changes to **LocalCodex (Sovereign On-Premise Agentic AI Workbench â
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.1] - 2026-12-30
+
+### Fixed
+- **Cold-Start SQLite Migration Race (`backend/rag/store.py`):** `_ensure_columns()` now tolerates concurrent `OperationalError: duplicate column name` races when parallel Knowledge Page workers initialize a brand-new database simultaneously (caught live via BrowserOS neo MCP).
+- **Dynamic Daemon Version (`rust_daemon/crates/lc-server/src/routes.rs`):** `/api/health` now reads `VERSION` at compile time (`include_str!("../../../../VERSION").trim()`) instead of hardcoded `"0.3.0"`.
+- **Single-Active-Heavy VRAM Caption (`frontend/src/pages/ModelsPage.tsx`):** Shows `swapped Â· single active heavy` instead of red `+X.X GB over` when previewing non-resident profiles under `swap_policy: single_active_heavy`.
+
 ## [4.3.0] - 2026-12-30
 
 ### Added

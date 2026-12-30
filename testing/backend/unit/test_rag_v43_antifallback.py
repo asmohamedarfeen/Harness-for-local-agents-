@@ -703,5 +703,21 @@ class PgVectorSqlRbacTests(unittest.TestCase):
             self.assertEqual(params[-1], 5)
 
 
+class EnsureColumnsRaceTests(unittest.TestCase):
+    def test_ensure_columns_ignores_duplicate_column_race(self) -> None:
+        from backend.rag.store import _ensure_columns
+
+        class _FakeConn:
+            def execute(self, sql: str) -> mock.MagicMock:
+                if sql.startswith("PRAGMA table_info"):
+                    res = mock.MagicMock()
+                    res.fetchall.return_value = [(0, "chunk_id")]
+                    return res
+                raise sqlite3.OperationalError("duplicate column name: embedding_dim")
+
+        # Must swallow duplicate-column race cleanly without raising.
+        _ensure_columns(_FakeConn(), "document_chunks", (("embedding_dim", "INTEGER DEFAULT 0"),))
+
+
 if __name__ == "__main__":
     unittest.main()

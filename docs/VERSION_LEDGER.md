@@ -38,4 +38,5 @@ Append-only audit ledger of commits and versions (maintained by the `PostCommit`
 | `127f586` | 2026-12-30 | `feature/production-ocr-pipeline` | `4.1.0` | feat(ocr-foundation): wave 1 profiles, policy tiers, shared constants, fail-closed qa_verified |
 | `6287f0d` | 2026-12-30 | `feature/production-ocr-pipeline` | `4.1.0` | feat(ocr-rag-daemon): wave 2 blob store, keep-best vlm, senior rag hardening, unlocked daemon |
 | `d277d09` | 2026-12-30 | `feature/production-ocr-pipeline` | `4.2.0` | release(v4.2.0): wave 3 review UI, E2E/golden eval harness, and sovereignty gate |
-| `pending` | 2026-12-30 | `feature/rag-zero-silent-fallback` | `4.3.0` | release(v4.3.0): zero-silent-fallback RAG, live chat profile embed, reranker, citation verifier, health UI |
+| `d45aaba` | 2026-12-30 | `feature/rag-zero-silent-fallback` | `4.3.0` | release(v4.3.0): zero-silent-fallback RAG, live chat profile embed, reranker, citation verifier, health UI |
+| `pending` | 2026-12-30 | `feature/rag-zero-silent-fallback` | `4.3.1` | fix(rag-ui): cold-start migration race, dynamic /api/health version, single-active-heavy VRAM caption |

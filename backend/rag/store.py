@@ -234,7 +234,12 @@ def _ensure_columns(
     existing = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
     for col_name, col_def in columns:
         if col_name not in existing:
-            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+            try:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+            except sqlite3.OperationalError as exc:
+                # Concurrent cold-start worker processes may race on adding the same column.
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
 
 def _ensure_fts5(conn: sqlite3.Connection) -> bool:

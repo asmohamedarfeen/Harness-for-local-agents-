@@ -136,14 +136,26 @@ export function ModelsPage() {
             </Badge>
           </div>
           <div className="font-mono-data flex items-center gap-2 text-[11.5px]">
-            <span className={alloc.over ? "font-semibold text-[#991b1b]" : "font-semibold text-[#09090b]"}>
+            <span
+              className={
+                alloc.over && (status?.swap_policy || "single_active_heavy") !== "single_active_heavy"
+                  ? "font-semibold text-[#991b1b]"
+                  : "font-semibold text-[#09090b]"
+              }
+            >
               {alloc.used.toFixed(1)} GB
             </span>
             <span className="text-[#71717a]">/ {ceilingGb} GB ({alloc.pctUsed.toFixed(0)}%)</span>
             <span className="text-[#d4d4d8]">·</span>
-            <span className={alloc.over ? "font-semibold text-[#991b1b]" : "text-[#166534]"}>
-              {alloc.over ? `+${(alloc.used - ceilingGb).toFixed(1)} GB over` : `${alloc.headroom.toFixed(1)} GB free`}
-            </span>
+            {alloc.over && (status?.swap_policy || "single_active_heavy") === "single_active_heavy" && !hasLive ? (
+              <span className="font-medium text-[#71717a]">
+                swapped · single active heavy
+              </span>
+            ) : (
+              <span className={alloc.over ? "font-semibold text-[#991b1b]" : "text-[#166534]"}>
+                {alloc.over ? `+${(alloc.used - ceilingGb).toFixed(1)} GB over` : `${alloc.headroom.toFixed(1)} GB free`}
+              </span>
+            )}
           </div>
         </div>
 

@@ -506,7 +506,8 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
                 None => "null".to_string(),
             };
             let body = format!(
-                "{{\"status\":\"ok\",\"version\":\"0.3.0\",\"profile_id\":\"{}\",\"external_calls\":{},\"dev_auth\":{},\"audit_persisted\":{},\"audit_count\":{},\"audit_write_error\":{audit_err_json}}}",
+                "{{\"status\":\"ok\",\"version\":\"{}\",\"profile_id\":\"{}\",\"external_calls\":{},\"dev_auth\":{},\"audit_persisted\":{},\"audit_count\":{},\"audit_write_error\":{audit_err_json}}}",
+                include_str!("../../../../VERSION").trim(),
                 escape_json(&guard.router.profile().profile_id),
                 guard.egress.external_calls(),
                 guard.dev_auth,
