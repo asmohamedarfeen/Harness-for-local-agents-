@@ -3,7 +3,7 @@
 //! Reuses `lc-agent::AgentLoopGuard`, `lc-policy::evaluate`, and the isolated
 //! Python `backend.worker_runner` JSON-RPC bridge with zero external crates.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -1067,6 +1067,10 @@ fn call_ollama_chat(
     num_ctx: u32,
     think: bool,
     has_workspace: bool,
+    out: &mut impl Write,
+    trace_id: &str,
+    task_id: &str,
+    ts: &str,
 ) -> Result<OllamaTurn, String> {
     let base_url = std::env::var("LC_OLLAMA_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
@@ -1085,7 +1089,7 @@ fn call_ollama_chat(
     let keep_alive = ollama_keep_alive();
     let tools_json = build_ollama_tools_json(has_workspace);
     let payload = format!(
-        "{{\"model\":\"{}\",\"messages\":[{}],\"tools\":{tools_json},\"stream\":false,\"think\":{think},\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":8192,\"num_ctx\":{num_ctx},\"temperature\":0.2}}}}",
+        "{{\"model\":\"{}\",\"messages\":[{}],\"tools\":{tools_json},\"stream\":true,\"think\":{think},\"keep_alive\":\"{}\",\"options\":{{\"num_predict\":8192,\"num_ctx\":{num_ctx},\"temperature\":0.2}}}}",
         escape_json(model_id),
         msg_json.join(","),
         escape_json(&keep_alive)
@@ -1106,29 +1110,111 @@ fn call_ollama_chat(
         .flush()
         .map_err(|e| format!("failed flushing Ollama request: {e}"))?;
 
-    let mut raw_bytes = Vec::new();
-    stream
-        .read_to_end(&mut raw_bytes)
-        .map_err(|e| format!("failed reading Ollama response: {e}"))?;
-    let raw = String::from_utf8_lossy(&raw_bytes);
-    if !raw.contains("\r\n\r\n") {
-        return Err("malformed Ollama HTTP response".to_string());
+    let mut reader = std::io::BufReader::new(stream);
+    let mut status: u16 = 200;
+    let mut line_buf = String::new();
+    let mut saw_status = false;
+    loop {
+        line_buf.clear();
+        let n = std::io::BufRead::read_line(&mut reader, &mut line_buf)
+            .map_err(|e| format!("failed reading Ollama headers: {e}"))?;
+        if n == 0 {
+            return Err("malformed Ollama HTTP response".to_string());
+        }
+        if !saw_status {
+            saw_status = true;
+            if let Some(code_str) = line_buf.split_whitespace().nth(1) {
+                status = code_str.parse::<u16>().unwrap_or(200);
+            }
+        }
+        if line_buf == "\r\n" || line_buf == "\n" {
+            break;
+        }
     }
-    let (status, body) = parse_http_response(&raw);
-    let json_error = extract_json_string(&body, "error").filter(|e| !e.trim().is_empty());
-    if status >= 400 || json_error.is_some() {
-        let detail = json_error.unwrap_or_else(|| body.clone());
+
+    let mut content = String::new();
+    let mut thinking = String::new();
+    let mut raw_tool_calls_json: Option<String> = None;
+    let mut native_tool_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut done_reason: Option<String> = None;
+    let mut raw_error_body = String::new();
+    loop {
+        line_buf.clear();
+        let n = std::io::BufRead::read_line(&mut reader, &mut line_buf)
+            .map_err(|e| format!("failed reading Ollama stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = line_buf.trim();
+        if chunk.is_empty() || !chunk.starts_with('{') {
+            continue;
+        }
+        if status >= 400 {
+            raw_error_body.push_str(chunk);
+            continue;
+        }
+        if let Some(err) = extract_json_string(chunk, "error").filter(|e| !e.trim().is_empty()) {
+            return Err(format!(
+                "Ollama HTTP {status}: {}",
+                truncate_error_summary(&err, 240)
+            ));
+        }
+        if let Some(delta_think) = extract_json_string(chunk, "thinking").filter(|s| !s.is_empty()) {
+            thinking.push_str(&delta_think);
+            let _ = write_sse_chunk(
+                out,
+                trace_id,
+                task_id,
+                ts,
+                "thought_delta",
+                &format!(
+                    "{{\"turn\":1,\"text\":\"{}\"}}",
+                    escape_json(&delta_think)
+                ),
+            );
+            let _ = out.flush();
+        }
+        if let Some(delta_content) = extract_json_string(chunk, "content").filter(|s| !s.is_empty()) {
+            content.push_str(&delta_content);
+            let _ = write_sse_chunk(
+                out,
+                trace_id,
+                task_id,
+                ts,
+                "thought_delta",
+                &format!(
+                    "{{\"turn\":1,\"text\":\"{}\"}}",
+                    escape_json(&delta_content)
+                ),
+            );
+            let _ = out.flush();
+        }
+        if let Some(tc_raw) = extract_raw_array(chunk, "tool_calls") {
+            let parsed = parse_all_native_tool_calls(chunk);
+            if !parsed.is_empty() {
+                native_tool_calls.extend(parsed);
+                raw_tool_calls_json = Some(tc_raw);
+            }
+        }
+        if let Some(dr) = extract_json_string(chunk, "done_reason") {
+            done_reason = Some(dr);
+        }
+    }
+
+    if status >= 400 {
+        let json_error = extract_json_string(&raw_error_body, "error").unwrap_or(raw_error_body);
         return Err(format!(
             "Ollama HTTP {status}: {}",
-            truncate_error_summary(&detail, 240)
+            truncate_error_summary(&json_error, 240)
         ));
     }
-    let raw_tool_calls_json = extract_raw_array(&body, "tool_calls");
-    let native_tool_calls = parse_all_native_tool_calls(&body);
-    let content = extract_json_string(&body, "content").unwrap_or_default();
-    let thinking = extract_json_string(&body, "thinking").filter(|s| !s.trim().is_empty());
-    let done_reason = extract_json_string(&body, "done_reason");
-    if native_tool_calls.is_empty() && content.is_empty() && thinking.is_none() {
+
+    let thinking_opt = if thinking.trim().is_empty() {
+        None
+    } else {
+        Some(thinking)
+    };
+    if native_tool_calls.is_empty() && content.is_empty() && thinking_opt.is_none() {
         return Err(format!(
             "empty Ollama reply (done_reason={})",
             done_reason.as_deref().unwrap_or("unknown")
@@ -1136,7 +1222,7 @@ fn call_ollama_chat(
     }
     Ok(OllamaTurn {
         content,
-        thinking,
+        thinking: thinking_opt,
         native_tool_calls,
         raw_tool_calls_json,
         done_reason,
@@ -1157,7 +1243,17 @@ fn call_ollama_chat_with_retry(
     let backoffs_ms = [500u64, 1500u64];
     let mut attempt = 0usize;
     loop {
-        match call_ollama_chat(model_id, messages, num_ctx, think, has_workspace) {
+        match call_ollama_chat(
+            model_id,
+            messages,
+            num_ctx,
+            think,
+            has_workspace,
+            out,
+            trace_id,
+            task_id,
+            ts,
+        ) {
             Ok(turn) => return Ok(turn),
             Err(err) => {
                 if attempt < backoffs_ms.len() && is_transient_ollama_error(&err) {
@@ -1804,6 +1900,10 @@ Workspace tools:\n\
                     num_ctx,
                     false,
                     workspace_root.is_some(),
+                    out,
+                    &trace_id,
+                    &task_id,
+                    &ts,
                 )
                 .ok()
                 .map(|r| r.content)
