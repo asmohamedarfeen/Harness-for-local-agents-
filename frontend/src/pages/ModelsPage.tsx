@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "../components/Badge";
 import { RefreshIcon } from "../components/Icons";
-import { getModels } from "../services/api";
+import { getInstalledModels, getModels, type InstalledModelsResponse } from "../services/api";
 import type { LocalModelSpec, ModelsStatus } from "../types/api";
 
 const LOCAL_STACK: LocalModelSpec[] = [
@@ -39,8 +39,21 @@ function deriveCeilingGb(profileId: string): number {
   return m && Number(m[1]) > 0 ? Number(m[1]) : 24;
 }
 
+function normalizeModelKey(name: string): string {
+  const n = name.trim().toLowerCase();
+  return n.endsWith(":latest") ? n.slice(0, -":latest".length) : n;
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "—";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
 export function ModelsPage() {
   const [status, setStatus] = useState<ModelsStatus | null>(null);
+  const [discovery, setDiscovery] = useState<InstalledModelsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [hoverId, setHoverId] = useState<string | null>(null);
@@ -49,7 +62,12 @@ export function ModelsPage() {
     setError("");
     setLoading(true);
     try {
-      setStatus(await getModels());
+      const [s, d] = await Promise.all([
+        getModels(),
+        getInstalledModels().catch(() => null),
+      ]);
+      setStatus(s);
+      setDiscovery(d);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load models.");
     } finally {
@@ -61,12 +79,36 @@ export function ModelsPage() {
 
   const profileId = status?.profile_id || "metal-24gb";
   const ceilingGb = useMemo(() => deriveCeilingGb(profileId), [profileId]);
-  const loadedSet = useMemo(() => new Set(status?.loaded_heavy_models ?? []), [status]);
+  const installedMap = useMemo(() => {
+    const map = new Map<string, { name: string; size?: number; family?: string; params?: string; quant?: string }>();
+    for (const m of discovery?.installed ?? []) {
+      map.set(normalizeModelKey(m.name), {
+        name: m.name,
+        size: m.size,
+        family: m.details?.family,
+        params: m.details?.parameter_size,
+        quant: m.details?.quantization_level,
+      });
+    }
+    return map;
+  }, [discovery]);
+  const profileKeys = useMemo(() => new Set(LOCAL_STACK.map((m) => normalizeModelKey(m.modelId))), []);
+  const extraModels = useMemo(
+    () => (discovery?.installed ?? []).filter((m) => !profileKeys.has(normalizeModelKey(m.name))),
+    [discovery, profileKeys],
+  );
+  const loadedSet = useMemo(() => {
+    const set = new Set((status?.loaded_heavy_models ?? []).map(normalizeModelKey));
+    for (const m of discovery?.running ?? []) {
+      set.add(normalizeModelKey(m.name));
+    }
+    return set;
+  }, [status, discovery]);
   const hasLive = loadedSet.size > 0;
 
   const alloc = useMemo(() => {
     const src = hasLive
-      ? LOCAL_STACK.filter((m) => loadedSet.has(m.modelId))
+      ? LOCAL_STACK.filter((m) => loadedSet.has(normalizeModelKey(m.modelId)))
       : LOCAL_STACK.filter((m) => m.modelId !== "gemma4:26b");
     let used = 0;
     const segments = src.map((m) => {
@@ -246,7 +288,7 @@ export function ModelsPage() {
             </thead>
             <tbody className="divide-y divide-[#e4e4e7]">
               {LOCAL_STACK.map((m) => {
-                const loaded = loadedSet.has(m.modelId);
+                const isLoaded = loadedSet.has(normalizeModelKey(m.modelId));
                 const gb = parseSizeGb(m.sizeLabel);
                 const memPct = Math.min(100, Math.max(3, (gb / ceilingGb) * 100));
                 const ctx = parseContext(m.contextLimit);
@@ -293,13 +335,19 @@ export function ModelsPage() {
                       </div>
                     </td>
                     <td className="whitespace-nowrap px-3.5 py-2.5 text-right">
-                      {loaded ? (
+                      {isLoaded ? (
                         <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bfdbfe] bg-[#eff6ff] px-2 py-0.5 text-[11px] font-medium text-[#1d4ed8]">
                           <span className="animate-soft-pulse h-1.5 w-1.5 rounded-full bg-[#1d4ed8]" />
                           Resident
                         </span>
-                      ) : (
+                      ) : !discovery?.ollama_reachable ? (
+                        <Badge tone="neutral">Offline</Badge>
+                      ) : installedMap.has(normalizeModelKey(m.modelId)) ? (
                         <Badge tone="green" dot>Installed</Badge>
+                      ) : (
+                        <span className="inline-flex items-center rounded-md border border-[#fde68a] bg-[#fffbeb] px-2 py-0.5 text-[11px] font-medium text-[#92400e]">
+                          Missing
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -309,6 +357,46 @@ export function ModelsPage() {
           </table>
         </div>
       </section>
+
+      {extraModels.length > 0 && (
+        <section className="surface-card overflow-hidden">
+          <div className="flex items-center justify-between border-b border-[#e4e4e7] px-4 py-2.5">
+            <h2 className="text-[12.5px] font-semibold text-[#09090b]">
+              Extra Models Installed on This Computer ({extraModels.length})
+            </h2>
+            <span className="text-[11px] text-[#71717a]">Detected via local Ollama /api/tags</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead className="bg-[#fafafa] text-[10.5px] uppercase tracking-wide text-[#71717a]">
+                <tr>
+                  <th className="px-3.5 py-2 font-semibold">Model</th>
+                  <th className="px-3.5 py-2 font-semibold">Size</th>
+                  <th className="px-3.5 py-2 font-semibold">Params</th>
+                  <th className="px-3.5 py-2 font-semibold">Quant</th>
+                  <th className="px-3.5 py-2 font-semibold text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#e4e4e7]">
+                {extraModels.map((em) => {
+                  const isRunning = loadedSet.has(normalizeModelKey(em.name));
+                  return (
+                    <tr key={em.name} className="hover:bg-[#fafafa]">
+                      <td className="font-mono-data px-3.5 py-2 font-semibold text-[#09090b]">{em.name}</td>
+                      <td className="font-mono-data px-3.5 py-2 text-[#52525b]">{formatBytes(em.size)}</td>
+                      <td className="font-mono-data px-3.5 py-2 text-[#52525b]">{em.details?.parameter_size || "—"}</td>
+                      <td className="font-mono-data px-3.5 py-2 text-[#52525b]">{em.details?.quantization_level || "—"}</td>
+                      <td className="px-3.5 py-2 text-right">
+                        {isRunning ? <Badge tone="blue" dot>Resident</Badge> : <Badge tone="neutral">Unassigned</Badge>}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

@@ -521,6 +521,10 @@ pub fn route_request(state: &Arc<Mutex<AppState>>, req: &HttpRequest) -> HttpRes
         ("GET", "/api/auth/me") => handle_auth_me(&guard, req, now_s),
         ("POST", "/api/auth/users") => handle_upsert_user(&mut guard, req, now_s, now_ms),
         ("GET", "/api/models") => HttpResponse::json(200, guard.router.status_json()),
+        ("GET", "/api/models/installed") => {
+            drop(guard);
+            handle_models_installed_unlocked()
+        }
         ("GET", "/api/conversations") => handle_list_conversations(&guard, req, now_s),
         ("GET", "/api/memory/facts") => handle_list_memory_facts(&guard, req, now_s),
         ("POST", "/api/memory/facts") => handle_add_memory_fact(&mut guard, req, now_s, now_ms),
@@ -3377,6 +3381,68 @@ fn handle_kb_ingest_folder_unlocked(
             escape_json(&folder_path),
             escape_json(&dept),
             escape_json(&cls),
+        ),
+    )
+}
+
+fn fetch_ollama_loopback_get(path: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    use std::net::ToSocketAddrs as _;
+    let base = std::env::var("LC_OLLAMA_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+    let host_port = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .unwrap_or("127.0.0.1:11434");
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("invalid ollama addr: {e}"))?
+        .next()
+        .ok_or_else(|| "no loopback address resolved".to_string())?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("ollama unreachable: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("")
+        .trim();
+    if body.is_empty() {
+        return Err("empty ollama response".to_string());
+    }
+    Ok(body.to_string())
+}
+
+fn handle_models_installed_unlocked() -> HttpResponse {
+    let tags_res = fetch_ollama_loopback_get("/api/tags");
+    let ps_res = fetch_ollama_loopback_get("/api/ps");
+    let reachable = tags_res.is_ok() || ps_res.is_ok();
+    let tags_arr = tags_res
+        .ok()
+        .and_then(|s| extract_json_array_raw(&s, "models"))
+        .unwrap_or_else(|| "[]".to_string());
+    let ps_arr = ps_res
+        .ok()
+        .and_then(|s| extract_json_array_raw(&s, "models"))
+        .unwrap_or_else(|| "[]".to_string());
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"ollama_reachable\":{reachable},\"installed\":{tags_arr},\"running\":{ps_arr}}}"
         ),
     )
 }

@@ -361,8 +361,36 @@ export function getMe(token: string): Promise<AuthMeResponse> {
   });
 }
 
+export interface InstalledOllamaModel {
+  name: string;
+  model?: string;
+  size?: number;
+  details?: {
+    family?: string;
+    parameter_size?: string;
+    quantization_level?: string;
+  };
+}
+
+export interface RunningOllamaModel {
+  name: string;
+  model?: string;
+  size?: number;
+  size_vram?: number;
+}
+
+export interface InstalledModelsResponse {
+  ollama_reachable: boolean;
+  installed: InstalledOllamaModel[];
+  running: RunningOllamaModel[];
+}
+
 export function getModels(): Promise<ModelsStatus> {
   return request<ModelsStatus>("/api/models");
+}
+
+export function getInstalledModels(): Promise<InstalledModelsResponse> {
+  return request<InstalledModelsResponse>("/api/models/installed");
 }
 
 export function getNetworkStatus(): Promise<NetworkStatus> {
